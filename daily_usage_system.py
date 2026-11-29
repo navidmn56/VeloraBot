@@ -1788,7 +1788,7 @@ async def handle_daily_usage_request(
     )
 
     # شناسایی سرویس‌ها
-    email = order.get('email', '')
+    email = (order.get('email') or order.get('wg_peer_name') or '').strip()
     service_ids = []
     if email and str(email).strip():
         service_ids.append(str(email).strip())

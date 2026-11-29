@@ -162,8 +162,8 @@ class AlertSystem:
         """
         order_id = order.get('order_id')
         
-        # ─── مرحله ۱: از فیلد email مستقیم ───
-        email = order.get('email', '')
+        # ─── مرحله ۱: از فیلد email مستقیم یا wg_peer_name ───
+        email = order.get('email') or order.get('wg_peer_name') or ''
         if email and str(email).strip():
             return str(email).strip()
         

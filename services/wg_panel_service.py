@@ -11,6 +11,7 @@ import html
 import logging
 import re
 import secrets
+import sys
 import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -156,10 +157,17 @@ def wg_build_unique_peer_name(
 
 
 def wg_build_conf_filename(order_id: Any, order: Optional[dict] = None) -> str:
-    """Build a clean `.conf` filename for Telegram file delivery."""
-    peer = get_order_wg_peer_name(order) or f"wireguard_{order_id}"
-    safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(peer)).strip("_") or f"wireguard_{order_id}"
-    return f"wg_{order_id}_{safe[:28]}.conf"
+    """
+    Build a clean WireGuard `.conf` filename whose interface stem stays within the
+    15-character `[a-zA-Z0-9_-]` limit enforced by Windows/Android/iOS WireGuard apps.
+    """
+    raw_id = re.sub(r"[^a-zA-Z0-9_-]+", "", str(order_id or "")).strip("_-")
+    if not raw_id:
+        return "wg-config.conf"
+    stem = f"wg-{raw_id}"
+    if len(stem) > 15:
+        stem = f"wg-{raw_id[-12:]}"
+    return f"{stem[:15]}.conf"
 
 
 def wg_peer_to_xui_models(peer_info: Optional[dict]) -> Tuple[Optional[dict], Optional[dict]]:
@@ -185,6 +193,7 @@ def wg_peer_to_xui_models(peer_info: Optional[dict]) -> Tuple[Optional[dict], Op
     monitor_blocked = bool(peer_info.get("monitor_blocked", False))
 
     now_dt = datetime.now()
+    has_expiry = bool(peer_info.get("expiry_time") or peer_info.get("expiry_date"))
     if expiry_blocked:
         expiry_ms = int((now_dt - timedelta(minutes=1)).timestamp() * 1000)
     elif not first_usage_started and remaining_minutes > 0:
@@ -192,19 +201,16 @@ def wg_peer_to_xui_models(peer_info: Optional[dict]) -> Tuple[Optional[dict], Op
         expiry_ms = -int(remaining_minutes * 60 * 1000)
     elif remaining_minutes > 0:
         expiry_ms = int((now_dt + timedelta(minutes=remaining_minutes)).timestamp() * 1000)
-    else:
+    elif has_expiry:
         expiry_ms = int((now_dt - timedelta(minutes=1)).timestamp() * 1000)
-
-    # Split cumulative `used_bytes` cleanly so `up + down == used_bytes`
-    rx_raw = max(0, int(peer_info.get("last_received_bytes") or 0))
-    tx_raw = max(0, int(peer_info.get("last_sent_bytes") or 0))
-    raw_sum = rx_raw + tx_raw
-    if used_bytes > 0 and raw_sum > 0:
-        up_bytes = int(round(used_bytes * (tx_raw / raw_sum)))
-        down_bytes = max(0, used_bytes - up_bytes)
     else:
-        up_bytes = 0
-        down_bytes = used_bytes
+        expiry_ms = 0
+
+    # Azumi67 stores cumulative traffic strictly as `used` while rx/tx kernel counters can
+    # fluctuate or reset across interface restarts. Keeping `up=0, down=used_bytes` keeps
+    # counters monotonic so daily_usage_system records exact deltas without phantom spikes.
+    up_bytes = 0
+    down_bytes = used_bytes
 
     client_info = {
         "email": peer_info.get("peer_name") or "",
@@ -292,9 +298,12 @@ async def wg_get_live_client_and_traffic(order_id: Any) -> Tuple[Optional[dict],
 async def wg_ensure_conf_text(
     order_id: Any,
     order: Optional[dict] = None,
-    force_refresh: bool = False,
+    force_refresh: bool = True,
 ) -> Optional[str]:
-    """Obtain the `.conf` text for an order, downloading live from WG panel if missing or forced."""
+    """
+    Obtain the freshest `.conf` text for an order from the WireGuard panel so admin changes
+    (Endpoint, MTU, DNS, AllowedIPs) propagate immediately, falling back to cache on network error.
+    """
     ord_obj = order if isinstance(order, dict) else orders.get(str(order_id))
     if not isinstance(ord_obj, dict):
         return None
@@ -308,11 +317,16 @@ async def wg_ensure_conf_text(
     if peer_name and wg_is_enabled():
         live_conf = await wg_download_peer_config(peer_name, cfg_file)
         if live_conf and "[Interface]" in live_conf:
-            ord_obj["wg_config_text"] = live_conf
-            if not ord_obj.get("config_link"):
-                ord_obj["config_link"] = live_conf
-            schedule_save(2.0)
-            return live_conf
+            live_clean = live_conf.strip()
+            cached_clean = str(cached_conf).strip() if cached_conf else ""
+            if live_clean != cached_clean or not ord_obj.get("config_link"):
+                ord_obj["wg_config_text"] = live_clean
+                ord_obj["config_link"] = live_clean
+                addr_match = re.search(r"^\s*Address\s*=\s*([^\r\n]+)", live_clean, re.MULTILINE | re.IGNORECASE)
+                if addr_match:
+                    ord_obj["wg_peer_ip"] = addr_match.group(1).strip()
+                schedule_save(2.0)
+            return live_clean
 
     if cached_conf and "[Interface]" in str(cached_conf):
         return str(cached_conf).strip()
@@ -620,8 +634,11 @@ async def wg_extend_order_peer(
     schedule_save(2.0)
 
     try:
-        from alert_system import alert_manager
-        alert_manager.reset_order_alerts(str(order_id))
+        main_mod = sys.modules.get("main")
+        alert_sys = getattr(main_mod, "alert_system", None) if main_mod else None
+        if alert_sys is not None:
+            clear_id = int(order_id) if str(order_id).isdigit() else order_id
+            alert_sys.clear_cache(clear_id)
     except Exception:
         pass
 
@@ -835,6 +852,100 @@ async def wg_sync_deleted_configs(
     return stats
 
 
+def _format_wg_header_volume(volume: Any, is_test: bool, lang: str = "fa") -> str:
+    """Format package/peer volume identically to Sanaei's `get_config_caption`."""
+    try:
+        vol_num = float(volume or 0)
+    except (TypeError, ValueError):
+        vol_num = 0.0
+    if vol_num <= 0 or (not is_test and vol_num < 0.001):
+        return _wt("نامحدود", "Unlimited", lang)
+
+    if is_test:
+        mb = vol_num * 1024.0 if vol_num < 50 else vol_num
+        if mb >= 1024:
+            gb = mb / 1024.0
+            raw = f"{gb:.0f} GB" if gb >= 10 else (f"{gb:.1f} GB" if gb >= 1 else f"{gb:.2f} GB")
+        elif mb >= 100:
+            raw = f"{mb:.0f} MB"
+        elif mb >= 10:
+            raw = f"{mb:.1f} MB"
+        else:
+            raw = f"{mb:.2f} MB"
+    elif vol_num < 1:
+        mb = vol_num * 1024.0
+        if mb >= 100:
+            raw = f"{mb:.0f} MB"
+        elif mb >= 10:
+            raw = f"{mb:.1f} MB"
+        else:
+            raw = f"{mb:.2f} MB"
+    elif vol_num >= 10:
+        raw = f"{vol_num:.0f} GB"
+    elif vol_num >= 1:
+        raw = f"{vol_num:.1f} GB"
+    else:
+        raw = f"{vol_num:.2f} GB"
+
+    if lang == "fa":
+        return raw.replace("GB", "گیگ").replace("MB", "مگ")
+    return raw
+
+
+def wg_build_config_title(
+    order: dict,
+    client_info: Optional[dict] = None,
+    *,
+    lang: str = "fa",
+    premium_emoji_fn: Optional[Callable[[str, str], str]] = None,
+) -> Tuple[str, str]:
+    """Return `(title, volume_display)` matching Sanaei's `🌐 کانفیگ <نام> (<حجم>)` format."""
+    emoji = premium_emoji_fn or (lambda _k, fb="": fb)
+    is_test = bool(
+        order.get("type") == "test"
+        or order.get("is_test")
+        or str(order.get("email") or "").startswith("test_")
+    )
+    if is_test:
+        from database import get_test_service_display
+        test_emoji, test_name = get_test_service_display(lang)
+        title = f"{test_emoji} {html.escape(test_name)}"
+    else:
+        cat_fa = (order.get("category_name") or "").strip()
+        cat_en = (order.get("category_name_en") or "").strip()
+        cat_obj = find_category_by_id(order.get("category_id"))
+        if not cat_fa and cat_obj:
+            cat_fa = (cat_obj.get("name") or "").strip()
+        if not cat_en and cat_obj:
+            cat_en = (cat_obj.get("name_en") or "").strip()
+
+        globe = emoji("globe", "🌐")
+        if lang == "fa":
+            clean = cat_fa
+            if clean.startswith("کانفیگ"):
+                clean = clean[len("کانفیگ"):].strip()
+            clean = clean.lstrip(" -—_:").strip()
+            title = f"{globe} کانفیگ {html.escape(clean)}" if clean else f"{globe} کانفیگ شما"
+        else:
+            clean = cat_en or cat_fa
+            for prefix in ("Config ", "config ", "Config-", "Config_"):
+                if clean.startswith(prefix):
+                    clean = clean[len(prefix):]
+                    break
+            if clean.lower().startswith("config"):
+                clean = clean[len("config"):].strip()
+            clean = clean.lstrip(" -—_:").strip()
+            title = f"{globe} {html.escape(clean)} Config" if clean else f"{globe} Your Config"
+
+    # Prefer live panel quota when available so admin quota changes appear immediately
+    vol_val = order.get("volume", 0)
+    if isinstance(client_info, dict) and (client_info.get("totalGB") or 0) > 0:
+        live_gb = client_info["totalGB"] / float(1024 ** 3)
+        vol_val = live_gb
+    vol_display = _format_wg_header_volume(vol_val, is_test=is_test, lang=lang)
+    return title, vol_display
+
+
 def wg_build_specs_caption(
     order_id: Any,
     order: dict,
@@ -845,49 +956,13 @@ def wg_build_specs_caption(
     premium_emoji_fn: Optional[Callable[[str, str], str]] = None,
 ) -> str:
     """
-    Build rich WireGuard configuration details placed beneath the `.conf` file / view,
-    replacing any Xray subscription URL with complete specs & live volume/time formatting.
+    Build clean Sanaei-style service summary (`🌐 کانفیگ <دسته> (<حجم>)` + live usage/expiry),
+    without exposing raw peer internals, setup instructions, or Xray subscription links.
     """
-    emoji = premium_emoji_fn or (lambda _k, fb="": fb)
-    category_name = order.get("category_name") or _wt("وایرگارد", "WireGuard", lang)
-    peer_name = get_order_wg_peer_name(order) or f"peer_{order_id}"
-    cfg_file = get_order_wg_config_file(order)
-    peer_ip = (client_info or {}).get("wg_peer_ip") or order.get("wg_peer_ip") or "-"
-    dns_val = (client_info or {}).get("wg_dns") or getattr(app_config, "WG_PANEL_DNS", "1.1.1.1, 8.8.8.8")
-    mtu_val = (client_info or {}).get("wg_mtu") or getattr(app_config, "WG_PANEL_MTU", 1280)
-
-    vol = order.get("volume", 0)
-    days = order.get("days", 30)
-    if lang == "en":
-        vol_str = f"{vol} GB" if float(vol or 0) >= 1 else f"{int(round(float(vol or 0) * 1024))} MB"
-        header = (
-            f"<b>{emoji('check', '🔒')} WireGuard Service #{order_id}</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"📂 <b>Category:</b> {html.escape(str(category_name))}\n"
-            f"🌐 <b>Panel:</b> WireGuard ({html.escape(cfg_file)})\n"
-            f"👤 <b>Peer Name:</b> <code>{html.escape(peer_name)}</code>\n"
-            f"📡 <b>Assigned IP:</b> <code>{html.escape(str(peer_ip))}</code>\n"
-            f"🧭 <b>DNS / MTU:</b> <code>{html.escape(str(dns_val))}</code> | <code>{mtu_val}</code>\n"
-            f"📦 <b>Package:</b> {vol_str} • {days} days\n"
-        )
-    else:
-        vol_f = float(vol or 0)
-        vol_str = (
-            f"{vol_f:.0f} گیگابایت"
-            if vol_f >= 1 and vol_f.is_integer()
-            else (f"{vol_f:g} گیگابایت" if vol_f >= 1 else f"{int(round(vol_f * 1024))} مگابایت")
-        )
-        header = (
-            f"<b>{emoji('check', '🔒')} سرویس وایرگارد #{order_id}</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"📂 <b>دسته:</b> {html.escape(str(category_name))}\n"
-            f"🌐 <b>سرور/اینترفیس:</b> WireGuard (<code>{html.escape(cfg_file)}</code>)\n"
-            f"👤 <b>نام کلاینت:</b> <code>{html.escape(peer_name)}</code>\n"
-            f"📡 <b>IP اختصاصی:</b> <code>{html.escape(str(peer_ip))}</code>\n"
-            f"🧭 <b>DNS / MTU:</b> <code>{html.escape(str(dns_val))}</code> | <code>{mtu_val}</code>\n"
-            f"📦 <b>تعرفه:</b> {vol_str} • {days} روزه\n"
-        )
-
+    title, vol_display = wg_build_config_title(
+        order, client_info, lang=lang, premium_emoji_fn=premium_emoji_fn
+    )
+    traffic_block = ""
     if client_info:
         traffic_block = format_traffic_info(
             client_info,
@@ -905,99 +980,71 @@ def wg_build_specs_caption(
                 else (f"{d_cnt}d" if d_cnt else f"{h_cnt}h") + " (starts on 1st connection)"
             )
             traffic_block = traffic_block.replace("نامحدود", wait_str).replace("Unlimited", wait_str)
-        header += f"\n{traffic_block}\n"
-    else:
-        if order.get("is_test"):
-            header += (
-                "\n🎁 <b>اکانت تست وایرگارد</b>\n"
-                if lang == "fa"
-                else "\n🎁 <b>WireGuard Test Account</b>\n"
-            )
-        else:
-            note = (
-                "\n<i>⏱ آمار لحظه‌ای مصرف با دریافت زنده از پنل بالا نمایش داده می‌شود.</i>\n"
-                if lang == "fa"
-                else "\n<i>⏱ Live usage statistics are synced directly from WireGuard panel.</i>\n"
-            )
-            header += note
+        if traffic_block and not traffic_block.startswith("\n"):
+            traffic_block = f"\n{traffic_block}"
 
-    footer = (
-        "\n📥 <b>نحوه اتصال:</b> فایل <code>.conf</code> را در اپلیکیشن WireGuard وارد کنید یا کارت QR را اسکن نمایید."
-        if lang == "fa"
-        else "\n📥 <b>How to connect:</b> Import the <code>.conf</code> file into the official WireGuard app or scan the QR card."
-    )
-    return header + footer
+    return f"{title} ({vol_display}){traffic_block}"
 
 
 def wg_build_config_view_keyboard(
     order_id: Any,
     lang: str = "fa",
     *,
+    is_test: bool = False,
     show_qr_button: bool = True,
     show_back_configs: bool = True,
 ) -> InlineKeyboardMarkup:
-    """Build custom WireGuard-tailored action buttons for customer views & delivery."""
-    rows: List[List[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text=_wt("🔄 تمدید همین سرویس", "🔄 Extend Service", lang),
-                callback_data=f"extend_service_{order_id}",
-                style="success",
-            )
-        ],
-    ]
-
-    row2: List[InlineKeyboardButton] = [
-        InlineKeyboardButton(
-            text=_wt("📁 فایل کانفیگ (.conf)", "📁 Download .conf File", lang),
-            callback_data=f"wireguard_file_{order_id}",
-            style="primary",
+    """Build Sanaei-aligned WireGuard service keyboard (red WG button, daily usage, rotate, guides)."""
+    rows: List[List[InlineKeyboardButton]] = []
+    if not is_test:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=_wt("🔄 تمدید همین سرویس", "🔄 Extend Service", lang),
+                    callback_data=f"extend_service_{order_id}",
+                    style="success",
+                )
+            ]
         )
-    ]
-    if show_qr_button:
-        row2.append(
-            InlineKeyboardButton(
-                text=_wt("📱 کارت QR وایرگارد", "📱 WireGuard QR Card", lang),
-                callback_data=f"sub_qr_{order_id}",
-            )
-        )
-    rows.append(row2)
 
     rows.append(
         [
             InlineKeyboardButton(
-                text=_wt("📝 متن کانفیگ", "📝 Config Text", lang),
-                callback_data=f"show_text_{order_id}",
+                text=_wt("🔴 کانفیگ WireGuard", "🔴 WireGuard Config", lang),
+                callback_data=f"wireguard_config_{order_id}",
+                style="danger",
             ),
             InlineKeyboardButton(
                 text=_wt("📊 آمار مصرف روزانه", "📊 Daily Usage", lang),
-                callback_data=f"daily_usage_{order_id}",
+                callback_data=f"daily_usage_{order_id}_0",
+                style="primary",
             ),
         ]
     )
 
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text=_wt("🔑 تغییر کلید و آی‌پی", "🔑 Rotate Key & IP", lang),
-                callback_data=f"change_link_{order_id}_0",
-            )
-        ]
-    )
+    if not is_test:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=_wt("🔑 تغییر کلید و آی‌پی", "🔑 Rotate Key & IP", lang),
+                    callback_data=f"change_link_{order_id}_0",
+                )
+            ]
+        )
 
     rows.append(
         [
             InlineKeyboardButton(
                 text=_wt("📱 اندروید", "📱 Android", lang),
-                callback_data=f"platform_android_{order_id}",
+                callback_data=f"platform_android_{order_id}_0",
             ),
             InlineKeyboardButton(
                 text=_wt("🍏 آیفون", "🍏 iPhone", lang),
-                callback_data=f"platform_ios_{order_id}",
+                callback_data=f"platform_ios_{order_id}_0",
             ),
             InlineKeyboardButton(
                 text=_wt("💻 ویندوز", "💻 Windows", lang),
-                callback_data=f"platform_windows_{order_id}",
+                callback_data=f"platform_windows_{order_id}_0",
             ),
         ]
     )
@@ -1014,6 +1061,7 @@ def wg_build_config_view_keyboard(
         InlineKeyboardButton(
             text=_wt("🏠 منوی اصلی", "🏠 Main Menu", lang),
             callback_data="back_to_main",
+            style="primary",
         )
     )
     rows.append(bottom_row)
@@ -1029,20 +1077,28 @@ async def wg_deliver_config(
     premium_emoji_fn: Optional[Callable[[str, str], str]] = None,
 ) -> bool:
     """
-    Deliver a WireGuard-panel service to the customer cleanly:
-    1. Sends ONLY the custom WireGuard QR Card photo (`wireguard_card_generator`).
-    2. Sends the `.conf` file with full specs underneath it and tailored action buttons.
-    Never exposes Xray subscription URLs.
+    Deliver a WireGuard-panel service cleanly:
+    1. Send ONLY the WireGuard QR card photo (no extra caption).
+    2. Send ONLY the `.conf` file (clean short name, no extra caption).
+    3. Send the clean Sanaei-style service summary & action keyboard.
     """
     order = orders.get(str(order_id))
     if not isinstance(order, dict):
         return False
 
-    conf_text = await wg_ensure_conf_text(order_id, order=order)
+    conf_text, models = await asyncio.gather(
+        wg_ensure_conf_text(order_id, order=order, force_refresh=True),
+        wg_fetch_order_models(order),
+    )
     if not conf_text:
         return False
 
-    client_info, traffic_data, _ = await wg_fetch_order_models(order)
+    client_info, traffic_data, _ = models
+    is_test = bool(
+        order.get("type") == "test"
+        or order.get("is_test")
+        or str(order.get("email") or "").startswith("test_")
+    )
     caption = wg_build_specs_caption(
         order_id,
         order,
@@ -1051,9 +1107,11 @@ async def wg_deliver_config(
         lang=lang,
         premium_emoji_fn=premium_emoji_fn,
     )
-    keyboard = wg_build_config_view_keyboard(order_id, lang=lang, show_qr_button=True)
+    keyboard = wg_build_config_view_keyboard(
+        order_id, lang=lang, is_test=is_test
+    )
 
-    # 1. Custom WireGuard QR Card (project's existing cyberpunk template)
+    # 1. Clean QR Card photo only
     try:
         qr_photo = await asyncio.to_thread(
             generate_wireguard_qr_code,
@@ -1061,47 +1119,27 @@ async def wg_deliver_config(
             int(order_id) if str(order_id).isdigit() else 0,
             {"lang": lang, "order_id": order_id},
         )
-        qr_caption = _wt(
-            f"📱 <b>کارت QR وایرگارد — سفارش #{order_id}</b>\nکافیست از داخل اپلیکیشن WireGuard اسکن کنید.",
-            f"📱 <b>WireGuard QR Card — Order #{order_id}</b>\nScan directly inside the WireGuard app.",
-            lang,
-        )
-        await bot.send_photo(
-            user_id,
-            photo=qr_photo,
-            caption=qr_caption,
-            parse_mode=ParseMode.HTML,
-        )
+        await bot.send_photo(user_id, photo=qr_photo)
     except Exception as exc:
         logger.warning("Failed sending WireGuard QR card on delivery #%s: %s", order_id, exc)
 
-    # 2. WireGuard `.conf` document with specs underneath
+    # 2. Clean `.conf` document only
     doc_file = BufferedInputFile(
         conf_text.encode("utf-8"),
         filename=wg_build_conf_filename(order_id, order),
     )
-    if len(caption) <= 1000:
-        await bot.send_document(
-            user_id,
-            document=doc_file,
-            caption=caption,
-            reply_markup=keyboard,
-            parse_mode=ParseMode.HTML,
-        )
-    else:
-        await bot.send_document(
-            user_id,
-            document=doc_file,
-            caption=_wt(f"📁 فایل کانفیگ WireGuard — سفارش #{order_id}", f"📁 WireGuard Config — Order #{order_id}", lang),
-            parse_mode=ParseMode.HTML,
-        )
-        await bot.send_message(
-            user_id,
-            caption,
-            reply_markup=keyboard,
-            parse_mode=ParseMode.HTML,
-        )
+    try:
+        await bot.send_document(user_id, document=doc_file)
+    except Exception as exc:
+        logger.warning("Failed sending WireGuard .conf on delivery #%s: %s", order_id, exc)
 
+    # 3. Clean Sanaei-style summary card + action keyboard
+    await bot.send_message(
+        user_id,
+        caption,
+        reply_markup=keyboard,
+        parse_mode=ParseMode.HTML,
+    )
     return True
 
 
@@ -1187,19 +1225,29 @@ def wg_get_platform_guide_content(
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=dl_label, url=app_url)],
+            [InlineKeyboardButton(text=dl_label, url=app_url, style="success")],
             [
                 InlineKeyboardButton(
-                    text=_wt("📁 دریافت فایل .conf", "📁 Get .conf File", lang),
+                    text=_wt("🔴 کانفیگ WireGuard", "🔴 WireGuard Config", lang),
+                    callback_data=f"wireguard_config_{order_id}",
+                    style="danger",
+                ),
+                InlineKeyboardButton(
+                    text=_wt("📥 دریافت فایل WireGuard", "📥 Download WireGuard File", lang),
                     callback_data=f"wireguard_file_{order_id}",
                     style="primary",
-                )
+                ),
             ],
             [
                 InlineKeyboardButton(
-                    text=_wt("🔙 بازگشت به سرویس", "🔙 Back to Service", lang),
+                    text=_wt("🔙 بازگشت به کانفیگ", "🔙 Back to Config", lang),
                     callback_data=f"platform_back_{order_id}_0",
-                )
+                ),
+                InlineKeyboardButton(
+                    text=_wt("🏠 منوی اصلی", "🏠 Main Menu", lang),
+                    callback_data="back_to_main",
+                    style="primary",
+                ),
             ],
         ]
     )
@@ -1252,49 +1300,38 @@ async def wg_send_conf_document(
     order: dict,
     lang: str = "fa",
     *,
-    include_specs: bool = True,
-) -> bool:
-    """Send `.conf` file for a WG-panel order (with specs underneath if requested)."""
-    conf_text = await wg_ensure_conf_text(order_id, order=order)
-    if not conf_text:
-        return False
-
-    caption = _wt(
-        f"📁 فایل کانفیگ WireGuard برای سفارش #{order_id}",
-        f"📁 WireGuard .conf file for order #{order_id}",
-        lang,
-    )
-    if include_specs:
-        client_info, traffic_data, _ = await wg_fetch_order_models(order)
-        full_specs = wg_build_specs_caption(order_id, order, client_info, traffic_data, lang=lang)
-        if len(full_specs) <= 1000:
-            caption = full_specs
+    include_specs: bool = False,
+) -> Any:
+    """Send ONLY the clean `.conf` file for a WG-panel order (fresh from panel)."""
+    conf_text = await wg_ensure_conf_text(order_id, order=order, force_refresh=True)
+    if not conf_text or not bot:
+        return None
 
     doc_file = BufferedInputFile(
         conf_text.encode("utf-8"),
         filename=wg_build_conf_filename(order_id, order),
     )
-    await bot.send_document(
+    return await bot.send_document(
         chat_id,
         document=doc_file,
-        caption=caption,
-        parse_mode=ParseMode.HTML,
+        caption=None,
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text=_wt("📱 کارت QR وایرگارد", "📱 WireGuard QR Card", lang),
-                        callback_data=f"sub_qr_{order_id}",
+                        text=_wt("🔙 بازگشت به کانفیگ", "🔙 Back to Config", lang),
+                        callback_data=f"view_config_{order_id}",
+                        style="primary",
                     ),
                     InlineKeyboardButton(
-                        text=_wt("🔙 بازگشت به سرویس", "🔙 Back to Service", lang),
-                        callback_data=f"view_config_{order_id}",
+                        text=_wt("🏠 منوی اصلی", "🏠 Main Menu", lang),
+                        callback_data="back_to_main",
+                        style="danger",
                     ),
                 ]
             ]
         ),
     )
-    return True
 
 
 async def wg_send_qr_card(
@@ -1304,9 +1341,9 @@ async def wg_send_qr_card(
     order: dict,
     lang: str = "fa",
 ) -> bool:
-    """Send the custom WireGuard QR Card photo (`wireguard_card_generator`) for a WG-panel order."""
-    conf_text = await wg_ensure_conf_text(order_id, order=order)
-    if not conf_text:
+    """Send ONLY the clean WireGuard QR Card photo (`wireguard_card_generator`) for a WG-panel order."""
+    conf_text = await wg_ensure_conf_text(order_id, order=order, force_refresh=True)
+    if not conf_text or not bot:
         return False
 
     qr_photo = await asyncio.to_thread(
@@ -1315,35 +1352,31 @@ async def wg_send_qr_card(
         int(order_id) if str(order_id).isdigit() else 0,
         {"lang": lang, "order_id": order_id},
     )
-    client_info, traffic_data, _ = await wg_fetch_order_models(order)
-    specs = wg_build_specs_caption(order_id, order, client_info, traffic_data, lang=lang)
-    caption = (
-        specs
-        if len(specs) <= 1000
-        else _wt(
-            f"📱 <b>کارت QR وایرگارد — سفارش #{order_id}</b>\nاسکن با دوربین اپلیکیشن WireGuard",
-            f"📱 <b>WireGuard QR Card — Order #{order_id}</b>\nScan using the WireGuard app camera",
-            lang,
-        )
-    )
     await bot.send_photo(
         chat_id,
         photo=qr_photo,
-        caption=caption,
-        parse_mode=ParseMode.HTML,
+        caption=None,
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text=_wt("📁 فایل کانفیگ (.conf)", "📁 Download .conf File", lang),
+                        text=_wt("📥 دریافت فایل WireGuard", "📥 Download WireGuard File", lang),
                         callback_data=f"wireguard_file_{order_id}",
+                        style="success",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        text=_wt("🔙 بازگشت به کانفیگ", "🔙 Back to Config", lang),
+                        callback_data=f"view_config_{order_id}",
                         style="primary",
                     ),
                     InlineKeyboardButton(
-                        text=_wt("🔙 بازگشت به سرویس", "🔙 Back to Service", lang),
-                        callback_data=f"view_config_{order_id}",
+                        text=_wt("🏠 منوی اصلی", "🏠 Main Menu", lang),
+                        callback_data="back_to_main",
+                        style="danger",
                     ),
-                ]
+                ],
             ]
         ),
     )

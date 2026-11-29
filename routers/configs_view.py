@@ -640,7 +640,7 @@ async def show_platform_guide(callback: CallbackQuery, platform: str):
         return
 
     order = orders.get(str(order_id))
-    if not order or order.get("user_id") != callback.from_user.id or not order.get("config_link"):
+    if not order or order.get("user_id") != callback.from_user.id or not (order.get("config_link") or order.get("wg_config_text")):
         await callback.answer(
             t('config_not_found_3169491e56', lang),
             show_alert=True,
@@ -901,7 +901,7 @@ async def _render_single_config_text(
     volume = order.get("volume", 0)
     days = order.get("days", 0)
     price = order.get("price", 0)
-    config_link = order["config_link"]
+    config_link = order.get("config_link") or order.get("wg_config_text") or ""
 
     user_states[user_id]["current_config"] = {
         "order_id": order_id,
@@ -915,10 +915,16 @@ async def _render_single_config_text(
         is_wg_panel_order,
         wg_build_config_view_keyboard,
         wg_build_specs_caption,
+        wg_ensure_conf_text,
         wg_fetch_order_models,
     )
     if is_wg_panel_order(order):
-        wg_client, wg_traffic, _ = await wg_fetch_order_models(order)
+        await _delete_downloaded_files(user_id, callback.message.chat.id)
+        _, wg_models = await asyncio.gather(
+            wg_ensure_conf_text(order_id, order=order, force_refresh=True),
+            wg_fetch_order_models(order),
+        )
+        wg_client, wg_traffic, _ = wg_models
         wg_caption = wg_build_specs_caption(
             order_id,
             order,
@@ -927,7 +933,15 @@ async def _render_single_config_text(
             lang=lang,
             premium_emoji_fn=premium_emoji,
         )
-        wg_markup = wg_build_config_view_keyboard(order_id, lang=lang, show_qr_button=True)
+        if _is_test_order(order):
+            test_emoji, test_name = get_test_service_display(lang)
+            light_emoji = premium_emoji('light', '💡')
+            home_emoji = premium_emoji('home', '🏠')
+            note_args = (test_emoji, html.escape(test_name), light_emoji, home_emoji)
+            wg_caption += t('test_service_note', lang, fa_parts=lambda: note_args, en_parts=lambda: note_args)
+        wg_markup = wg_build_config_view_keyboard(
+            order_id, lang=lang, is_test=_is_test_order(order)
+        )
         try:
             await callback.message.edit_text(
                 wg_caption,
@@ -1026,14 +1040,15 @@ async def platform_back_to_config(callback: CallbackQuery):
         return
 
     order = orders.get(str(order_id))
-    if not order or order.get("user_id") != callback.from_user.id or not order.get("config_link"):
+    if not order or order.get("user_id") != callback.from_user.id or not (order.get("config_link") or order.get("wg_config_text")):
         await callback.answer(
             t('config_not_found_3169491e56', lang),
             show_alert=True,
         )
         return
 
-    if show_qr:
+    from services.wg_panel_service import is_wg_panel_order as _is_wg_back
+    if show_qr and not _is_wg_back(order):
         try:
             await callback.message.delete()
         except Exception as e:
@@ -1044,7 +1059,7 @@ async def platform_back_to_config(callback: CallbackQuery):
             order.get("volume", 0),
             order.get("days", 0),
             order.get("price", 0),
-            order["config_link"],
+            order.get("config_link") or order.get("wg_config_text"),
             lang,
         )
     else:
@@ -1068,7 +1083,7 @@ async def _render_config_page(callback: CallbackQuery, order_id: int, page: int 
         wg_ensure_conf_text,
     )
     if is_wg_panel_order(order):
-        conf_text = await wg_ensure_conf_text(order_id, order=order)
+        conf_text = await wg_ensure_conf_text(order_id, order=order, force_refresh=True)
         if not conf_text:
             await callback.answer(t('wireguard_config_not_found_f_fba79541b5', lang), show_alert=True)
             return
@@ -1391,71 +1406,48 @@ async def show_config_text(callback: CallbackQuery):
 
 @router.callback_query(F.data.regexp(r"^wireguard_config_\d+$"))
 async def show_wireguard_config(callback: CallbackQuery):
-    """نمایش کانفیگ WireGuard و دکمه بازگشت به صفحه کانفیگ."""
-    lang = get_user(callback.from_user.id).get("lang", "fa")
+    """نمایش کانفیگ WireGuard (کارت QR + متن کانفیگ + دکمه سبز دریافت فایل) و بازگشت."""
+    user_id = callback.from_user.id
+    lang = get_user(user_id).get("lang", "fa")
     order_id = int(callback.data.split("_")[2])
     order = orders.get(str(order_id))
-    from services.wg_panel_service import (
-        is_wg_panel_order,
-        wg_build_config_text_keyboard,
-        wg_ensure_conf_text,
-    )
-    if order and order.get("user_id") == callback.from_user.id and is_wg_panel_order(order):
-        conf_text = await wg_ensure_conf_text(order_id, order=order)
-        if not conf_text:
+    from services.wg_panel_service import is_wg_panel_order, wg_ensure_conf_text
+
+    if order and order.get("user_id") == user_id and is_wg_panel_order(order):
+        config_text = await wg_ensure_conf_text(order_id, order=order, force_refresh=True)
+        if not config_text:
             await callback.answer(t('wireguard_config_not_found_f_fba79541b5', lang), show_alert=True)
             return
-        wg_body = t(
-            'b_wireguard_configuration_b_30ebbaeb87',
-            lang,
-            fa_parts=lambda: (f'{html.escape(conf_text)}',),
-            en_parts=lambda: (f'{html.escape(conf_text)}',),
-        )
-        wg_kb = wg_build_config_text_keyboard(order_id, conf_text, lang)
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
-        bot = get_bot()
-        if bot:
-            await bot.send_message(
-                callback.message.chat.id,
-                wg_body,
-                parse_mode=ParseMode.HTML,
-                reply_markup=wg_kb,
+    else:
+        matches = await _get_order_wireguard_clients(order_id)
+        if not matches:
+            await callback.answer(
+                t('wireguard_config_not_found_f_fba79541b5', lang),
+                show_alert=True,
             )
-        await safe_answer(callback)
-        return
+            return
 
-    matches = await _get_order_wireguard_clients(order_id)
-    if not matches:
-        await callback.answer(
-            t('wireguard_config_not_found_f_fba79541b5', lang),
-            show_alert=True,
-        )
-        return
-
-    wireguard = matches[0]
-    order = orders.get(str(order_id))
-    wg_fallbacks = _get_wireguard_fallback_hosts(order)
-    try:
-        config_text = build_wireguard_config(
-            wireguard["inbound"],
-            wireguard["client"],
-            app_config.SENAI_PANEL_URL,
-            fallback_hosts=wg_fallbacks,
-        )
-    except (TypeError, ValueError) as error:
-        logger.warning(
-            'Failed to generate WireGuard text for order #%s: %s',
-            order_id,
-            error,
-        )
-        await callback.answer(
-            t('failed_to_build_wireguard_con_532e1858a7', lang),
-            show_alert=True,
-        )
-        return
+        wireguard = matches[0]
+        order = orders.get(str(order_id))
+        wg_fallbacks = _get_wireguard_fallback_hosts(order)
+        try:
+            config_text = build_wireguard_config(
+                wireguard["inbound"],
+                wireguard["client"],
+                app_config.SENAI_PANEL_URL,
+                fallback_hosts=wg_fallbacks,
+            )
+        except (TypeError, ValueError) as error:
+            logger.warning(
+                'Failed to generate WireGuard text for order #%s: %s',
+                order_id,
+                error,
+            )
+            await callback.answer(
+                t('failed_to_build_wireguard_con_532e1858a7', lang),
+                show_alert=True,
+            )
+            return
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
@@ -1485,16 +1477,29 @@ async def show_wireguard_config(callback: CallbackQuery):
     bot = get_bot()
     if bot:
         qr_img = await asyncio.to_thread(generate_wireguard_qr_code, config_text, order_id, {'lang': lang})
-        await bot.send_photo(
-            callback.message.chat.id,
-            qr_img,
-            caption=(
-                t('b_wireguard_configuration_b_30ebbaeb87', lang, fa_parts=lambda: (f'{html.escape(config_text)}',), en_parts=lambda: (f'{html.escape(config_text)}',))
-            ),
-            parse_mode=ParseMode.HTML,
-            reply_markup=keyboard,
+        caption_text = t(
+            'b_wireguard_configuration_b_30ebbaeb87',
+            lang,
+            fa_parts=lambda: (f'{html.escape(config_text)}',),
+            en_parts=lambda: (f'{html.escape(config_text)}',),
         )
-    await callback.answer()
+        if len(caption_text) <= 1024:
+            await bot.send_photo(
+                callback.message.chat.id,
+                qr_img,
+                caption=caption_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        else:
+            await bot.send_photo(callback.message.chat.id, qr_img)
+            await bot.send_message(
+                callback.message.chat.id,
+                caption_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+    await safe_answer(callback)
 
 
 @router.callback_query(F.data.regexp(r"^wireguard_file_\d+$"))
@@ -1506,17 +1511,19 @@ async def send_wireguard_config_file(callback: CallbackQuery):
     order = orders.get(str(order_id))
     from services.wg_panel_service import is_wg_panel_order, wg_send_conf_document
     if order and order.get("user_id") == user_id and is_wg_panel_order(order):
-        sent = await wg_send_conf_document(
+        sent_msg = await wg_send_conf_document(
             get_bot(),
             callback.message.chat.id,
             order_id,
             order,
             lang=lang,
-            include_specs=True,
+            include_specs=False,
         )
-        if not sent:
+        if not sent_msg:
             await callback.answer(t('wireguard_config_not_found_f_fba79541b5', lang), show_alert=True)
             return
+        if hasattr(sent_msg, "message_id"):
+            track_downloaded_file(user_id, sent_msg.message_id, callback.message.chat.id)
         await safe_answer(callback)
         return
 
@@ -1682,7 +1689,7 @@ async def show_subscription_qr(callback: CallbackQuery):
 
     lang = get_user(user_id).get('lang', 'fa')
     order = orders.get(str(order_id))
-    if not order or order.get('user_id') != user_id or not order.get('config_link'):
+    if not order or order.get('user_id') != user_id or not (order.get('config_link') or order.get('wg_config_text')):
         await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
         return
 
@@ -1766,7 +1773,7 @@ async def my_configs(callback: CallbackQuery):
         o for o in valid_orders.values()
         if o.get('user_id') == user_id
         and o.get('status') in ("approved", "inactive")
-        and o.get('config_link')
+        and (o.get('config_link') or o.get('wg_config_text'))
     ]
 
     if log_system:
@@ -2089,7 +2096,7 @@ async def _render_all_configs_page(callback: CallbackQuery, page: int = 0):
         o for o in valid_orders.values()
         if o.get('user_id') == user_id
         and o.get('status') in ("approved", "inactive")
-        and o.get('config_link')
+        and (o.get('config_link') or o.get('wg_config_text'))
     ]
 
     if not configs_list:
@@ -2167,24 +2174,15 @@ async def _render_all_configs_page(callback: CallbackQuery, page: int = 0):
             v = f"{volume:.1f}".rstrip('0').rstrip('.')
             volume_display = f"{v} گیگ" if lang == "fa" else f"{v} GB"
 
-        from services.wg_panel_service import (
-            get_order_wg_config_file,
-            get_order_wg_peer_name,
-            is_wg_panel_order,
-        )
+        from services.wg_panel_service import is_wg_panel_order
         if is_wg_panel_order(c):
-            peer_name = html.escape(str(get_order_wg_peer_name(c) or "-"))
-            wg_cfg = html.escape(get_order_wg_config_file(c))
-            peer_ip = html.escape(str(c.get("wg_peer_ip") or "-"))
             wg_hint = (
-                f"📁 <i>فایل .conf و کارت QR داخل سرویس #{c.get('order_id')} در «کانفیگ‌های من» قرار دارد.</i>"
+                f"🔴 <i>برای دریافت فایل و کد WireGuard از «کانفیگ‌های من» وارد سرویس #{c.get('order_id')} شوید.</i>"
                 if lang == "fa"
-                else f"📁 <i>Open service #{c.get('order_id')} in My Configs for .conf file & QR card.</i>"
+                else f"🔴 <i>Open service #{c.get('order_id')} in My Configs for WireGuard file & QR.</i>"
             )
             text += (
-                f"{title} ({volume_display}) 🔒 WireGuard\n"
-                f"👤 <code>{peer_name}</code> | <code>{peer_ip}</code> | <code>{wg_cfg}</code>"
-                f"{traffic_info}\n\n"
+                f"{title} ({volume_display}){traffic_info}\n\n"
                 f"{wg_hint}\n\n"
                 f"   ━━━━━━━━━━━━━━━━━━━━\n\n"
             )
@@ -2291,7 +2289,7 @@ async def view_single_config(callback: CallbackQuery):
         return
 
     order = orders.get(str(order_id))
-    if not order or order.get('user_id') != user_id or not order.get('config_link'):
+    if not order or order.get('user_id') != user_id or not (order.get('config_link') or order.get('wg_config_text')):
         await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
         return
 

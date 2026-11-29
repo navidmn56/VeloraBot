@@ -5428,12 +5428,19 @@ async def handle_daily_usage_button(callback: CallbackQuery):
     from services.wg_panel_service import is_wg_panel_order, wg_fetch_order_models
     _du_order = orders.get(str(order_id))
     if _du_order and is_wg_panel_order(_du_order):
+        _wg_du_cache = {}
+
+        async def _get_wg_models():
+            if 'res' not in _wg_du_cache:
+                _wg_du_cache['res'] = await wg_fetch_order_models(_du_order)
+            return _wg_du_cache['res']
+
         async def _wg_traffic_fn(_email: str):
-            _, tr, _ = await wg_fetch_order_models(_du_order)
+            _, tr, _ = await _get_wg_models()
             return tr
 
         async def _wg_info_fn(_email: str):
-            ci, _, _ = await wg_fetch_order_models(_du_order)
+            ci, _, _ = await _get_wg_models()
             return ci
 
         await handle_daily_usage_request(
