@@ -60,16 +60,17 @@ async def bot_update_menu(callback: CallbackQuery):
     admin_id = callback.from_user.id
     lang = get_user(admin_id).get("lang", "fa")
 
-    loading_text = (
-        "🔍 Checking GitHub for the latest commit..."
-        if lang == "en"
-        else "🔍 در حال بررسی آخرین کامیت در گیت‌هاب..."
-    )
-    await safe_answer(callback, loading_text)
-
     status_info = await check_for_updates(force=True)
     text, kb = build_update_prompt_view(lang, status_info, origin="panel")
     await safe_edit_message(callback, text=text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+    if status_info.get("error") and not status_info.get("commit"):
+        toast = "⚠️ خطا در ارتباط با گیت‌هاب" if lang != "en" else "⚠️ Failed to check GitHub"
+    elif status_info.get("update_available"):
+        toast = "🆕 آپدیت جدید در گیت‌هاب موجود است!" if lang != "en" else "🆕 New update available!"
+    else:
+        toast = "✅ ربات روی آخرین نسخه است" if lang != "en" else "✅ Bot is already up to date"
+    await safe_answer(callback, toast)
 
 
 @router.message(Command("update"), IsAdmin())
@@ -99,9 +100,9 @@ async def bot_update_dismiss(callback: CallbackQuery):
     except Exception:
         try:
             dismissed_text = (
-                "⏳ Dismissed. You can always update from the first button in the Admin Panel."
+                "⏳ Dismissed. You can always check updates from the first button in the Admin Panel."
                 if lang == "en"
-                else "⏳ اعلان بسته شد. هر زمان خواستید از اولین دکمه در پنل ادمین («آپدیت ربات») اقدام کنید."
+                else "⏳ اعلان بسته شد. هر زمان خواستید از اولین دکمه در پنل ادمین («بررسی آپدیت») اقدام کنید."
             )
             await callback.message.edit_text(dismissed_text)
         except Exception:
@@ -153,19 +154,17 @@ async def _execute_update_flow(callback: CallbackQuery, force: bool = False) -> 
     )
 
     progress_text = (
-        "⏳ <b>Starting Automated Bot Update...</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "1️⃣ Saving bot database before shutdown\n"
-        "2️⃣ Fetching latest <code>install.sh</code> from GitHub\n"
-        "3️⃣ Running root updater (backup, sync, restart & health check)\n\n"
-        "🔔 <i>The result (or any error / rollback details) will appear right here automatically.</i>"
+        "⏳ <b>Starting Automated Bot Update...</b>\n\n"
+        "1️⃣ Saving database before shutdown\n"
+        "2️⃣ Downloading latest <code>install.sh</code> from GitHub\n"
+        "3️⃣ Running root updater, restart & health check\n\n"
+        "🔔 <i>The result or any error / rollback info will appear right here.</i>"
         if is_en
-        else "⏳ <b>در حال شروع آپدیت خودکار ربات...</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "1️⃣ ذخیره‌سازی کامل دیتابیس قبل از خاموشی ربات\n"
-        "2️⃣ دریافت جدیدترین <code>install.sh</code> از گیت‌هاب و انتخاب آپدیت خودکار\n"
-        "3️⃣ تهیه بکاپ، همگام‌سازی فایل‌ها، بررسی خطا و ری‌استارت سرویس\n\n"
-        "🔔 <i>نتیجه نهایی، خطای احتمالی یا ریکاوری نسخه قبلی پس از اتمام در همین‌جا نمایش داده می‌شود.</i>"
+        else "⏳ <b>در حال شروع آپدیت خودکار ربات...</b>\n\n"
+        "1️⃣ ذخیره دیتابیس قبل از خاموشی ربات\n"
+        "2️⃣ دریافت آخرین <code>install.sh</code> از گیت‌هاب\n"
+        "3️⃣ اجرای آپدیت روت، ری‌استارت و تست سلامت\n\n"
+        "🔔 <i>نتیجه نهایی یا خطای احتمالی و وضعیت ریکاوری همین‌جا اعلام می‌شود.</i>"
     )
     await safe_edit_message(callback, text=progress_text, reply_markup=None, parse_mode=ParseMode.HTML)
 

@@ -423,63 +423,57 @@ def build_update_prompt_view(
     if err and not commit:
         if is_en:
             text = (
-                "🔄 <b>Bot Update Manager</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📦 <b>Installed Version:</b> <code>{installed_disp}</code>\n"
-                f"⚠️ <b>GitHub Check Error:</b> <code>{safe_html(err, max_length=300)}</code>\n\n"
-                "You can retry checking or run a force update via <code>install.sh</code>."
+                "🔄 <b>Bot Update Manager</b>\n\n"
+                f"📦 <b>Installed:</b> <code>{installed_disp}</code>\n"
+                f"⚠️ <b>GitHub Error:</b> <code>{safe_html(err, max_length=300)}</code>\n\n"
+                "Tap <b>Check Again</b> to retry."
             )
         else:
             text = (
-                "🔄 <b>مدیریت آپدیت ربات</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📦 <b>نسخه فعلی سرور:</b> <code>{installed_disp}</code>\n"
-                f"⚠️ <b>خطا در ارتباط با گیت‌هاب:</b>\n<code>{safe_html(err, max_length=300)}</code>\n\n"
-                "می‌توانید بررسی مجدد را بزنید یا مستقیماً آپدیت را اجرا کنید."
+                "🔄 <b>بررسی آپدیت ربات</b>\n\n"
+                f"📦 <b>نسخه فعلی:</b> <code>{installed_disp}</code>\n"
+                f"⚠️ <b>خطا در بررسی گیت‌هاب:</b>\n<code>{safe_html(err, max_length=300)}</code>\n\n"
+                "لطفاً گزینه <b>بررسی مجدد</b> را بزنید."
             )
     elif update_available:
         if is_en:
             text = (
-                "🆕 <b>New Bot Commit Published on GitHub!</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📦 <b>Current Version:</b> <code>{installed_disp}</code>\n"
-                f"✨ <b>Latest Commit:</b> <code>{latest_short}</code>\n"
+                "🆕 <b>New Bot Update Available!</b>\n\n"
+                f"📦 <b>Current:</b> <code>{installed_disp}</code>\n"
+                f"✨ <b>Latest:</b> <code>{latest_short}</code>\n"
                 f"👤 <b>Author:</b> {author}\n"
                 f"🕒 <b>Date:</b> <code>{commit_date}</code>\n\n"
-                f"📝 <b>Changes:</b>\n<pre>{msg_preview}</pre>\n\n"
-                "👇 Tap <b>Update Now</b> to download and apply the latest <code>install.sh</code> update automatically."
+                f"📝 <b>Changes:</b>\n<blockquote>{msg_preview}</blockquote>\n\n"
+                "👇 Tap <b>Update Now</b> to apply automatically."
             )
         else:
             text = (
-                "🆕 <b>کامیت جدید در گیت‌هاب منتشر شد!</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📦 <b>نسخه فعلی سرور:</b> <code>{installed_disp}</code>\n"
-                f"✨ <b>کامیت جدید:</b> <code>{latest_short}</code>\n"
+                "🆕 <b>آپدیت جدید ربات منتشر شد!</b>\n\n"
+                f"📦 <b>نسخه فعلی:</b> <code>{installed_disp}</code>\n"
+                f"✨ <b>نسخه جدید:</b> <code>{latest_short}</code>\n"
                 f"👤 <b>توسعه‌دهنده:</b> {author}\n"
                 f"🕒 <b>زمان:</b> <code>{commit_date}</code>\n\n"
-                f"📝 <b>توضیحات کامیت:</b>\n<pre>{msg_preview}</pre>\n\n"
-                "👇 با زدن <b>آپدیت الان</b>، آخرین نسخه <code>install.sh</code> از گیت‌هاب دریافت و ربات به‌صورت خودکار آپدیت می‌شود."
+                f"📝 <b>توضیحات کامیت:</b>\n<blockquote>{msg_preview}</blockquote>\n\n"
+                "👇 برای آپدیت خودکار گزینه <b>آپدیت الان</b> را بزنید."
             )
     else:
         if is_en:
             text = (
-                "✅ <b>Bot Is Up to Date</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📦 <b>Installed Version:</b> <code>{installed_disp}</code>\n"
-                f"✨ <b>Latest GitHub Commit:</b> <code>{latest_short}</code>\n"
+                "✅ <b>Bot Is Up to Date</b>\n\n"
+                f"📦 <b>Current:</b> <code>{installed_disp}</code>\n"
+                f"✨ <b>Latest:</b> <code>{latest_short}</code>\n"
                 f"👤 <b>Author:</b> {author}\n"
                 f"🕒 <b>Date:</b> <code>{commit_date}</code>\n\n"
-                f"📝 <b>Last Commit:</b>\n<pre>{msg_preview}</pre>"
+                f"📝 <b>Last Commit:</b>\n<blockquote>{msg_preview}</blockquote>"
             )
         else:
             text = (
-                "✅ <b>ربات روی آخرین نسخه قرار دارد</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📦 <b>نسخه فعلی سرور:</b> <code>{installed_disp}</code>\n"
-                f"✨ <b>آخرین کامیت گیت‌هاب:</b> <code>{latest_short}</code>\n"
+                "✅ <b>ربات روی آخرین نسخه قرار دارد</b>\n\n"
+                f"📦 <b>نسخه فعلی:</b> <code>{installed_disp}</code>\n"
+                f"✨ <b>آخرین کامیت:</b> <code>{latest_short}</code>\n"
                 f"👤 <b>توسعه‌دهنده:</b> {author}\n"
                 f"🕒 <b>زمان:</b> <code>{commit_date}</code>\n\n"
-                f"📝 <b>آخرین کامیت:</b>\n<pre>{msg_preview}</pre>"
+                f"📝 <b>آخرین کامیت:</b>\n<blockquote>{msg_preview}</blockquote>"
             )
 
     rows = []
@@ -503,7 +497,7 @@ def build_update_prompt_view(
                 )
             ])
     else:
-        if update_available or not commit:
+        if update_available:
             rows.append([
                 InlineKeyboardButton(
                     text="🚀 Update Now" if is_en else "🚀 آپدیت الان",
@@ -511,18 +505,10 @@ def build_update_prompt_view(
                     style="success",
                 ),
             ])
-        else:
-            rows.append([
-                InlineKeyboardButton(
-                    text="⚡ Force Re-Sync / Update" if is_en else "⚡ آپدیت / همگام‌سازی مجدد",
-                    callback_data="bot_update_force",
-                    style="primary",
-                ),
-            ])
 
         second_row = [
             InlineKeyboardButton(
-                text="🔄 Check Again" if is_en else "🔄 بررسی مجدد",
+                text="🔍 Check Again" if is_en else "🔍 بررسی مجدد",
                 callback_data="bot_update_menu",
             ),
         ]
@@ -777,16 +763,14 @@ def _format_update_result_message(result: Dict[str, Any]) -> Tuple[str, str]:
         )
         if is_en:
             full_text = (
-                "✅ <b>Bot Updated Successfully!</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📦 <b>Previous Version:</b> <code>{before_ver}</code>\n"
-                f"🚀 <b>Active Version:</b> <code>{after_ver}</code>\n\n"
-                "The service restarted and passed health checks."
+                "✅ <b>Bot Updated Successfully!</b>\n\n"
+                f"📦 <b>Previous:</b> <code>{before_ver}</code>\n"
+                f"🚀 <b>Active:</b> <code>{after_ver}</code>\n\n"
+                "Service restarted and passed health checks."
             )
         else:
             full_text = (
-                "✅ <b>آپدیت ربات با موفقیت انجام شد!</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "✅ <b>آپدیت ربات با موفقیت انجام شد!</b>\n\n"
                 f"📦 <b>نسخه قبلی:</b> <code>{before_ver}</code>\n"
                 f"🚀 <b>نسخه فعلی:</b> <code>{after_ver}</code>\n\n"
                 "سرویس ربات با موفقیت مجدد راه‌اندازی شد و تست سلامت را گذراند."
@@ -810,27 +794,25 @@ def _format_update_result_message(result: Dict[str, Any]) -> Tuple[str, str]:
         reason_block = f"\n❌ <b>Reason:</b> <code>{html.escape(err_reason)}</code>" if (err_reason and is_en) else (
             f"\n❌ <b>علت خطا:</b> <code>{html.escape(err_reason)}</code>" if err_reason else ""
         )
-        log_block = f"\n\n📋 <b>Logs:</b>\n<pre>{html.escape(log_tail)}</pre>" if (log_tail and is_en) else (
-            f"\n\n📋 <b>جزئیات لاگ:</b>\n<pre>{html.escape(log_tail)}</pre>" if log_tail else ""
+        log_block = f"\n\n📋 <b>Logs:</b>\n<blockquote><code>{html.escape(log_tail)}</code></blockquote>" if (log_tail and is_en) else (
+            f"\n\n📋 <b>جزئیات لاگ:</b>\n<blockquote><code>{html.escape(log_tail)}</code></blockquote>" if log_tail else ""
         )
         target_line = f"🎯 <b>Target:</b> <code>{target_ver}</code>\n" if (target_ver and is_en) else (
             f"🎯 <b>نسخه هدف:</b> <code>{target_ver}</code>\n" if target_ver else ""
         )
         if is_en:
             full_text = (
-                "⚠️ <b>Update Failed — Previous Version Restored!</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "⚠️ <b>Update Failed — Previous Version Restored!</b>\n\n"
                 f"{target_line}"
-                f"♻️ <b>Recovered Active Version:</b> <code>{after_ver}</code>"
+                f"♻️ <b>Recovered Version:</b> <code>{after_ver}</code>"
                 f"{reason_block}"
                 f"{log_block}"
             )
         else:
             full_text = (
-                "⚠️ <b>آپدیت انجام نشد — نسخه قبلی ریکاوری شد!</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "⚠️ <b>آپدیت انجام نشد — نسخه قبلی ریکاوری شد!</b>\n\n"
                 f"{target_line}"
-                f"♻️ <b>نسخه فعال فعلی (بکاپ بازگردانی‌شده):</b> <code>{after_ver}</code>"
+                f"♻️ <b>نسخه فعال فعلی:</b> <code>{after_ver}</code>"
                 f"{reason_block}"
                 f"{log_block}"
             )
@@ -845,21 +827,19 @@ def _format_update_result_message(result: Dict[str, Any]) -> Tuple[str, str]:
     reason_block = f"\n❌ <b>Reason:</b> <code>{html.escape(err_reason)}</code>" if (err_reason and is_en) else (
         f"\n❌ <b>علت خطا:</b> <code>{html.escape(err_reason)}</code>" if err_reason else ""
     )
-    log_block = f"\n\n📋 <b>Logs:</b>\n<pre>{html.escape(log_tail)}</pre>" if (log_tail and is_en) else (
-        f"\n\n📋 <b>جزئیات لاگ:</b>\n<pre>{html.escape(log_tail)}</pre>" if log_tail else ""
+    log_block = f"\n\n📋 <b>Logs:</b>\n<blockquote><code>{html.escape(log_tail)}</code></blockquote>" if (log_tail and is_en) else (
+        f"\n\n📋 <b>جزئیات لاگ:</b>\n<blockquote><code>{html.escape(log_tail)}</code></blockquote>" if log_tail else ""
     )
     if is_en:
         full_text = (
-            "❌ <b>Bot Update Failed!</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "❌ <b>Bot Update Failed!</b>\n\n"
             f"📦 <b>Version:</b> <code>{after_ver}</code>"
             f"{reason_block}"
             f"{log_block}"
         )
     else:
         full_text = (
-            "❌ <b>آپدیت ربات ناموفق بود!</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "❌ <b>آپدیت ربات ناموفق بود!</b>\n\n"
             f"📦 <b>نسخه فعلی:</b> <code>{after_ver}</code>"
             f"{reason_block}"
             f"{log_block}"

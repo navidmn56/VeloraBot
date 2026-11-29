@@ -4111,9 +4111,9 @@ def get_admin_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
     from services.github_updater import has_available_update_cached
     update_available = has_available_update_cached()
     if lang == "en":
-        update_btn_text = "🆕 Bot Update (New Version!)" if update_available else "🔄 Bot Update"
+        update_btn_text = "🆕 Bot Update (New Version!)" if update_available else "🔍 Check for Update"
     else:
-        update_btn_text = "🆕 آپدیت ربات (نسخه جدید!)" if update_available else "🔄 آپدیت ربات"
+        update_btn_text = "🆕 آپدیت ربات (نسخه جدید!)" if update_available else "🔍 بررسی آپدیت"
 
     return InlineKeyboardMarkup(inline_keyboard=[
         [
