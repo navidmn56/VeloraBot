@@ -242,6 +242,21 @@ TASK_DEFINITIONS: List[Dict[str, Any]] = [
         "impact_fa": "بسیار کم",
         "impact_en": "Very low",
     },
+    {
+        "id": "github_update_checker",
+        "essential": False,
+        "default_interval": 120,
+        "min_interval": 60,
+        "max_interval": 86400,
+        "presets": [60, 120, 300, 900, 1800, 3600],
+        "icon": "🔄",
+        "name_fa": "بررسی آپدیت و کامیت جدید گیت‌هاب",
+        "name_en": "GitHub Commit & Update Watcher",
+        "desc_fa": "پایش دوره‌ای برنچ main گیت‌هاب و اطلاع‌رسانی کامیت جدید در بات اصلی به ادمین.",
+        "desc_en": "Polls GitHub main branch for new commits and notifies admin directly in the main bot.",
+        "impact_fa": "بسیار کم (درخواست سبک با ETag بدون مصرف سقف API)",
+        "impact_en": "Very low (ETag conditional polling with minimal network overhead)",
+    },
 ]
 
 _TASK_DEF_MAP: Dict[str, Dict[str, Any]] = {t["id"]: t for t in TASK_DEFINITIONS}

@@ -330,6 +330,7 @@ from routers import (
     admin_packages_router,
     admin_tools_router,
     admin_tasks_router,
+    admin_updater_router,
     ai_purchase_advisor_router,
     admin_ai_router,
     ai_assistant_router,
@@ -580,6 +581,7 @@ dp.include_router(admin_orders_router)
 dp.include_router(user_account_router)
 dp.include_router(support_router)
 dp.include_router(admin_tasks_router)
+dp.include_router(admin_updater_router)
 dp.include_router(fallback_router)
 
 class CustomLogger:
@@ -4106,7 +4108,21 @@ def get_feedback_keyboard(order_id: int, lang: str = "fa") -> InlineKeyboardMark
 
 
 def get_admin_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
+    from services.github_updater import has_available_update_cached
+    update_available = has_available_update_cached()
+    if lang == "en":
+        update_btn_text = "🆕 Bot Update (New Version!)" if update_available else "🔄 Bot Update"
+    else:
+        update_btn_text = "🆕 آپدیت ربات (نسخه جدید!)" if update_available else "🔄 آپدیت ربات"
+
     return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text=update_btn_text,
+                callback_data="bot_update_menu",
+                style="success" if update_available else "primary",
+            )
+        ],
         [
             InlineKeyboardButton(text=t('orders_ecbbcfef7a', lang), callback_data="admin_orders"),
             InlineKeyboardButton(text=t('users_6c0a59394d', lang), callback_data="admin_users"),

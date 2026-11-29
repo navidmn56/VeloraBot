@@ -1417,11 +1417,45 @@ async def daily_usage_collector_worker():
     )
 
 
+async def github_update_monitor(bot: Optional[Bot] = None):
+    """بررسی دوره‌ای کامیت جدید گیت‌هاب و اطلاع‌رسانی به ادمین از طریق ربات اصلی"""
+    logger.info("GitHub commit & update monitor task started")
+    from services.github_updater import check_and_notify_new_commit
+
+    await sleep_interruptible("github_update_checker", 12.0)
+
+    while True:
+        try:
+            await wait_until_task_enabled("github_update_checker")
+            force = consume_force_run("github_update_checker")
+
+            if is_task_enabled("github_update_checker") or force:
+                started = record_task_start("github_update_checker")
+                try:
+                    await check_and_notify_new_commit(bot=bot or get_bot())
+                    record_task_finish("github_update_checker", started)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as inner_err:
+                    record_task_finish("github_update_checker", started, str(inner_err))
+                    logger.warning(f"GitHub update monitor cycle warning: {inner_err}")
+
+            await sleep_interruptible("github_update_checker", get_task_interval("github_update_checker"))
+
+        except asyncio.CancelledError:
+            logger.info("GitHub commit & update monitor task canceled")
+            break
+        except Exception as e:
+            logger.error(f"Error in GitHub update monitor: {e}", exc_info=True)
+            await sleep_interruptible("github_update_checker", 120.0)
+
+
 def start_background_tasks(bot: Bot) -> list[asyncio.Task]:
     """ایجاد و راه‌اندازی تمام تسک‌های پس‌زمینه با نام‌گذاری دقیق جهت مانیتورینگ"""
     set_bot(bot)
     from routers.admin_tools import auto_log_cleanup
     from services.server_guard import server_guard_worker
+    from services.github_updater import watch_pending_or_result_update
 
     tasks = [
         asyncio.create_task(cleanup_expired_states_task(), name="cleanup_expired_states"),
@@ -1438,6 +1472,8 @@ def start_background_tasks(bot: Bot) -> list[asyncio.Task]:
         asyncio.create_task(auto_log_cleanup(), name="auto_log_cleanup"),
         asyncio.create_task(daily_usage_collector_worker(), name="daily_usage_collector"),
         asyncio.create_task(server_guard_worker(bot=bot), name="server_guard"),
+        asyncio.create_task(github_update_monitor(bot=bot), name="github_update_checker"),
+        asyncio.create_task(watch_pending_or_result_update(bot=bot, initial_delay=2.0), name="startup_update_result_reporter"),
     ]
 
     logger.info(f"✅ {len(tasks)} Background tasks created:")

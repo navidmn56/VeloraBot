@@ -483,6 +483,14 @@ from routers.admin_tasks import (
     admin_task_manager,
     task_mgr_server_check,
 )
+from routers.admin_updater import (
+    router as admin_updater_router,
+    set_bot as set_admin_updater_bot,
+    bot_update_menu,
+    bot_update_now,
+    bot_update_force,
+    bot_update_dismiss,
+)
 
 
 def set_bot_for_all_routers(bot: Bot):
@@ -504,6 +512,7 @@ def set_bot_for_all_routers(bot: Bot):
     set_payments_bot(bot)
     set_admin_orders_bot(bot)
     set_admin_tasks_bot(bot)
+    set_admin_updater_bot(bot)
 
 
 __all__ = [
@@ -519,6 +528,12 @@ __all__ = [
     "set_admin_tasks_bot",
     "admin_task_manager",
     "task_mgr_server_check",
+    "admin_updater_router",
+    "set_admin_updater_bot",
+    "bot_update_menu",
+    "bot_update_now",
+    "bot_update_force",
+    "bot_update_dismiss",
     "ai_purchase_advisor_router",
     "admin_ai_router",
     "ai_assistant_router",

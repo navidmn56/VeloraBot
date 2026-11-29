@@ -33,6 +33,9 @@ IFS=$'\n\t'
 # ============================================================
 
 open_tty() {
+    if (( NON_INTERACTIVE == 1 )); then
+        return 0
+    fi
     if [[ ! -r /dev/tty || ! -w /dev/tty ]]; then
         printf '%s\n' "ERROR: An interactive terminal is required." >&2
         exit 1
@@ -83,6 +86,12 @@ readonly SERVICE_USER="velorabot"
 readonly SERVICE_GROUP="velorabot"
 readonly SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 readonly SERVICE_OVERRIDE_DIR="/etc/systemd/system/${SERVICE_NAME}.service.d"
+readonly UPDATER_BIN="/usr/local/sbin/velorabot-updater"
+readonly UPDATER_TRIGGER_BIN="/usr/local/sbin/velorabot-trigger-update"
+readonly UPDATER_SERVICE_NAME="${SERVICE_NAME}-updater"
+readonly UPDATER_SERVICE_FILE="/etc/systemd/system/${UPDATER_SERVICE_NAME}.service"
+readonly UPDATER_SUDOERS_FILE="/etc/sudoers.d/${SERVICE_NAME}-updater"
+readonly UPDATER_LOG_FILE="/var/log/velorabot-telegram-update.log"
 
 readonly BACKUP_ROOT="/opt/VeloraBot-backups"
 readonly BACKUP_KEEP=5
@@ -128,6 +137,8 @@ VENV_CREATED=0
 FORCE_UPDATE=0
 SKIP_CONFIG=0
 REPAIR_ONLY=0
+NON_INTERACTIVE=0
+ASSUME_YES=0
 SERVICE_BACKUP_EXISTS=0
 STTY_SAVED_STATE=""
 RESTORE_LINK=""
@@ -415,6 +426,10 @@ read_tty() {
     local _rt_target="$2"
     local _rt_value=""
 
+    if (( NON_INTERACTIVE == 1 )); then
+        return 1
+    fi
+
     printf '%s' "${_rt_prompt}" > /dev/tty
 
     if ! IFS= read -r _rt_value <&3; then
@@ -463,6 +478,15 @@ ask_yes_no() {
     local default="$2"
     local answer=""
 
+    if (( NON_INTERACTIVE == 1 )); then
+        if (( ASSUME_YES == 1 )) && [[ "${prompt}" == *"Update VeloraBot"* ]]; then
+            log_info "Auto-confirming (${prompt}) -> y"
+            return 0
+        fi
+        log_warning "Non-interactive mode: declining (${prompt})"
+        return 1
+    fi
+
     while true; do
         if ! read_tty "${prompt}" answer; then
             return 1
@@ -491,8 +515,11 @@ Usage:
   sudo bash $0                                # Interactive menu
   sudo bash $0 --install                      # Fresh install
   sudo bash $0 --update                       # Update existing install
+  sudo bash $0 --update --yes                 # Unattended update (auto-confirm)
   sudo bash $0 --force-update                 # Force re-sync
   sudo bash $0 --skip-config                  # Skip config prompts
+  sudo bash $0 --non-interactive              # Disable TTY prompts
+  sudo bash $0 --yes                          # Auto-confirm update (non-interactive)
   sudo bash $0 --repair                       # Repair installation
   sudo bash $0 --backup-link                  # Create Setup Link (source)
   sudo bash $0 --restore                      # Restore from Setup Link (interactive prompt)
@@ -511,6 +538,8 @@ parse_arguments() {
             --update)               SCRIPT_MODE="update" ;;
             --force-update)         FORCE_UPDATE=1 ;;
             --skip-config)          SKIP_CONFIG=1 ;;
+            --non-interactive)      NON_INTERACTIVE=1 ;;
+            --yes|-y)               ASSUME_YES=1; NON_INTERACTIVE=1 ;;
             --repair)               REPAIR_ONLY=1 ;;
             --backup-link)          SCRIPT_MODE="backup-link" ;;
             --create-setup-link)    SCRIPT_MODE="backup-link" ;;
@@ -579,6 +608,10 @@ check_operating_system() {
     log_warning "This installer is designed for apt-based distributions."
     log_warning "Detected: ${PRETTY_NAME:-Unknown}"
 
+    if (( NON_INTERACTIVE == 1 )); then
+        die "Unsupported operating system for automated update: ${PRETTY_NAME:-Unknown}"
+    fi
+
     if ! ask_yes_no "Continue anyway? [y/N]: " "n"; then
         exit 0
     fi
@@ -606,7 +639,7 @@ install_system_dependencies() {
 
     log_command "Installing required packages"
     apt_retry install -y -qq \
-        ca-certificates curl unzip rsync openssl \
+        ca-certificates curl unzip rsync openssl sudo \
         python3 python3-pip \
         python3-venv python3-dev build-essential libssl-dev libffi-dev \
         libjpeg-dev zlib1g-dev \
@@ -1049,7 +1082,7 @@ RestartSec=5
 TimeoutStopSec=30
 LimitNOFILE=65535
 
-NoNewPrivileges=yes
+NoNewPrivileges=no
 ProtectSystem=full
 ReadWritePaths=${INSTALL_DIR}
 ProtectHome=no
@@ -1065,7 +1098,6 @@ RestrictRealtime=no
 SystemCallArchitectures=native
 
 AmbientCapabilities=CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_RAW
 
 [Install]
 WantedBy=multi-user.target
@@ -1088,10 +1120,347 @@ EOF
     mkdir -p "${SERVICE_OVERRIDE_DIR}" 2>/dev/null || true
 }
 
+configure_self_update_permissions() {
+    local install_sh_url="https://raw.githubusercontent.com/${REPO_FULL}/${BRANCH}/install.sh"
+
+    cat > "${UPDATER_BIN}" <<'UPDATER_EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+
+readonly INSTALL_DIR="/opt/VeloraBot"
+readonly DATA_DIR="${INSTALL_DIR}/data"
+readonly CONFIG_FILE="${INSTALL_DIR}/config.py"
+readonly VERSION_FILE="${INSTALL_DIR}/.version"
+readonly PENDING_FILE="${DATA_DIR}/.update_pending.json"
+readonly RESULT_FILE="${DATA_DIR}/.update_result.json"
+readonly LOCK_FILE="/var/lock/velorabot-self-updater.lock"
+readonly UPDATER_LOG="/var/log/velorabot-telegram-update.log"
+readonly SERVICE_NAME="velorabot"
+readonly SERVICE_USER="velorabot"
+readonly SERVICE_GROUP="velorabot"
+readonly INSTALL_SH_URL="https://raw.githubusercontent.com/navidmn56/VeloraBot/main/install.sh"
+
+mkdir -p "$(dirname "${UPDATER_LOG}")" "${DATA_DIR}" /var/lock 2>/dev/null || true
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+    printf '%s\n' "Another VeloraBot updater instance is already running." >&2
+    exit 0
+fi
+
+read_pending_meta() {
+    python3 - "${PENDING_FILE}" "${VERSION_FILE}" <<'PY'
+import json, os, sys
+pend_path, ver_path = sys.argv[1], sys.argv[2]
+meta = {}
+if os.path.exists(pend_path):
+    try:
+        with open(pend_path, "r", encoding="utf-8") as f:
+            meta = json.load(f) or {}
+    except Exception:
+        meta = {}
+before = str(meta.get("before_version") or "").strip()
+if not before and os.path.exists(ver_path):
+    try:
+        with open(ver_path, "r", encoding="utf-8") as f:
+            before = f.read().strip().splitlines()[0].strip()
+    except Exception:
+        before = "unknown"
+print("1" if meta.get("force") else "0")
+print(before or "unknown")
+print(str(meta.get("target_version") or ""))
+print(str(meta.get("chat_id") or ""))
+print(str(meta.get("message_id") or ""))
+print(str(meta.get("lang") or "fa"))
+PY
+}
+
+write_result_json() {
+    local status="$1"
+    local before_ver="$2"
+    local after_ver="$3"
+    local target_ver="$4"
+    local err_reason="$5"
+    local log_path="$6"
+    local chat_id="$7"
+    local msg_id="$8"
+    local lang="$9"
+
+    python3 - "${RESULT_FILE}" "${CONFIG_FILE}" "${status}" "${before_ver}" "${after_ver}" "${target_ver}" "${err_reason}" "${log_path}" "${chat_id}" "${msg_id}" "${lang}" <<'PY'
+import ast, json, os, re, sys
+
+(
+    out_path, cfg_path, status, before_ver, after_ver,
+    target_ver, err_reason, log_path, chat_id, msg_id, lang
+) = sys.argv[1:12]
+
+secrets = []
+if os.path.exists(cfg_path):
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as cf:
+            tree = ast.parse(cf.read())
+        secret_keys = {
+            "BOT_TOKEN", "LOG_BOT_TOKEN", "SENAI_PANEL_PASSWORD", "GEMINI_API_KEY"
+        }
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id in secret_keys:
+                        val = ast.literal_eval(node.value)
+                        if isinstance(val, str) and len(val) >= 6:
+                            secrets.append(val)
+    except Exception:
+        pass
+
+def clean_text(raw: str, max_len: int) -> str:
+    txt = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw or "")
+    txt = re.sub(r"\d{6,}:[A-Za-z0-9_-]{20,}", "[BOT_TOKEN_REDACTED]", txt)
+    for sec in secrets:
+        txt = txt.replace(sec, "[REDACTED]")
+    txt = txt.strip()
+    if len(txt) > max_len:
+        txt = "...\n" + txt[-max_len:]
+    return txt
+
+log_text = ""
+if log_path and os.path.exists(log_path):
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+            log_text = lf.read()
+    except Exception:
+        log_text = ""
+
+if not err_reason and log_text:
+    fail_lines = []
+    for line in log_text.splitlines():
+        clean_l = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).strip()
+        if "[FAIL]" in clean_l or "ERROR:" in clean_l or "SyntaxError:" in clean_l or "ModuleNotFoundError:" in clean_l:
+            fail_lines.append(clean_l.replace("[FAIL]", "").strip())
+    if fail_lines:
+        err_reason = " | ".join(fail_lines[-3:])
+
+payload = {
+    "status": status,
+    "before_version": before_ver or "unknown",
+    "after_version": after_ver or "unknown",
+    "target_version": target_ver or "",
+    "error_reason": clean_text(err_reason, 450),
+    "log_tail": clean_text(log_text, 1400) if status not in ("success", "already_up_to_date") else "",
+    "chat_id": int(chat_id) if str(chat_id).strip().lstrip("-").isdigit() else None,
+    "message_id": int(msg_id) if str(msg_id).strip().isdigit() else None,
+    "lang": lang or "fa",
+}
+tmp = f"{out_path}.{os.getpid()}.tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False, indent=2)
+os.replace(tmp, out_path)
+PY
+    chown "${SERVICE_USER}:${SERVICE_GROUP}" "${RESULT_FILE}" 2>/dev/null || true
+    chmod 600 "${RESULT_FILE}" 2>/dev/null || true
+}
+
+send_emergency_telegram_notice() {
+    local status="$1"
+    local before_ver="$2"
+    local after_ver="$3"
+    local err_reason="$4"
+    local chat_id="$5"
+
+    python3 - "${CONFIG_FILE}" "${UPDATER_LOG}" "${status}" "${before_ver}" "${after_ver}" "${err_reason}" "${chat_id}" <<'PY'
+import ast, html, json, os, re, sys, urllib.request
+
+cfg_path, log_path, status, before_ver, after_ver, err_reason, chat_arg = sys.argv[1:8]
+if not os.path.exists(cfg_path):
+    sys.exit(0)
+bot_token, admin_id = "", ""
+try:
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    if tgt.id == "BOT_TOKEN":
+                        bot_token = str(ast.literal_eval(node.value) or "").strip()
+                    elif tgt.id == "ADMIN_ID":
+                        admin_id = str(ast.literal_eval(node.value) or "").strip()
+except Exception:
+    pass
+
+target_chat = chat_arg if (chat_arg and chat_arg.lstrip("-").isdigit()) else admin_id
+if not bot_token or not target_chat:
+    sys.exit(0)
+
+tail = ""
+if os.path.exists(log_path):
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+            tail = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", lf.read())[-1200:]
+    except Exception:
+        pass
+tail = tail.replace(bot_token, "[REDACTED]")
+msg = (
+    f"❌ <b>خطا در آپدیت ربات و توقف سرویس</b>\n"
+    f"📦 نسخه قبلی: <code>{html.escape(before_ver)}</code> | فعلی: <code>{html.escape(after_ver)}</code>\n"
+    f"❌ علت: <code>{html.escape(err_reason or 'سرویس ربات مجدداً بالا نیامد')}</code>\n\n"
+    f"<pre>{html.escape(tail)}</pre>"
+)
+data = json.dumps({"chat_id": int(target_chat), "text": msg, "parse_mode": "HTML"}).encode("utf-8")
+req = urllib.request.Request(
+    f"https://api.telegram.org/bot{bot_token}/sendMessage",
+    data=data,
+    headers={"Content-Type": "application/json"},
+)
+try:
+    urllib.request.urlopen(req, timeout=15)
+except Exception:
+    pass
+PY
+}
+
+mapfile -t META < <(read_pending_meta)
+FORCE_FLAG="${META[0]:-0}"
+BEFORE_VER="${META[1]:-unknown}"
+TARGET_VER="${META[2]:-}"
+CHAT_ID="${META[3]:-}"
+MSG_ID="${META[4]:-}"
+USER_LANG="${META[5]:-fa}"
+
+TMP_SCRIPT="$(mktemp /tmp/velorabot-install.XXXXXX.sh)"
+RUN_LOG="$(mktemp /tmp/velorabot-update-run.XXXXXX.log)"
+trap 'rm -f -- "${TMP_SCRIPT}" "${RUN_LOG}" 2>/dev/null || true' EXIT
+
+: > "${UPDATER_LOG}"
+chmod 600 "${UPDATER_LOG}" 2>/dev/null || true
+
+if ! curl --fail --silent --show-error --location \
+    --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 \
+    "${INSTALL_SH_URL}" -o "${TMP_SCRIPT}" 2>"${RUN_LOG}"; then
+    DL_ERR="$(tail -n 5 "${RUN_LOG}" 2>/dev/null | tr '\n' ' ')"
+    cat "${RUN_LOG}" >> "${UPDATER_LOG}" 2>/dev/null || true
+    write_result_json "failed_not_started" "${BEFORE_VER}" "${BEFORE_VER}" "${TARGET_VER}" \
+        "دانلود install.sh از گیت‌هاب ناموفق بود: ${DL_ERR}" "${RUN_LOG}" "${CHAT_ID}" "${MSG_ID}" "${USER_LANG}"
+    rm -f -- "${PENDING_FILE}" 2>/dev/null || true
+    exit 0
+fi
+
+chmod 700 "${TMP_SCRIPT}"
+UPDATE_ARGS=(--update --yes --non-interactive)
+if [[ "${FORCE_FLAG}" == "1" ]]; then
+    UPDATE_ARGS=(--force-update --yes --non-interactive)
+fi
+
+bash "${TMP_SCRIPT}" "${UPDATE_ARGS[@]}" > "${RUN_LOG}" 2>&1
+RC=$?
+cat "${RUN_LOG}" > "${UPDATER_LOG}" 2>/dev/null || true
+
+AFTER_VER="${BEFORE_VER}"
+if [[ -f "${VERSION_FILE}" ]]; then
+    AFTER_VER="$(tr -d '\r\n' < "${VERSION_FILE}" 2>/dev/null || echo "${BEFORE_VER}")"
+    [[ -n "${AFTER_VER}" ]] || AFTER_VER="${BEFORE_VER}"
+fi
+
+if (( RC == 0 )); then
+    if grep -q "VeloraBot is already up to date\." "${RUN_LOG}" 2>/dev/null; then
+        FINAL_STATUS="already_up_to_date"
+    else
+        FINAL_STATUS="success"
+    fi
+    write_result_json "${FINAL_STATUS}" "${BEFORE_VER}" "${AFTER_VER}" "${TARGET_VER}" "" "${RUN_LOG}" "${CHAT_ID}" "${MSG_ID}" "${USER_LANG}"
+    rm -f -- "${PENDING_FILE}" 2>/dev/null || true
+    exit 0
+fi
+
+if grep -qE "The previous application version has been restored\.|Application rollback completed\." "${RUN_LOG}" 2>/dev/null && \
+   systemctl is-active --quiet "${SERVICE_NAME}"; then
+    FINAL_STATUS="failed_rolled_back"
+else
+    FINAL_STATUS="failed_not_rolled_back"
+fi
+
+write_result_json "${FINAL_STATUS}" "${BEFORE_VER}" "${AFTER_VER}" "${TARGET_VER}" "" "${RUN_LOG}" "${CHAT_ID}" "${MSG_ID}" "${USER_LANG}"
+rm -f -- "${PENDING_FILE}" 2>/dev/null || true
+
+if [[ "${FINAL_STATUS}" != "failed_rolled_back" ]]; then
+    sleep 4
+    if ! systemctl is-active --quiet "${SERVICE_NAME}"; then
+        ERR_SUMMARY="$(grep '\[FAIL\]' "${RUN_LOG}" 2>/dev/null | tail -n 3 | tr '\n' ' ' || true)"
+        send_emergency_telegram_notice "${FINAL_STATUS}" "${BEFORE_VER}" "${AFTER_VER}" "${ERR_SUMMARY}" "${CHAT_ID}" || true
+    fi
+fi
+
+exit 0
+UPDATER_EOF
+
+    chown root:root "${UPDATER_BIN}"
+    chmod 755 "${UPDATER_BIN}"
+
+    cat > "${UPDATER_TRIGGER_BIN}" <<TRIGGER_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--check" ]]; then
+    printf 'OK\n'
+    exit 0
+fi
+if systemctl is-active --quiet ${UPDATER_SERVICE_NAME}.service; then
+    printf '%s\n' "Updater service is already running." >&2
+    exit 2
+fi
+exec systemctl start --no-block ${UPDATER_SERVICE_NAME}.service
+TRIGGER_EOF
+
+    chown root:root "${UPDATER_TRIGGER_BIN}"
+    chmod 755 "${UPDATER_TRIGGER_BIN}"
+
+    cat > "${UPDATER_SERVICE_FILE}" <<SERVICE_UPDATER_EOF
+[Unit]
+Description=VeloraBot Telegram Self-Updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/tmp
+ExecStart=${UPDATER_BIN}
+TimeoutStartSec=900
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target
+SERVICE_UPDATER_EOF
+
+    chown root:root "${UPDATER_SERVICE_FILE}"
+    chmod 644 "${UPDATER_SERVICE_FILE}"
+    systemctl daemon-reload
+
+    cat > "${UPDATER_SUDOERS_FILE}.tmp" <<SUDO_EOF
+Defaults:${SERVICE_USER} !requiretty
+${SERVICE_USER} ALL=(root) NOPASSWD: ${UPDATER_TRIGGER_BIN}
+SUDO_EOF
+    chown root:root "${UPDATER_SUDOERS_FILE}.tmp"
+    chmod 440 "${UPDATER_SUDOERS_FILE}.tmp"
+    if command -v visudo >/dev/null 2>&1; then
+        if visudo -cf "${UPDATER_SUDOERS_FILE}.tmp" >/dev/null 2>&1; then
+            mv -f "${UPDATER_SUDOERS_FILE}.tmp" "${UPDATER_SUDOERS_FILE}"
+            chmod 440 "${UPDATER_SUDOERS_FILE}"
+        else
+            rm -f "${UPDATER_SUDOERS_FILE}.tmp"
+            log_warning "Generated sudoers rule failed visudo validation; skipping."
+        fi
+    else
+        mv -f "${UPDATER_SUDOERS_FILE}.tmp" "${UPDATER_SUDOERS_FILE}"
+        chmod 440 "${UPDATER_SUDOERS_FILE}"
+    fi
+
+    log_success "Telegram root self-updater service and sudoers configured."
+}
+
 create_systemd_service() {
     draw_step "Configuring systemd"
     ensure_service_user
     write_service_file
+    configure_self_update_permissions
     log_success "systemd service configured."
 }
 
@@ -3532,6 +3901,9 @@ update_existing() {
     fi
 
     if (( config_ok == 0 )); then
+        if (( NON_INTERACTIVE == 1 )); then
+            die "Existing config.py has invalid or missing required values. Fix it via SSH before updating."
+        fi
         log_warning "config.py contains missing or invalid values."
         printf '\n'
         if ask_yes_no "Fix config.py now? [Y/n]: " "y"; then
@@ -3600,6 +3972,9 @@ handle_existing_installation() {
     fi
 
     if (( config_valid == 0 )); then
+        if (( NON_INTERACTIVE == 1 )); then
+            die "Existing config.py is missing or contains invalid values. Fix it via SSH before updating."
+        fi
         printf '\n'
         if ask_yes_no "Fix config.py now? [Y/n]: " "y"; then
             if [[ ! -f "${CONFIG_FILE}" ]]; then
@@ -3632,6 +4007,12 @@ handle_existing_installation() {
 
     if (( FORCE_UPDATE == 1 )); then
         log_warning "Force update is enabled."
+        update_existing
+        return
+    fi
+
+    if (( ASSUME_YES == 1 || NON_INTERACTIVE == 1 )); then
+        log_info "Proceeding with unattended update (--yes)."
         update_existing
         return
     fi
@@ -3750,7 +4131,9 @@ main() {
     parse_arguments "$@"
     open_tty
 
-    clear > /dev/tty 2>/dev/null || true
+    if (( NON_INTERACTIVE == 0 )); then
+        clear > /dev/tty 2>/dev/null || true
+    fi
 
     draw_header "VeloraBot Installer / Updater"
     printf 'Repository: %s\n\n' "${REPO_URL}"
@@ -3763,7 +4146,7 @@ main() {
     check_operating_system
 
     # ─── FIX #1: --force-update becomes an update ───
-    if (( FORCE_UPDATE == 1 )) && [[ "${SCRIPT_MODE}" == "auto" ]]; then
+    if (( FORCE_UPDATE == 1 || NON_INTERACTIVE == 1 )) && [[ "${SCRIPT_MODE}" == "auto" ]]; then
         SCRIPT_MODE="update"
     fi
 
