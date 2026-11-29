@@ -1401,10 +1401,11 @@ async def daily_usage_collector_worker():
     await sleep_interruptible("daily_usage_collector", 20.0)
 
     def _get_approved_emails():
+        from services.wg_panel_service import get_order_wg_peer_name, is_wg_panel_order
         valid = get_valid_orders()
         emails = set()
         for o in valid.values():
-            e = get_order_client_email(o)
+            e = get_order_wg_peer_name(o) if is_wg_panel_order(o) else get_order_client_email(o)
             if e:
                 emails.add(str(e).strip())
         return emails

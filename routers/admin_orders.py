@@ -354,20 +354,26 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
     
     if not isinstance(selected_inbounds, list):
         selected_inbounds = [selected_inbounds] if selected_inbounds else []
-    
-    # ✅ ✅ ✅ فیلتر اینباندهای نامعتبر
-    selected_inbounds = await filter_valid_inbounds(selected_inbounds)
-    
-    if not selected_inbounds:
-        default_ids = configs_pool.get('default_inbound_ids', [])
-        selected_inbounds = await filter_valid_inbounds(default_ids)
+
+    from services.wg_panel_service import is_wg_panel_order
+    _pkg_parent = orders.get(str(order.get('parent_order_id'))) if order.get('parent_order_id') else None
+    is_wg_order = is_wg_panel_order(order) or is_wg_panel_order(_pkg_parent)
+    if is_wg_order:
+        selected_inbounds = []
+    else:
+        # ✅ ✅ ✅ فیلتر اینباندهای نامعتبر
+        selected_inbounds = await filter_valid_inbounds(selected_inbounds)
         
         if not selected_inbounds:
-            await callback.answer(
-                "❌ هیچ اینباند معتبری یافت نشد! لطفاً ابتدا اینباندها را بررسی کنید.",
-                show_alert=True
-            )
-            return
+            default_ids = configs_pool.get('default_inbound_ids', [])
+            selected_inbounds = await filter_valid_inbounds(default_ids)
+            
+            if not selected_inbounds:
+                await callback.answer(
+                    "❌ هیچ اینباند معتبری یافت نشد! لطفاً ابتدا اینباندها را بررسی کنید.",
+                    show_alert=True
+                )
+                return
     
     logger.info(f"📡 [confirm_approve_package] final filtered inbounds: {selected_inbounds}")
     
@@ -608,18 +614,36 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
             return
     
     # ==================== بخش خرید جدید ====================
-    if is_senai_panel_enabled():
+    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
+    from services.wg_panel_service import (
+        get_order_wg_config_file as _wg_cfg_for_order,
+        wg_create_order_peer as _wg_create_order_peer,
+    )
+    if (is_wg_order and _wg_is_enabled()) or (not is_wg_order and is_senai_panel_enabled()):
         email = f"user{uid}_{int(datetime.now().timestamp())}"
         
-        # ✅ از اینباندهای فیلترشده استفاده کن (نه چیز دیگه)
-        sub = await xui_create_client_with_inbound(
-            email, vol, days, user_name, uid,
-            selected_inbounds,
-            ip_limit=ip_limit
-        )
+        if is_wg_order:
+            ok_wg, sub, wg_err = await _wg_create_order_peer(
+                oid, uid, vol, days, category_id=order.get('category_id'), config_file=_wg_cfg_for_order(order)
+            )
+            if ok_wg:
+                email = orders.get(str(oid), {}).get('wg_peer_name') or email
+            else:
+                logger.error(f"❌ [confirm_approve_package] WG peer create failed for #{oid}: {wg_err}")
+                sub = None
+        else:
+            # ✅ از اینباندهای فیلترشده استفاده کن (نه چیز دیگه)
+            sub = await xui_create_client_with_inbound(
+                email, vol, days, user_name, uid,
+                selected_inbounds,
+                ip_limit=ip_limit
+            )
         
         if sub:
-            update_order(oid, config_link=sub, email=email, payment_method=payment_method, inbound_id=selected_inbounds)
+            if is_wg_order:
+                update_order(oid, payment_method=payment_method)
+            else:
+                update_order(oid, config_link=sub, email=email, payment_method=payment_method, inbound_id=selected_inbounds)
             
             if log_system:
                 await log_system.log_config_created(uid, oid, email, vol, days)
@@ -641,7 +665,12 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
             except Exception as e:
                 logger.error(f"Error sending feedback request: {e}")
             
-            inbound_info = f"اینباندها: {selected_inbounds if selected_inbounds else 'پیش‌فرض'}"
+            if is_wg_order:
+                inbound_info = f"وایرگارد ({_wg_cfg_for_order(order)})"
+                link_line = f"🔒 کلاینت WG: <code>{html.escape(str(email))}</code>"
+            else:
+                inbound_info = f"اینباندها: {selected_inbounds if selected_inbounds else 'پیش‌فرض'}"
+                link_line = f"🔗 لینک: {sub[:40]}..."
             
             success_text = f"""
 ✅ بسته آماده #{oid} با موفقیت تایید شد!
@@ -651,7 +680,7 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
 {payment_emoji} روش پرداخت: {payment_label}
 📡 دسته: {category_name_escaped}
 📡 {inbound_info}
-🔗 لینک: {sub[:40]}...
+{link_line}
 """
             
             await callback.message.answer(
@@ -834,18 +863,24 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
     else:
         inbound_id = []
     
-    inbound_id = await filter_valid_inbounds(inbound_id)
-    
-    if not inbound_id:
-        default_ids = configs_pool.get('default_inbound_ids', [])
-        inbound_id = await filter_valid_inbounds(default_ids)
+    from services.wg_panel_service import is_wg_panel_order
+    _inb_parent = orders.get(str(order.get('parent_order_id'))) if order.get('parent_order_id') else None
+    is_wg_order = is_wg_panel_order(order) or is_wg_panel_order(_inb_parent)
+    if is_wg_order:
+        inbound_id = []
+    else:
+        inbound_id = await filter_valid_inbounds(inbound_id)
         
         if not inbound_id:
-            await callback.answer(
-                "❌ هیچ اینباند معتبری یافت نشد! لطفاً ابتدا اینباندها را بررسی کنید.",
-                show_alert=True
-            )
-            return
+            default_ids = configs_pool.get('default_inbound_ids', [])
+            inbound_id = await filter_valid_inbounds(default_ids)
+            
+            if not inbound_id:
+                await callback.answer(
+                    "❌ هیچ اینباند معتبری یافت نشد! لطفاً ابتدا اینباندها را بررسی کنید.",
+                    show_alert=True
+                )
+                return
     
     logger.info(f"📡 [confirm_approve_with_inbound] final inbounds: {inbound_id}")
     
@@ -972,7 +1007,12 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
     # ============================================================
     # بخش خرید جدید
     # ============================================================
-    if is_senai_panel_enabled():
+    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
+    from services.wg_panel_service import (
+        get_order_wg_config_file as _wg_cfg_for_order,
+        wg_create_order_peer as _wg_create_order_peer,
+    )
+    if (is_wg_order and _wg_is_enabled()) or (not is_wg_order and is_senai_panel_enabled()):
         await safe_edit_message(
             callback,
             f"⏳ در حال ساخت کلاینت برای سفارش #{oid}..."
@@ -981,14 +1021,27 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
         email = f"user{uid}_{int(datetime.now().timestamp())}"
         ip_limit = order.get('ip_limit', 0)
         
-        # ✅ دیگه inbound_id رو از get_user_inbound نمی‌گیریم - همون فیلترشده استفاده می‌کنیم
-        sub = await xui_create_client_with_inbound(
-            email, vol, days, user_name_panel, uid,
-            inbound_id, ip_limit=ip_limit
-        )
+        if is_wg_order:
+            ok_wg, sub, wg_err = await _wg_create_order_peer(
+                oid, uid, vol, days, category_id=order.get('category_id'), config_file=_wg_cfg_for_order(order)
+            )
+            if ok_wg:
+                email = orders.get(str(oid), {}).get('wg_peer_name') or email
+            else:
+                logger.error(f"❌ [confirm_approve_with_inbound] WG peer create failed for #{oid}: {wg_err}")
+                sub = None
+        else:
+            # ✅ دیگه inbound_id رو از get_user_inbound نمی‌گیریم - همون فیلترشده استفاده می‌کنیم
+            sub = await xui_create_client_with_inbound(
+                email, vol, days, user_name_panel, uid,
+                inbound_id, ip_limit=ip_limit
+            )
         
         if sub:
-            update_order(oid, config_link=sub, email=email, payment_method='card')
+            if is_wg_order:
+                update_order(oid, payment_method='card')
+            else:
+                update_order(oid, config_link=sub, email=email, payment_method='card')
             
             if log_system:
                 await log_system.log_config_created(uid, oid, email, vol, days)
@@ -1011,7 +1064,12 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
             except Exception as e:
                 logger.error(f"Error sending feedback request: {e}")
             
-            inbound_info = f"اینباند: {', '.join(map(str, inbound_id)) or 'پیش‌فرض'}"
+            if is_wg_order:
+                inbound_info = f"وایرگارد ({_wg_cfg_for_order(order)})"
+                link_line = f"🔒 کلاینت WG: <code>{html.escape(str(email))}</code>"
+            else:
+                inbound_info = f"اینباند: {', '.join(map(str, inbound_id)) or 'پیش‌فرض'}"
+                link_line = f"🔗 لینک: {sub[:40]}..."
             
             success_text = f"""
 ✅ سفارش #{oid} با موفقیت تایید شد!
@@ -1019,7 +1077,7 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
 📦 {vol}GB / {days} روز
 💰 قیمت: {price:,} تومان
 📡 {inbound_info}
-🔗 لینک: {sub[:40]}...
+{link_line}
 """
             
             await safe_edit_message(
@@ -1286,13 +1344,33 @@ async def _approve_direct_impl(callback: CallbackQuery, order_id: int):
     if log_system:
         await log_system.log_order_approved(order_id, user_id)
     await check_referral_bonus(user_id)
-    if is_senai_panel_enabled():
+    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
+    from services.wg_panel_service import (
+        get_order_wg_config_file as _wg_cfg_for_order,
+        is_wg_panel_order as _is_wg_panel_order,
+        wg_create_order_peer as _wg_create_order_peer,
+    )
+    is_wg_direct = _is_wg_panel_order(order)
+    if (is_wg_direct and _wg_is_enabled()) or (not is_wg_direct and is_senai_panel_enabled()):
         timestamp = int(datetime.now().timestamp())
         email = f"user{user_id}_{timestamp}"
-        sub_link = await xui_create_client_with_inbound(email, volume, days, user_name, user_id)
+        if is_wg_direct:
+            ok_wg, sub_link, wg_err = await _wg_create_order_peer(
+                order_id, user_id, volume, days, category_id=order.get('category_id'), config_file=_wg_cfg_for_order(order)
+            )
+            if ok_wg:
+                email = orders.get(str(order_id), {}).get('wg_peer_name') or email
+            else:
+                logger.error(f"❌ [approve_direct] WG peer create failed for #{order_id}: {wg_err}")
+                sub_link = None
+        else:
+            sub_link = await xui_create_client_with_inbound(email, volume, days, user_name, user_id)
         
         if sub_link:
-            update_order(order_id, config_link=sub_link, email=email, payment_method='card')
+            if is_wg_direct:
+                update_order(order_id, payment_method='card')
+            else:
+                update_order(order_id, config_link=sub_link, email=email, payment_method='card')
             lang = get_user(user_id).get('lang', 'fa')
             
             await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
@@ -1304,7 +1382,12 @@ async def _approve_direct_impl(callback: CallbackQuery, order_id: int):
                 )
             except Exception:
                 pass
-            new_text = callback.message.caption + f"\n\n✅ <b>تایید شد!</b>\n👤 {user_name}\n🔗 لینک: {sub_link[:40]}..."
+            suffix_info = (
+                f"🔒 WireGuard: {email}"
+                if is_wg_direct
+                else f"🔗 لینک: {sub_link[:40]}..."
+            )
+            new_text = callback.message.caption + f"\n\n✅ <b>تایید شد!</b>\n👤 {user_name}\n{suffix_info}"
             try:
                 await callback.message.edit_caption(caption=new_text, parse_mode=ParseMode.HTML)
             except Exception:
@@ -2292,6 +2375,37 @@ async def _fulfill_vpn_order_impl(
         if consume_coupon(user_id):
             update_order(order_id, coupon_consumed=True)
     await check_referral_bonus(user_id)
+
+    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
+    from services.wg_panel_service import (
+        get_order_wg_config_file as _wg_cfg_for_order,
+        is_wg_panel_order as _is_wg_panel_order,
+        wg_create_order_peer as _wg_create_order_peer,
+    )
+    if _is_wg_panel_order(order):
+        if not _wg_is_enabled():
+            logger.info(f"ℹ️ WireGuard panel is disabled; order #{order_id} requires manual fulfillment.")
+            return "manual_fulfillment_required", "WireGuard panel is disabled; manual fulfillment required"
+
+        sub_link = order.get("wg_config_text") or order.get("config_link")
+        if not sub_link:
+            ok_wg, sub_link, wg_err = await _wg_create_order_peer(
+                order_id, user_id, volume, days, category_id=order.get("category_id"), config_file=_wg_cfg_for_order(order)
+            )
+            if not ok_wg or not sub_link:
+                logger.error(f"❌ Error creating WG peer for order #{order_id}: {wg_err}")
+                return "failed_pending_retry", wg_err or "Failed to create peer in WireGuard panel"
+
+        await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
+        try:
+            await bot.send_message(
+                user_id,
+                f"{premium_emoji('star', '⭐')} {t('please_rate_our_service_e52df3f954', lang)}",
+                reply_markup=get_feedback_keyboard(order_id, lang)
+            )
+        except Exception:
+            pass
+        return "fulfilled", ""
 
     # ۲. بررسی وضعیت پنل سنایی
     if not is_senai_panel_enabled():

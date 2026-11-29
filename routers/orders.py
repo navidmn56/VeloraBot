@@ -331,6 +331,52 @@ async def extend_service(
     """
     logger.info(f"🔄 [extend_service] starting service extension - order_id={order_id}, user_id={user_id}")
     logger.info(f"   Additional Volume: {extra_volume}GB {'(unlimited)' if extra_volume == 0 else ''}")
+
+    _wg_check_order = orders.get(str(order_id))
+    if _wg_check_order:
+        from services.wg_panel_service import (
+            find_category_by_id,
+            get_category_panel_type,
+            is_wg_panel_order,
+            wg_extend_order_peer,
+        )
+        if is_wg_panel_order(_wg_check_order):
+            old_cat_id = _wg_check_order.get('category_id')
+            old_cat_name = _wg_check_order.get('category_name')
+            is_category_changed = False
+            if new_category_id is not None and old_cat_id is not None:
+                try:
+                    is_category_changed = (int(new_category_id) != int(old_cat_id))
+                except (TypeError, ValueError):
+                    is_category_changed = False
+            elif new_category_name and old_cat_name:
+                is_category_changed = (str(new_category_name).strip() != str(old_cat_name).strip())
+            elif new_category_id is not None and old_cat_id is None:
+                is_category_changed = True
+
+            new_cat_obj = find_category_by_id(new_category_id)
+            if new_cat_obj and get_category_panel_type(new_cat_obj) != "wg_panel":
+                logger.error(f"❌ [extend_service] Cross-panel renewal blocked for WG order #{order_id}")
+                return False
+
+            ok_wg, err_wg = await wg_extend_order_peer(
+                order_id,
+                extra_volume,
+                extra_days,
+                is_same_category=not is_category_changed,
+                new_category=new_cat_obj,
+                reset_on_category_change=True,
+            )
+            if ok_wg:
+                from core.save_scheduler import schedule_save as _wg_schedule_save
+                if new_category_name_en:
+                    _wg_check_order['category_name_en'] = new_category_name_en
+                if new_package_id is not None:
+                    _wg_check_order['package_id'] = new_package_id
+                _wg_schedule_save(2.0)
+            else:
+                logger.error(f"❌ [extend_service] WG extension failed for order #{order_id}: {err_wg}")
+            return ok_wg
     logger.info(f"   Additional Days: {extra_days}days")
     logger.info(f"   New IP limit: {new_ip_limit if new_ip_limit is not None else 'no change'}")
     order = orders.get(str(order_id))
@@ -828,6 +874,20 @@ async def _prepare_extend_order_in_panel(
     known_email: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
     """بررسی وجود کلاینت در پنل سنایی و بروزرسانی ایمیل در صورت یافتن با subId."""
+    from services.wg_panel_service import (
+        get_order_wg_config_file,
+        get_order_wg_peer_name,
+        is_wg_panel_order,
+    )
+    from services.wg_panel_api import wg_get_peer_info_status, wg_is_enabled
+    if is_wg_panel_order(order):
+        peer_name = get_order_wg_peer_name(order)
+        if not peer_name or not wg_is_enabled():
+            return False, peer_name
+        cfg_file = get_order_wg_config_file(order)
+        state, _, _ = await wg_get_peer_info_status(peer_name, cfg_file)
+        return (state == "ok"), peer_name
+
     email = order.get('email') or known_email
     resolved_email = email
     client_info = None
@@ -1661,27 +1721,46 @@ async def pay_card(callback: CallbackQuery):
                     discount_percent=discount_percent,
                     discount_source=discount_source)
         
+        from services.wg_panel_service import (
+            find_category_by_id,
+            get_category_panel_type,
+            get_category_wg_config_file,
+            wg_create_order_peer,
+        )
+        _cat_obj = find_category_by_id(category_id) if is_ready_package else None
+        _panel_type = state.get('panel_type') or (get_category_panel_type(_cat_obj) if _cat_obj else 'xui')
+        _wg_cfg = state.get('wg_config_file') or (get_category_wg_config_file(_cat_obj) if _panel_type == 'wg_panel' else None)
+
         if is_ready_package:
             update_order(order_id, 
                         category_id=category_id,
                         category_name=category_name,
                         category_name_en=category_name_en,
                         package_id=package_id,
-                        inbound_id=inbound_ids)
+                        inbound_id=None if _panel_type == 'wg_panel' else inbound_ids,
+                        panel_type=_panel_type,
+                        wg_config_file=_wg_cfg)
         
         timestamp = int(datetime.now().timestamp())
         email = f"user{user_id}_{timestamp}"
         user_name = user.get('name', f'کاربر_{user_id}')
         
-        if is_ready_package and inbound_ids:
-            inbound_to_use = inbound_ids
+        if _panel_type == 'wg_panel':
+            ok_wg, conf_text, _ = await wg_create_order_peer(
+                order_id, user_id, vol, days, category_id=category_id, config_file=_wg_cfg
+            )
+            sub_link = conf_text if ok_wg else None
         else:
-            inbound_to_use = get_user_inbound(user_id)
-        
-        sub_link = await xui_create_client_with_inbound(email, vol, days, user_name, user_id, inbound_to_use, ip_limit=ip_limit)
+            if is_ready_package and inbound_ids:
+                inbound_to_use = inbound_ids
+            else:
+                inbound_to_use = get_user_inbound(user_id)
+            
+            sub_link = await xui_create_client_with_inbound(email, vol, days, user_name, user_id, inbound_to_use, ip_limit=ip_limit)
         
         if sub_link:
-            update_order(order_id, config_link=sub_link, sub_link=sub_link, email=email)
+            if _panel_type != 'wg_panel':
+                update_order(order_id, config_link=sub_link, sub_link=sub_link, email=email)
             record_purchase(user_id, 0)
             if discount_source == 'coupon':
                 consume_coupon(user_id)
@@ -1743,12 +1822,22 @@ async def pay_card(callback: CallbackQuery):
     final_price = payable_amount
 
     if is_ready_package:
+        from services.wg_panel_service import (
+            find_category_by_id,
+            get_category_panel_type,
+            get_category_wg_config_file,
+        )
+        _card_cat = find_category_by_id(category_id)
+        _card_panel = state.get('panel_type') or (get_category_panel_type(_card_cat) if _card_cat else 'xui')
+        _card_wg_cfg = state.get('wg_config_file') or (get_category_wg_config_file(_card_cat) if _card_panel == 'wg_panel' else None)
         update_order(order_id,
                     category_id=category_id,
                     category_name=category_name,
                     category_name_en=category_name_en,
                     package_id=package_id,
-                    inbound_id=inbound_ids,
+                    inbound_id=None if _card_panel == 'wg_panel' else inbound_ids,
+                    panel_type=_card_panel,
+                    wg_config_file=_card_wg_cfg,
                     original_price=original_price,
                     discount_percent=discount_percent,
                     discount_source=discount_source,

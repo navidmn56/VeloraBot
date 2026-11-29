@@ -440,7 +440,14 @@ class AlertSystem:
                         client_info = None
                         traffic_data = None
 
-                        if email and panel_enabled:
+                        from services.wg_panel_service import is_wg_panel_order, wg_fetch_order_models
+                        if is_wg_panel_order(order):
+                            wg_client, wg_traffic, wg_state = await wg_fetch_order_models(order)
+                            if wg_state == "ok" and isinstance(wg_client, dict):
+                                client_info = wg_client
+                                traffic_data = wg_traffic
+                                email = email or wg_client.get("email")
+                        elif email and panel_enabled:
                             if has_inbounds_snapshot:
                                 client_info = clients_by_email.get(email)
                                 traffic_data = traffic_by_email.get(email)

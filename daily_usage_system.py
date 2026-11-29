@@ -1540,6 +1540,49 @@ class DailyUsageCollector:
                             client_traffics[email_str]['up'] = max(client_traffics[email_str]['up'], up)
                             client_traffics[email_str]['down'] = max(client_traffics[email_str]['down'], down)
 
+            # جمع‌آوری مصرف کلاینت‌های پنل دوم (وایرگارد Azumi) به صورت ایزوله
+            try:
+                from database import orders as _all_orders
+                from services.wg_panel_api import wg_get_all_peers, wg_is_enabled as _wg_is_enabled
+                from services.wg_panel_service import (
+                    get_order_wg_config_file,
+                    get_order_wg_peer_name,
+                    is_wg_panel_order,
+                    wg_peer_to_xui_models,
+                )
+                if _wg_is_enabled():
+                    wg_cfgs_needed = set()
+                    wg_approved_peers = set()
+                    for _o in list(_all_orders.values()):
+                        if (
+                            isinstance(_o, dict)
+                            and _o.get("status") == "approved"
+                            and is_wg_panel_order(_o)
+                        ):
+                            _pname = get_order_wg_peer_name(_o)
+                            if _pname and _pname in approved_emails:
+                                wg_cfgs_needed.add(get_order_wg_config_file(_o))
+                                wg_approved_peers.add(_pname)
+                    for _wg_cfg in wg_cfgs_needed:
+                        _peers = await wg_get_all_peers(_wg_cfg, fetch_all=True)
+                        if not _peers:
+                            continue
+                        for _p in _peers:
+                            if not isinstance(_p, dict):
+                                continue
+                            _pname = str(_p.get("peer_name") or "").strip()
+                            if not _pname or _pname not in wg_approved_peers:
+                                continue
+                            panel_client_emails.add(_pname)
+                            _, _tr = wg_peer_to_xui_models(_p)
+                            if _tr:
+                                client_traffics[_pname] = {
+                                    "up": int(_tr.get("up", 0)),
+                                    "down": int(_tr.get("down", 0)),
+                                }
+            except Exception as _wg_du_err:
+                logger.debug(f"WG daily usage collection skipped/error: {_wg_du_err}")
+
             now_poll = time.time()
             missing_emails = approved_emails.difference(client_traffics)
             for email in missing_emails:

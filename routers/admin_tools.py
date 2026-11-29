@@ -1058,6 +1058,27 @@ async def admin_test_panel(callback: CallbackQuery):
             text += f"⚠️ {panel_result['error']}\n"
         text += "\n"
 
+    from config import is_wg_panel_enabled
+    from services.wg_panel_api import wg_test_connection
+    if is_wg_panel_enabled():
+        wg_res = await wg_test_connection()
+        wg_ping = f"{wg_res['ping']}ms" if wg_res.get('ping') is not None else "❌"
+        wg_ok = "✅" if wg_res.get('reachable') else "❌"
+        wg_cfgs = ", ".join(wg_res.get('configs') or []) or "-"
+        text += (
+            f"🔴 <b>پنل وایرگارد (Azumi WG):</b>\n"
+            f"  • پینگ: <code>{wg_ping}</code> | اتصال: {wg_ok}\n"
+            f"  • اینترفیس‌ها: <code>{html.escape(wg_cfgs)}</code>\n"
+            if lang == "fa"
+            else
+            f"🔴 <b>WireGuard Panel (Azumi WG):</b>\n"
+            f"  • Ping: <code>{wg_ping}</code> | Connect: {wg_ok}\n"
+            f"  • Interfaces: <code>{html.escape(wg_cfgs)}</code>\n"
+        )
+        if wg_res.get('error'):
+            text += f"  ⚠️ {html.escape(str(wg_res['error']))}\n"
+        text += "\n"
+
     text += t('b_dns_ping_b_1d1181eeef', lang)
     for key in ping_results:
         if 'DNS' in key:
@@ -1203,7 +1224,18 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
     - ✅ کانفیگ‌های جدید در پنل → ایجاد سفارش جدید
     - کاربران بدون کانفیگ حذف نمی‌شوند
     """
+    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
+    from services.wg_panel_service import is_wg_panel_order, wg_sync_deleted_configs
     if not is_senai_panel_enabled():
+        if _wg_is_enabled():
+            wg_only_stats = await wg_sync_deleted_configs()
+            return {
+                'approved': wg_only_stats.get('active', 0),
+                'inactive': 0,
+                'deleted': wg_only_stats.get('deleted', 0),
+                'new': 0,
+                'total_checked': wg_only_stats.get('checked', 0),
+            }
         logger.info('📴 Panel is disabled - synchronization skipped')
         return {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': 0}
     
@@ -1409,6 +1441,8 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
         
         for oid, order in orders.items():
             if isinstance(order, dict):
+                if is_wg_panel_order(order):
+                    continue
                 email = order.get('email')
                 if email:
                     old_order_info[email] = {
@@ -1572,6 +1606,8 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
             logger.info(f"📝 Order #{order_id} - user {user_id} - {display_volume}/{days} days - {price} tomans - {status_icon}")
         deleted_configs = []
         for oid, order in orders.items():
+            if is_wg_panel_order(order):
+                continue
             email = order.get('email')
             if order.get('status') in ['approved', 'inactive'] and email and email not in clients_dict:
                 deleted_configs.append(order)
@@ -1580,6 +1616,11 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
             orders[str(order['order_id'])]['status'] = 'deleted'
             stats['deleted'] += 1
             logger.info(f"🗑 Config #{order['order_id']} deleted from the panel - status changed to deleted")        
+        if _wg_is_enabled():
+            wg_sync_res = await wg_sync_deleted_configs()
+            stats['approved'] += wg_sync_res.get('active', 0)
+            stats['deleted'] += wg_sync_res.get('deleted', 0)
+            stats['total_checked'] += wg_sync_res.get('checked', 0)
         await save_all_async()
         logger.info('✅ Database saved successfully')
         logger.info("=" * 60)
@@ -1607,8 +1648,20 @@ async def sync_user_configs(user_id: int) -> dict:
     - کانفیگ غیرفعال → status=inactive
     - inbound_ids/inbound_details/volume/days آپدیت می‌شن
     """
+    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
+    from services.wg_panel_service import is_wg_panel_order, wg_sync_user_configs
+    wg_checked, wg_deleted = (0, 0)
+    if _wg_is_enabled():
+        wg_checked, wg_deleted = await wg_sync_user_configs(user_id)
+
     if not is_senai_panel_enabled():
-        return {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': 0}
+        return {
+            'approved': max(0, wg_checked - wg_deleted),
+            'inactive': 0,
+            'deleted': wg_deleted,
+            'new': 0,
+            'total_checked': wg_checked,
+        }
 
     uid_str = str(user_id)
 
@@ -1725,6 +1778,8 @@ async def sync_user_configs(user_id: int) -> dict:
     old_order_info = {}
     for oid, order in orders.items():
         if not isinstance(order, dict):
+            continue
+        if is_wg_panel_order(order):
             continue
         if order.get('user_id') != user_id:
             continue
@@ -1847,6 +1902,8 @@ async def sync_user_configs(user_id: int) -> dict:
     for oid, order in list(orders.items()):
         if not isinstance(order, dict):
             continue
+        if is_wg_panel_order(order):
+            continue
         if order.get('user_id') != user_id:
             continue
         email = order.get('email')
@@ -1854,6 +1911,10 @@ async def sync_user_configs(user_id: int) -> dict:
             orders[str(order['order_id'])]['status'] = 'deleted'
             stats['deleted'] += 1
             logger.info(f"🗑 [sync_user_configs] Order #{order['order_id']} (user {user_id}) → deleted")
+
+    stats['deleted'] += wg_deleted
+    stats['total_checked'] += wg_checked
+    stats['approved'] += max(0, wg_checked - wg_deleted)
 
     # ─── 9. ذخیره ───
     save_all()

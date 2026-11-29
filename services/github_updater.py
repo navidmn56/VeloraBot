@@ -27,7 +27,14 @@ from aiogram import Bot
 from aiogram.enums import ParseMode
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from config import ADMIN_ID, SENAI_PANEL_PASSWORD, BOT_TOKEN, LOG_BOT_TOKEN, GEMINI_API_KEY
+from config import (
+    ADMIN_ID,
+    SENAI_PANEL_PASSWORD,
+    BOT_TOKEN,
+    LOG_BOT_TOKEN,
+    GEMINI_API_KEY,
+    WG_PANEL_API_KEY,
+)
 from db_storage import DATA_DIR
 from user_manager import get_admin_id_int, get_user
 from utils.helpers import safe_html
@@ -202,7 +209,7 @@ def sanitize_log_text(raw: str, max_len: int = 1200) -> str:
         return ""
     cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(raw))
     cleaned = re.sub(r"\d{6,}:[A-Za-z0-9_-]{20,}", "[BOT_TOKEN_REDACTED]", cleaned)
-    for secret in (BOT_TOKEN, LOG_BOT_TOKEN, SENAI_PANEL_PASSWORD, GEMINI_API_KEY):
+    for secret in (BOT_TOKEN, LOG_BOT_TOKEN, SENAI_PANEL_PASSWORD, GEMINI_API_KEY, WG_PANEL_API_KEY):
         s_val = str(secret or "").strip()
         if len(s_val) >= 6:
             cleaned = cleaned.replace(s_val, "[REDACTED]")

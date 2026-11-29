@@ -442,12 +442,27 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         discount_source=discount_source,
     )
     
+    from services.wg_panel_service import (
+        find_category_by_id,
+        get_category_panel_type,
+        get_category_wg_config_file,
+        wg_create_order_peer,
+    )
+    _bal_cat = find_category_by_id(category_id) if is_ready_package else None
+    _bal_panel = state.get('panel_type') or (get_category_panel_type(_bal_cat) if _bal_cat else 'xui')
+    _bal_wg_cfg = state.get('wg_config_file') or (get_category_wg_config_file(_bal_cat) if _bal_panel == 'wg_panel' else None)
+
     if is_ready_package:
         update_order(order_id, 
                     category_id=category_id,
                     category_name=category_name,
                     category_name_en=category_name_en,
-                    package_id=package_id)
+                    package_id=package_id,
+                    inbound_id=None if _bal_panel == 'wg_panel' else inbound_ids,
+                    panel_type=_bal_panel,
+                    wg_config_file=_bal_wg_cfg)
+    elif _bal_panel == 'wg_panel':
+        update_order(order_id, panel_type=_bal_panel, wg_config_file=_bal_wg_cfg)
     
     if is_extend and extend_order_id:
         update_order(order_id, parent_order_id=extend_order_id, is_extend=True)
@@ -634,7 +649,14 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
     sub_link = None
     config_id = None
     
-    if is_senai_panel_enabled():
+    if _bal_panel == 'wg_panel':
+        ok_wg, conf_text, wg_err = await wg_create_order_peer(
+            order_id, user_id, vol, days, category_id=category_id, config_file=_bal_wg_cfg
+        )
+        sub_link = conf_text if ok_wg else None
+        if not ok_wg:
+            logger.error(f"❌ [pay_balance] WG peer creation failed for order #{order_id}: {wg_err}")
+    elif is_senai_panel_enabled():
         # حالت پنل فعال - ساخت مستقیم کلاینت
         try:
             if is_ready_package and inbound_ids:
@@ -659,18 +681,25 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
     
     if sub_link:
         # ✅ آپدیت سفارش موجود با اطلاعات موفقیت
-        update_order(order_id, 
-                    status='approved',
-                    approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
-                    config_link=sub_link, 
-                    sub_link=sub_link, 
-                    email=email)
+        if _bal_panel == 'wg_panel':
+            update_order(
+                order_id,
+                status='approved',
+                approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
+            )
+        else:
+            update_order(order_id, 
+                        status='approved',
+                        approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
+                        config_link=sub_link, 
+                        sub_link=sub_link, 
+                        email=email)
         
         if config_id:
             update_order(order_id, config_id=config_id)
         
         if final_price > 0:
-            if is_senai_panel_enabled():
+            if _bal_panel == 'wg_panel' or is_senai_panel_enabled():
                 update_order(order_id, 
                             payment_method='balance',
                             payment_label='💰 موجودی حساب')
@@ -1946,13 +1975,25 @@ async def approve_receipt(callback: CallbackQuery):
         
         logger.info(f"📝 Approving order #{oid} - user: {uid} - {vol}GB/{days}days - amount: {price:,}tomans - renewal: {is_extend}")
         
-        inbound_display_text = await _build_inbound_summary(uid)
-        
-        buttons = []
-        buttons.append([InlineKeyboardButton(
-            text=t('select_inbound_a2b9389177', lang),
-            callback_data=f"select_user_inbound_{uid}_{oid}"
-        )])
+        from services.wg_panel_service import get_order_wg_config_file, is_wg_panel_order
+        is_wg_order = is_wg_panel_order(order)
+        if is_wg_order:
+            wg_cfg = get_order_wg_config_file(order)
+            inbound_section = (
+                f"🌐 <b>پنل:</b> 🔴 وایرگارد (Azumi WG)\n"
+                f"🎛 <b>اینترفیس:</b> <code>{html.escape(wg_cfg)}</code>"
+            )
+            buttons = []
+        else:
+            inbound_display_text = await _build_inbound_summary(uid)
+            inbound_section = (
+                f"<b>اینباندها:</b>\n{inbound_display_text}\n\n"
+                f"💡 برای تغییر اینباندها، روی دکمه «انتخاب اینباند» کلیک کنید."
+            )
+            buttons = [[InlineKeyboardButton(
+                text=t('select_inbound_a2b9389177', lang),
+                callback_data=f"select_user_inbound_{uid}_{oid}"
+            )]]
         
         if is_extend:
             approve_label = f"🔄 {t('approve_extend_799a68a8df', lang)}"
@@ -2021,10 +2062,7 @@ async def approve_receipt(callback: CallbackQuery):
 📊 نوع سفارش: {extend_status}{parent_info}
 ━━━━━━━━━━━━━━━━━━━━━━
 
-<b>اینباندها:</b>
-{inbound_display_text}
-
-💡 برای تغییر اینباندها، روی دکمه «انتخاب اینباند» کلیک کنید.
+{inbound_section}
     """
         
         try:
@@ -2109,13 +2147,25 @@ async def approve_receipt(callback: CallbackQuery):
             f"{vol}GB/{days}days - amount: {price:,} tomans - category: {category_name} - renewal: {is_extend}"
         )
 
-        inbound_display_text = await _build_inbound_summary(uid)
-        
-        buttons = []
-        buttons.append([InlineKeyboardButton(
-            text=t('select_inbound_a2b9389177', lang),
-            callback_data=f"select_user_inbound_{uid}_{oid}"
-        )])
+        from services.wg_panel_service import get_order_wg_config_file, is_wg_panel_order
+        is_wg_order = is_wg_panel_order(order)
+        if is_wg_order:
+            wg_cfg = get_order_wg_config_file(order)
+            inbound_section = (
+                f"🌐 <b>پنل:</b> 🔴 وایرگارد (Azumi WG)\n"
+                f"🎛 <b>اینترفیس:</b> <code>{html.escape(wg_cfg)}</code>"
+            )
+            buttons = []
+        else:
+            inbound_display_text = await _build_inbound_summary(uid)
+            inbound_section = (
+                f"<b>اینباندها:</b>\n{inbound_display_text}\n\n"
+                f"💡 برای تغییر اینباندها، روی دکمه «انتخاب اینباند» کلیک کنید."
+            )
+            buttons = [[InlineKeyboardButton(
+                text=t('select_inbound_a2b9389177', lang),
+                callback_data=f"select_user_inbound_{uid}_{oid}"
+            )]]
         
         if is_extend:
             approve_label = f"🔄 {t('approve_extend_799a68a8df', lang)}"
@@ -2157,10 +2207,7 @@ async def approve_receipt(callback: CallbackQuery):
 📊 نوع سفارش: {extend_status}{parent_info}
 ━━━━━━━━━━━━━━━━━━━━━━
 
-<b>اینباندها:</b>
-{inbound_display_text}
-
-💡 برای تغییر اینباندها، روی دکمه «انتخاب اینباند» کلیک کنید.
+{inbound_section}
 """
         
         # ✅ ویرایش پیام ادمین با تشخیص نوع

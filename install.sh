@@ -116,6 +116,9 @@ CONFIG_EDITABLE_KEYS=(
     "SENAI_SUB_URL" "SUPPORT_USERNAME"
     "GEMINI_ENABLED" "GEMINI_API_KEY" "GEMINI_MODEL"
     "GEMINI_TEMPERATURE" "GEMINI_MAX_TOKENS" "GEMINI_DAILY_LIMIT"
+    "WG_PANEL_ENABLED" "WG_PANEL_URL" "WG_PANEL_API_KEY" "WG_PANEL_CONFIG_FILE"
+    "WG_PANEL_DNS" "WG_PANEL_MTU" "WG_PANEL_KEEPALIVE" "WG_PANEL_ALLOWED_IPS"
+    "WG_PANEL_FIRST_USAGE"
 )
 
 # ============================================================
@@ -169,6 +172,15 @@ GEMINI_MODEL="gemini-2.5-flash"
 GEMINI_TEMPERATURE="0.7"
 GEMINI_MAX_TOKENS="90"
 GEMINI_DAILY_LIMIT="3"
+WG_PANEL_ENABLED="False"
+WG_PANEL_URL=""
+WG_PANEL_API_KEY=""
+WG_PANEL_CONFIG_FILE="wg0.conf"
+WG_PANEL_DNS="1.1.1.1, 8.8.8.8"
+WG_PANEL_MTU="1280"
+WG_PANEL_KEEPALIVE="25"
+WG_PANEL_ALLOWED_IPS="0.0.0.0/0, ::/0"
+WG_PANEL_FIRST_USAGE="False"
 
 # ============================================================
 # Logging  (fix: redirect stderr first so open failures are silenced)
@@ -1199,7 +1211,7 @@ if os.path.exists(cfg_path):
         with open(cfg_path, "r", encoding="utf-8") as cf:
             tree = ast.parse(cf.read())
         secret_keys = {
-            "BOT_TOKEN", "LOG_BOT_TOKEN", "SENAI_PANEL_PASSWORD", "GEMINI_API_KEY"
+            "BOT_TOKEN", "LOG_BOT_TOKEN", "SENAI_PANEL_PASSWORD", "GEMINI_API_KEY", "WG_PANEL_API_KEY"
         }
         for node in tree.body:
             if isinstance(node, ast.Assign):
@@ -1704,6 +1716,9 @@ allowed = {
     "SENAI_PANEL_URL","SENAI_PANEL_USERNAME","SENAI_PANEL_PASSWORD",
     "SENAI_SUB_URL","SUPPORT_USERNAME","GEMINI_ENABLED","GEMINI_API_KEY",
     "GEMINI_MODEL","GEMINI_TEMPERATURE","GEMINI_MAX_TOKENS","GEMINI_DAILY_LIMIT",
+    "WG_PANEL_ENABLED","WG_PANEL_URL","WG_PANEL_API_KEY","WG_PANEL_CONFIG_FILE",
+    "WG_PANEL_DNS","WG_PANEL_MTU","WG_PANEL_KEEPALIVE","WG_PANEL_ALLOWED_IPS",
+    "WG_PANEL_FIRST_USAGE",
 }
 try:
     with open(path, "r", encoding="utf-8") as f:
@@ -1775,6 +1790,15 @@ PY
     GEMINI_TEMPERATURE="$(config_value "GEMINI_TEMPERATURE" "0.7")"
     GEMINI_MAX_TOKENS="$(config_value "GEMINI_MAX_TOKENS" "90")"
     GEMINI_DAILY_LIMIT="$(config_value "GEMINI_DAILY_LIMIT" "3")"
+    WG_PANEL_ENABLED="$(config_value "WG_PANEL_ENABLED" "False")"
+    WG_PANEL_URL="$(config_value "WG_PANEL_URL")"
+    WG_PANEL_API_KEY="$(config_value "WG_PANEL_API_KEY")"
+    WG_PANEL_CONFIG_FILE="$(config_value "WG_PANEL_CONFIG_FILE" "wg0.conf")"
+    WG_PANEL_DNS="$(config_value "WG_PANEL_DNS" "1.1.1.1, 8.8.8.8")"
+    WG_PANEL_MTU="$(config_value "WG_PANEL_MTU" "1280")"
+    WG_PANEL_KEEPALIVE="$(config_value "WG_PANEL_KEEPALIVE" "25")"
+    WG_PANEL_ALLOWED_IPS="$(config_value "WG_PANEL_ALLOWED_IPS" "0.0.0.0/0, ::/0")"
+    WG_PANEL_FIRST_USAGE="$(config_value "WG_PANEL_FIRST_USAGE" "False")"
     return 0
 }
 
@@ -1794,6 +1818,9 @@ ALLOWED = {
     "SENAI_PANEL_URL","SENAI_PANEL_USERNAME","SENAI_PANEL_PASSWORD",
     "SENAI_SUB_URL","SUPPORT_USERNAME","GEMINI_ENABLED","GEMINI_API_KEY",
     "GEMINI_MODEL","GEMINI_TEMPERATURE","GEMINI_MAX_TOKENS","GEMINI_DAILY_LIMIT",
+    "WG_PANEL_ENABLED","WG_PANEL_URL","WG_PANEL_API_KEY","WG_PANEL_CONFIG_FILE",
+    "WG_PANEL_DNS","WG_PANEL_MTU","WG_PANEL_KEEPALIVE","WG_PANEL_ALLOWED_IPS",
+    "WG_PANEL_FIRST_USAGE",
 }
 
 with open(source_path, "r", encoding="utf-8") as f:
@@ -1997,6 +2024,20 @@ validate_existing_config() {
 
         if ! [[ "${GEMINI_DAILY_LIMIT}" =~ ^[0-9]+$ ]] || (( GEMINI_DAILY_LIMIT <= 0 )); then
             printf '  %bINVALID%b GEMINI_DAILY_LIMIT\n' "${RED}" "${NC}"; missing=1
+        fi
+    fi
+
+    if [[ "${WG_PANEL_ENABLED}" == "True" ]]; then
+        if ! [[ "${WG_PANEL_URL}" =~ ^https?:// ]]; then
+            printf '  %bINVALID%b WG_PANEL_URL\n' "${RED}" "${NC}"; missing=1
+        fi
+        [[ -n "${WG_PANEL_CONFIG_FILE}" ]] || \
+            { printf '  %bMISSING%b WG_PANEL_CONFIG_FILE\n' "${RED}" "${NC}"; missing=1; }
+        if [[ -n "${WG_PANEL_MTU}" ]] && (! [[ "${WG_PANEL_MTU}" =~ ^[0-9]+$ ]] || (( 10#${WG_PANEL_MTU} <= 0 ))); then
+            printf '  %bINVALID%b WG_PANEL_MTU\n' "${RED}" "${NC}"; missing=1
+        fi
+        if [[ -n "${WG_PANEL_KEEPALIVE}" ]] && ! [[ "${WG_PANEL_KEEPALIVE}" =~ ^[0-9]+$ ]]; then
+            printf '  %bINVALID%b WG_PANEL_KEEPALIVE\n' "${RED}" "${NC}"; missing=1
         fi
     fi
 
@@ -2403,6 +2444,15 @@ edit_all_config_keys() {
         printf '  %2d) %-22s : %s\n' 18 "GEMINI_TEMPERATURE"   "${GEMINI_TEMPERATURE}"
         printf '  %2d) %-22s : %s\n' 19 "GEMINI_MAX_TOKENS"    "${GEMINI_MAX_TOKENS}"
         printf '  %2d) %-22s : %s\n' 20 "GEMINI_DAILY_LIMIT"   "${GEMINI_DAILY_LIMIT}"
+        printf '  %2d) %-22s : %s\n' 21 "WG_PANEL_ENABLED"     "${WG_PANEL_ENABLED}"
+        printf '  %2d) %-22s : %s\n' 22 "WG_PANEL_URL"         "${WG_PANEL_URL:-<not set>}"
+        printf '  %2d) %-22s : %s\n' 23 "WG_PANEL_API_KEY"     "$( [[ -n "${WG_PANEL_API_KEY}" ]] && mask_secret "${WG_PANEL_API_KEY}" || printf '<optional/empty>' )"
+        printf '  %2d) %-22s : %s\n' 24 "WG_PANEL_CONFIG_FILE" "${WG_PANEL_CONFIG_FILE:-wg0.conf}"
+        printf '  %2d) %-22s : %s\n' 25 "WG_PANEL_DNS"         "${WG_PANEL_DNS:-1.1.1.1, 8.8.8.8}"
+        printf '  %2d) %-22s : %s\n' 26 "WG_PANEL_MTU"         "${WG_PANEL_MTU:-1280}"
+        printf '  %2d) %-22s : %s\n' 27 "WG_PANEL_KEEPALIVE"   "${WG_PANEL_KEEPALIVE:-25}"
+        printf '  %2d) %-22s : %s\n' 28 "WG_PANEL_ALLOWED_IPS" "${WG_PANEL_ALLOWED_IPS:-0.0.0.0/0, ::/0}"
+        printf '  %2d) %-22s : %s\n' 29 "WG_PANEL_FIRST_USAGE" "${WG_PANEL_FIRST_USAGE:-False}"
         printf '\n'
         printf '  b) Back to main menu\n'
         printf '\n'
@@ -2507,6 +2557,71 @@ edit_all_config_keys() {
                 prompt_positive_int "GEMINI_DAILY_LIMIT" "${GEMINI_DAILY_LIMIT:-3}" GEMINI_DAILY_LIMIT
                 set_config_integer "GEMINI_DAILY_LIMIT" "${GEMINI_DAILY_LIMIT}"
                 log_success "GEMINI_DAILY_LIMIT updated." ;;
+            21) describe "Enable secondary Azumi67 WireGuard Panel (true or false)" "true or false"
+                local wg_en=""
+                if ! read_tty "Enable WireGuard Panel? [true/false]: " wg_en; then
+                    die "Could not read input."
+                fi
+                wg_en="${wg_en,,}"
+                case "${wg_en}" in
+                    true|false) ;;
+                    *) log_warning "Must be true or false."; continue ;;
+                esac
+                set_config_boolean "WG_PANEL_ENABLED" "${wg_en}"
+                WG_PANEL_ENABLED="False"
+                [[ "${wg_en}" == "true" ]] && WG_PANEL_ENABLED="True"
+                log_success "WG_PANEL_ENABLED updated." ;;
+            22) describe "Secondary WireGuard Panel base URL with port" "http://1.2.3.4:5000 (or https://wg.example.com)"
+                prompt_http_url "WG_PANEL_URL" WG_PANEL_URL
+                set_config_value "WG_PANEL_URL" "${WG_PANEL_URL}"
+                log_success "WG_PANEL_URL updated." ;;
+            23) describe "WireGuard Panel API Token (optional/arbitrary — leave empty if panel does not enforce token auth)" "my-wg-api-token"
+                prompt_optional_value "WG_PANEL_API_KEY" WG_PANEL_API_KEY "${WG_PANEL_API_KEY}"
+                set_config_value "WG_PANEL_API_KEY" "${WG_PANEL_API_KEY}"
+                log_success "WG_PANEL_API_KEY updated." ;;
+            24) describe "Default WireGuard interface config filename on WG panel" "wg0.conf"
+                prompt_with_default "WG_PANEL_CONFIG_FILE" "${WG_PANEL_CONFIG_FILE:-wg0.conf}" WG_PANEL_CONFIG_FILE
+                [[ "${WG_PANEL_CONFIG_FILE}" != *.conf ]] && WG_PANEL_CONFIG_FILE="${WG_PANEL_CONFIG_FILE}.conf"
+                set_config_value "WG_PANEL_CONFIG_FILE" "${WG_PANEL_CONFIG_FILE}"
+                log_success "WG_PANEL_CONFIG_FILE updated." ;;
+            25) describe "Default DNS servers written to created WireGuard peers" "1.1.1.1, 8.8.8.8"
+                prompt_with_default "WG_PANEL_DNS" "${WG_PANEL_DNS:-1.1.1.1, 8.8.8.8}" WG_PANEL_DNS
+                set_config_value "WG_PANEL_DNS" "${WG_PANEL_DNS}"
+                log_success "WG_PANEL_DNS updated." ;;
+            26) describe "Default MTU value for WireGuard peers" "1280"
+                prompt_positive_int "WG_PANEL_MTU" "${WG_PANEL_MTU:-1280}" WG_PANEL_MTU
+                set_config_integer "WG_PANEL_MTU" "${WG_PANEL_MTU}"
+                log_success "WG_PANEL_MTU updated." ;;
+            27) describe "Persistent Keepalive interval in seconds (0 or positive integer)" "25"
+                local _ka=""
+                while true; do
+                    prompt_with_default "WG_PANEL_KEEPALIVE" "${WG_PANEL_KEEPALIVE:-25}" _ka
+                    if [[ "${_ka}" =~ ^[0-9]+$ ]]; then
+                        WG_PANEL_KEEPALIVE="${_ka}"
+                        break
+                    fi
+                    log_warning "WG_PANEL_KEEPALIVE must be a non-negative integer."
+                done
+                set_config_integer "WG_PANEL_KEEPALIVE" "${WG_PANEL_KEEPALIVE}"
+                log_success "WG_PANEL_KEEPALIVE updated." ;;
+            28) describe "Default AllowedIPs written to WireGuard peers" "0.0.0.0/0, ::/0"
+                prompt_with_default "WG_PANEL_ALLOWED_IPS" "${WG_PANEL_ALLOWED_IPS:-0.0.0.0/0, ::/0}" WG_PANEL_ALLOWED_IPS
+                set_config_value "WG_PANEL_ALLOWED_IPS" "${WG_PANEL_ALLOWED_IPS}"
+                log_success "WG_PANEL_ALLOWED_IPS updated." ;;
+            29) describe "Start peer expiry countdown after first connection? (true/false)" "false"
+                local wg_fu=""
+                if ! read_tty "Start countdown on first connection? [true/false]: " wg_fu; then
+                    die "Could not read input."
+                fi
+                wg_fu="${wg_fu,,}"
+                case "${wg_fu}" in
+                    true|false) ;;
+                    *) log_warning "Must be true or false."; continue ;;
+                esac
+                set_config_boolean "WG_PANEL_FIRST_USAGE" "${wg_fu}"
+                WG_PANEL_FIRST_USAGE="False"
+                [[ "${wg_fu}" == "true" ]] && WG_PANEL_FIRST_USAGE="True"
+                log_success "WG_PANEL_FIRST_USAGE updated." ;;
             b|B|back|q|quit) return 0 ;;
             *) log_warning "Invalid option."; continue ;;
         esac
@@ -3587,6 +3702,93 @@ configure_config_in_place() {
             changed=1
         fi
         printf 'GEMINI_ENABLED           : %b(disabled)%b\n' "${DIM}" "${NC}"
+    fi
+
+    draw_step "Optional: Secondary WireGuard Panel (Azumi67)"
+
+    local configure_wg=0
+    if [[ "${WG_PANEL_ENABLED}" == "True" ]] && [[ "${WG_PANEL_URL}" =~ ^https?:// ]]; then
+        describe "Currently ENABLED (${WG_PANEL_URL})."
+        if ask_yes_no "Keep Secondary WireGuard Panel enabled? [Y/n]: " "y"; then
+            configure_wg=2
+        fi
+    else
+        if ask_yes_no "Enable Secondary WireGuard Panel (Azumi67) now? [y/N]: " "n"; then
+            configure_wg=1
+        fi
+    fi
+
+    if (( configure_wg >= 1 )); then
+        set_config_boolean "WG_PANEL_ENABLED" "True"
+        changed=1
+
+        if (( configure_wg == 1 )) || ! [[ "${WG_PANEL_URL}" =~ ^https?:// ]]; then
+            describe "WireGuard Panel base URL with port (Azumi67/Wireguard-panel)" "http://1.2.3.4:5000 (or https://wg.Domain.com)"
+            prompt_http_url "WG_PANEL_URL" WG_PANEL_URL
+            set_config_value "WG_PANEL_URL" "${WG_PANEL_URL}"
+            changed=1
+        else
+            printf 'WG_PANEL_URL             : %b(kept existing value)%b\n' "${GREEN}" "${NC}"
+        fi
+
+        if (( configure_wg == 1 )) || [[ -z "${WG_PANEL_API_KEY}" ]]; then
+            describe "WireGuard Panel API Token (optional/arbitrary — press Enter to leave empty if your panel has no API token)" "my-wg-api-token"
+            prompt_optional_value "WG_PANEL_API_KEY" WG_PANEL_API_KEY "${WG_PANEL_API_KEY}"
+            set_config_value "WG_PANEL_API_KEY" "${WG_PANEL_API_KEY}"
+            changed=1
+        else
+            describe "A WG_PANEL_API_KEY is already set. Press Enter to keep it or enter a new value."
+            prompt_optional_value "WG_PANEL_API_KEY" WG_PANEL_API_KEY "${WG_PANEL_API_KEY}"
+            set_config_value "WG_PANEL_API_KEY" "${WG_PANEL_API_KEY}"
+            changed=1
+        fi
+
+        describe "Default WireGuard interface config file on the panel" "wg0.conf"
+        prompt_with_default "WG_PANEL_CONFIG_FILE" "${WG_PANEL_CONFIG_FILE:-wg0.conf}" WG_PANEL_CONFIG_FILE
+        [[ "${WG_PANEL_CONFIG_FILE}" != *.conf ]] && WG_PANEL_CONFIG_FILE="${WG_PANEL_CONFIG_FILE}.conf"
+        set_config_value "WG_PANEL_CONFIG_FILE" "${WG_PANEL_CONFIG_FILE}"
+        changed=1
+
+        describe "Default DNS servers for newly created WireGuard peers" "1.1.1.1, 8.8.8.8"
+        prompt_with_default "WG_PANEL_DNS" "${WG_PANEL_DNS:-1.1.1.1, 8.8.8.8}" WG_PANEL_DNS
+        set_config_value "WG_PANEL_DNS" "${WG_PANEL_DNS}"
+        changed=1
+
+        describe "Default MTU for newly created WireGuard peers" "1280"
+        prompt_positive_int "WG_PANEL_MTU" "${WG_PANEL_MTU:-1280}" WG_PANEL_MTU
+        set_config_integer "WG_PANEL_MTU" "${WG_PANEL_MTU}"
+        changed=1
+
+        describe "Persistent Keepalive in seconds (default: 25)" "25"
+        local _wg_ka=""
+        while true; do
+            prompt_with_default "WG_PANEL_KEEPALIVE" "${WG_PANEL_KEEPALIVE:-25}" _wg_ka
+            if [[ "${_wg_ka}" =~ ^[0-9]+$ ]]; then
+                WG_PANEL_KEEPALIVE="${_wg_ka}"
+                break
+            fi
+            log_warning "WG_PANEL_KEEPALIVE must be a non-negative integer."
+        done
+        set_config_integer "WG_PANEL_KEEPALIVE" "${WG_PANEL_KEEPALIVE}"
+        changed=1
+
+        describe "Default AllowedIPs for newly created WireGuard peers" "0.0.0.0/0, ::/0"
+        prompt_with_default "WG_PANEL_ALLOWED_IPS" "${WG_PANEL_ALLOWED_IPS:-0.0.0.0/0, ::/0}" WG_PANEL_ALLOWED_IPS
+        set_config_value "WG_PANEL_ALLOWED_IPS" "${WG_PANEL_ALLOWED_IPS}"
+        changed=1
+
+        if ask_yes_no "Start expiry countdown after user's first connection? [y/N]: " "n"; then
+            set_config_boolean "WG_PANEL_FIRST_USAGE" "True"
+        else
+            set_config_boolean "WG_PANEL_FIRST_USAGE" "False"
+        fi
+        changed=1
+    else
+        if [[ "${WG_PANEL_ENABLED}" != "False" ]]; then
+            set_config_boolean "WG_PANEL_ENABLED" "False"
+            changed=1
+        fi
+        printf 'WG_PANEL_ENABLED         : %b(disabled)%b\n' "${DIM}" "${NC}"
     fi
 
     chmod 600 "${CONFIG_FILE}"

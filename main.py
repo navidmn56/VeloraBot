@@ -4293,7 +4293,37 @@ async def _redeem_package_gift_code(
 
         sub_link = None
         config_id = None
-        if is_senai_panel_enabled():
+        from services.wg_panel_service import (
+            get_category_wg_config_file,
+            is_wg_panel_category,
+            wg_create_order_peer,
+        )
+        from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
+        is_wg_gift = is_wg_panel_category(live_cat) or (gift.get('panel_type') == 'wg_panel')
+        wg_gift_meta = {}
+        wg_gift_cfg = gift.get('wg_config_file') or (get_category_wg_config_file(live_cat) if is_wg_gift else None)
+
+        if is_wg_gift:
+            if _wg_is_enabled():
+                try:
+                    ok_wg, sub_link, wg_err = await wg_create_order_peer(
+                        None,
+                        user_id,
+                        vol,
+                        days,
+                        category_id=cat_id,
+                        config_file=wg_gift_cfg,
+                        meta_out=wg_gift_meta,
+                    )
+                    if ok_wg:
+                        email = wg_gift_meta.get('wg_peer_name') or email
+                    else:
+                        logger.error("❌ [package_gift] WG peer creation failed for user %s: %s", user_id, wg_err)
+                        sub_link = None
+                except Exception as e:
+                    logger.error("❌ [package_gift] Error creating WG peer for user %s: %s", user_id, e)
+                    sub_link = None
+        elif is_senai_panel_enabled():
             if not inbound_ids:
                 try:
                     panel_inbounds = await xui_get_inbounds()
@@ -4338,9 +4368,9 @@ async def _redeem_package_gift_code(
             status='approved',
             approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
             config_link=sub_link,
-            sub_link=sub_link,
+            sub_link=None if is_wg_gift else sub_link,
             email=email,
-            inbound_id=inbound_ids,
+            inbound_id=None if is_wg_gift else inbound_ids,
             ip_limit=ip_limit,
             category_id=cat_id,
             category_name=cat_name,
@@ -4348,6 +4378,12 @@ async def _redeem_package_gift_code(
             package_id=pkg_id,
             payment_method='gift_code',
             payment_label='🎁 کد هدیه ویژه',
+            panel_type='wg_panel' if is_wg_gift else 'xui',
+            wg_config_file=wg_gift_meta.get('wg_config_file') if is_wg_gift else None,
+            wg_peer_name=wg_gift_meta.get('wg_peer_name') if is_wg_gift else None,
+            wg_peer_ip=wg_gift_meta.get('wg_peer_ip') if is_wg_gift else None,
+            wg_config_text=wg_gift_meta.get('wg_config_text') if is_wg_gift else None,
+            wg_short_link=wg_gift_meta.get('wg_short_link') if is_wg_gift else None,
         )
         if config_id:
             update_order(order_id, config_id=config_id)
@@ -5203,9 +5239,25 @@ async def change_subscription_link_start(callback: CallbackQuery):
         await callback.answer(t('this_config_cannot_be_change_259aec4351', lang), show_alert=True)
         return
 
-    prompt = (
-        t('b_change_subscription_link_b_e8a6a18ddc', lang)
-    )
+    from services.wg_panel_service import is_wg_panel_order
+    is_wg_order = is_wg_panel_order(order)
+    if is_wg_order:
+        prompt = (
+            "🔑 <b>تغییر کلید و آی‌پی سرویس وایرگارد</b>\n\n"
+            "⚠️ کلید و آی‌پی قبلی بلافاصله غیرفعال می‌شوند و فایل <code>.conf</code> و کارت QR جدید ارسال می‌گردد.\n"
+            "✅ حجم و زمان باقیمانده سرویس شما دقیقاً حفظ خواهد شد.\n\n"
+            "آیا مطمئن هستید؟"
+            if lang == "fa"
+            else
+            "🔑 <b>Rotate WireGuard Key & IP</b>\n\n"
+            "⚠️ Your previous key and config file will stop working immediately and a new <code>.conf</code> + QR card will be issued.\n"
+            "✅ Remaining traffic and duration will be preserved.\n\n"
+            "Continue?"
+        )
+    else:
+        prompt = (
+            t('b_change_subscription_link_b_e8a6a18ddc', lang)
+        )
     confirmation = await callback.message.answer(
         prompt,
         parse_mode=ParseMode.HTML,
@@ -5280,11 +5332,25 @@ async def change_subscription_link_confirm(callback: CallbackQuery):
     lock = LINK_ROTATION_LOCKS.setdefault(email, asyncio.Lock())
     await callback.answer(t('checking_the_panel_9b33556a27', lang))
     try:
+        from services.wg_panel_service import (
+            is_wg_panel_order,
+            wg_deliver_config,
+            wg_rotate_order_peer,
+        )
+        _rot_order = orders.get(str(order_id))
+        _is_wg_rot = is_wg_panel_order(_rot_order)
         await callback.message.edit_text(
-            t('rotating_the_link_and_verify_9c82aff3ed', lang),
+            ("🔑 در حال ساخت کلید جدید وایرگارد و انتقال اعتبار..." if lang == "fa" else "🔑 Rotating WireGuard peer key & IP...")
+            if _is_wg_rot
+            else t('rotating_the_link_and_verify_9c82aff3ed', lang),
         )
         async with lock:
-            subscription_link, _ = await _rotate_panel_client_identity(email, user_id, order_id)
+            if _is_wg_rot:
+                ok_rot, subscription_link, rot_err = await wg_rotate_order_peer(order_id)
+                if not ok_rot or not subscription_link:
+                    raise RuntimeError(rot_err or "WireGuard peer rotation failed")
+            else:
+                subscription_link, _ = await _rotate_panel_client_identity(email, user_id, order_id)
     except Exception as e:
         confirmation["processing"] = False
         logger.error(
@@ -5318,12 +5384,22 @@ async def change_subscription_link_confirm(callback: CallbackQuery):
     except Exception as e:
         logger.warning(f"Error deleting the link-change confirmation message: {e}")
     try:
-        await _show_rotated_subscription(
-            callback.message.chat.id,
-            order_id,
-            subscription_link,
-            lang,
-        )
+        _rot_order_after = orders.get(str(order_id))
+        if is_wg_panel_order(_rot_order_after):
+            await wg_deliver_config(
+                bot,
+                callback.message.chat.id,
+                order_id,
+                lang=lang,
+                premium_emoji_fn=premium_emoji,
+            )
+        else:
+            await _show_rotated_subscription(
+                callback.message.chat.id,
+                order_id,
+                subscription_link,
+                lang,
+            )
     except Exception as e:
         logger.error(f"Error displaying the QR code for the new link of order #{order_id}: {e}", exc_info=True)
         wireguard_available = await _order_has_wireguard(order_id)
@@ -5348,6 +5424,29 @@ async def handle_daily_usage_button(callback: CallbackQuery):
     order_id = int(parts[2])
     from_view = int(parts[3]) if len(parts) > 3 else 0
     lang = get_user(callback.from_user.id).get('lang', 'fa')
+
+    from services.wg_panel_service import is_wg_panel_order, wg_fetch_order_models
+    _du_order = orders.get(str(order_id))
+    if _du_order and is_wg_panel_order(_du_order):
+        async def _wg_traffic_fn(_email: str):
+            _, tr, _ = await wg_fetch_order_models(_du_order)
+            return tr
+
+        async def _wg_info_fn(_email: str):
+            ci, _, _ = await wg_fetch_order_models(_du_order)
+            return ci
+
+        await handle_daily_usage_request(
+            callback=callback,
+            order_id=order_id,
+            from_view=from_view,
+            get_order_func=lambda oid: orders.get(str(oid)),
+            get_inbounds_func=None,
+            get_client_traffic_func=_wg_traffic_fn,
+            get_client_info_func=_wg_info_fn,
+            lang=lang,
+        )
+        return
 
     await handle_daily_usage_request(
         callback=callback,
@@ -6581,7 +6680,30 @@ async def admin_view_config_detail(callback: CallbackQuery):
     text += f"💰 قیمت: {order.get('price', 0):,} تومان\n"
     text += f"👤 {ip_display}\n"
     
-    if is_senai_panel_enabled():
+    from services.wg_panel_service import (
+        get_order_wg_config_file,
+        is_wg_panel_order,
+        wg_fetch_order_models,
+    )
+    if is_wg_panel_order(order):
+        wg_cfg = get_order_wg_config_file(order)
+        peer_ip = order.get('wg_peer_ip') or '-'
+        text += f"🌐 <b>پنل:</b> 🔴 وایرگارد (<code>{html.escape(wg_cfg)}</code>)\n"
+        text += f"📡 <b>IP اختصاصی:</b> <code>{html.escape(str(peer_ip))}</code>\n"
+        wg_client, wg_traffic, _ = await wg_fetch_order_models(order)
+        if wg_client:
+            total = wg_client.get('totalGB', 0) / (1024**3)
+            used = (wg_traffic.get('total', 0) if wg_traffic else 0) / (1024**3)
+            remaining = max(0, total - used)
+            enable = wg_client.get('enable', False)
+            rem_mins = int(wg_client.get('wg_remaining_minutes') or 0)
+            days_left = f"{rem_mins // 1440} روز و {(rem_mins % 1440) // 60} ساعت"
+            text += f"\n📊 <b>وضعیت:</b> {'🟢 فعال' if enable else '🔴 غیرفعال'}\n"
+            text += f"📦 حجم کل: {total:.2f} GB\n"
+            text += f"📊 مصرف: {used:.2f} GB\n"
+            text += f"⬇️ باقی‌مانده: {remaining:.2f} GB\n"
+            text += f"⏳ زمان باقی‌مانده: {days_left}\n"
+    elif is_senai_panel_enabled():
         client = await xui_get_client_info(email)
         if client:
             traffic = await xui_get_client_traffic(email)
@@ -7329,6 +7451,44 @@ async def admin_stats(callback: CallbackQuery):
             logger.error(f"Error retrieving panel statistics: {e}", exc_info=True)
             panel_stats_available = False
 
+    from services.wg_panel_api import wg_get_all_peers, wg_is_enabled as _wg_is_enabled_st
+    from services.wg_panel_service import (
+        get_order_wg_config_file as _wg_cfg_st,
+        get_order_wg_peer_name as _wg_pname_st,
+        is_wg_panel_order as _is_wg_st,
+        wg_peer_to_xui_models as _wg_models_st,
+    )
+    if _wg_is_enabled_st():
+        try:
+            wg_cfgs_st = set()
+            wg_pnames_st = set()
+            for _wo_st in valid_orders.values():
+                if isinstance(_wo_st, dict) and _wo_st.get('status') == 'approved' and _is_wg_st(_wo_st):
+                    _pn = _wg_pname_st(_wo_st)
+                    if _pn:
+                        wg_cfgs_st.add(_wg_cfg_st(_wo_st))
+                        wg_pnames_st.add(_pn)
+            for _wc in wg_cfgs_st:
+                _wpeers = await wg_get_all_peers(_wc, fetch_all=True)
+                if not _wpeers:
+                    continue
+                panel_stats_available = True
+                for _wp in _wpeers:
+                    if not isinstance(_wp, dict):
+                        continue
+                    _pn = str(_wp.get('peer_name') or '').strip()
+                    if not _pn or _pn not in wg_pnames_st:
+                        continue
+                    _wclient, _wtraf = _wg_models_st(_wp)
+                    if _wclient:
+                        active_configs_count += 1
+                        _tb = int(_wclient.get('totalGB') or 0)
+                        if _tb > 0:
+                            total_capacity_gb += _tb / (1024 ** 3)
+                            total_used_gb += int((_wtraf or {}).get('total', 0)) / (1024 ** 3)
+        except Exception as _wge_st:
+            logger.debug(f"WG stats aggregation skipped: {_wge_st}")
+
     category_lines_fa = [
         f"• {category_names[key]}: {count}"
         for key, count in category_counts.items()
@@ -7670,6 +7830,19 @@ async def confirm_full_reset_keep_personal(callback: CallbackQuery):
                 logger.info('📭 No inbounds found in the panel')
         else:
             logger.info('📴 Panel is inactive - configurations were not deleted')
+        from services.wg_panel_api import wg_is_enabled as _wg_is_enabled_reset
+        from services.wg_panel_service import is_wg_panel_order as _is_wg_reset, wg_delete_order_peer as _wg_del_reset
+        if _wg_is_enabled_reset():
+            for _wo_reset in [
+                _o for _o in list(orders.values())
+                if isinstance(_o, dict) and _is_wg_reset(_o)
+            ]:
+                try:
+                    if await _wg_del_reset(_wo_reset):
+                        deleted_clients += 1
+                except Exception as _wge:
+                    failed_clients += 1
+                    logger.error(f"❌ Error deleting WG peer during reset: {_wge}")
         await callback.message.edit_text(t('i18n_clearing_database', lang))
         reset_database_collections()
         COUPONS.clear()
@@ -7848,12 +8021,26 @@ async def confirm_delete_user(callback: CallbackQuery):
     await callback.message.edit_text("⏳ در حال حذف کاربر...")
     
     deleted_configs = 0
+    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
+    from services.wg_panel_service import is_wg_panel_order, wg_delete_order_peer
+    _del_user_orders_all = [
+        o for o in get_valid_orders().values()
+        if o.get('user_id') == target_id and o.get('status') == 'approved' and o.get('config_link')
+    ]
+    if _wg_is_enabled():
+        for _wo in _del_user_orders_all:
+            if is_wg_panel_order(_wo):
+                if await wg_delete_order_peer(_wo):
+                    deleted_configs += 1
+                    logger.info(f"🗑 WG peer {_wo.get('wg_peer_name')} deleted from WG panel")
+
     if is_senai_panel_enabled():
         valid_orders = get_valid_orders()
         user_orders = [o for o in valid_orders.values() 
                       if o.get('user_id') == target_id 
                       and o.get('status') == 'approved' 
-                      and o.get('config_link')]
+                      and o.get('config_link')
+                      and not is_wg_panel_order(o)]
         
         for o in user_orders:
             email = extract_email_from_sub_link(o.get('config_link', ''))
@@ -8288,6 +8475,8 @@ async def shutdown(dispatcher: Dispatcher, bot: Bot):
                 logger.warning(f"⚠️ Error closing {name}: {e}")
 
         await close_resource("HTTP session", close_http_session)
+        from services.wg_panel_api import wg_close_session
+        await close_resource("WG Panel HTTP session", wg_close_session)
         from services.ai_service import close_gemini_http_session
         await close_resource("Gemini HTTP session", close_gemini_http_session)
 

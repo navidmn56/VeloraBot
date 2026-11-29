@@ -55,6 +55,37 @@ def set_senai_panel_enabled(enabled: bool) -> bool:
     return SENAI_PANEL_ENABLED
 
 
+# --- پنل دوم: پنل وایرگارد (Azumi67 WireGuard Panel) ---
+WG_PANEL_ENABLED = False
+WG_PANEL_URL = ""
+# Optional: arbitrary API token/key if your WireGuard panel or reverse proxy requires one (leave empty if unused)
+WG_PANEL_API_KEY = ""
+WG_PANEL_CONFIG_FILE = "wg0.conf"
+WG_PANEL_DNS = "1.1.1.1, 8.8.8.8"
+WG_PANEL_MTU = 1280
+WG_PANEL_KEEPALIVE = 25
+WG_PANEL_ALLOWED_IPS = "0.0.0.0/0, ::/0"
+WG_PANEL_FIRST_USAGE = False
+
+
+def is_wg_panel_enabled() -> bool:
+    """Return True when the secondary WireGuard panel is enabled and has a valid URL."""
+    url = str(WG_PANEL_URL or "").strip()
+    return bool(WG_PANEL_ENABLED and url.startswith(("http://", "https://")))
+
+
+def set_wg_panel_enabled(enabled: bool) -> bool:
+    """Update WireGuard panel enabled state across config and loaded runtime modules."""
+    global WG_PANEL_ENABLED
+    WG_PANEL_ENABLED = bool(enabled)
+    import sys
+    for mod_name in ("main", "routers.admin_tools", "services.wg_panel_api", "services.wg_panel_service"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "WG_PANEL_ENABLED"):
+            setattr(mod, "WG_PANEL_ENABLED", WG_PANEL_ENABLED)
+    return WG_PANEL_ENABLED
+
+
 SUPPORT_USERNAME = "@your_username_here"
 
 # =============== 🟡 OPTIONAL: REACTION SETTINGS ===============

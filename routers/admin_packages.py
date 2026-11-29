@@ -2037,33 +2037,194 @@ async def admin_category_add_process(message: Message):
             if raw_desc_en.lower() in ('-', 'clear', 'skip', 'حذف', 'none', 'ندارد'):
                 raw_desc_en = ''
             category_data['description_en'] = raw_desc_en
-            category_data['specs_photo'] = None
-            category_data['discount_percent'] = 0
-            category_data['button_style'] = 'primary'
-            category_data['is_active'] = True
-            category_data['inbound_id'] = None
-            category_data['packages'] = []
-            existing_ids = [c.get('id', 0) for c in READY_PACKAGES.get('categories', [])]
-            new_id = max(existing_ids) + 1 if existing_ids else 1
-            category_data['id'] = new_id
-            category_data['order'] = len(READY_PACKAGES.get('categories', [])) + 1
-            READY_PACKAGES['categories'].append(category_data)
-            READY_PACKAGES['last_updated'] = now_tehran_iso()
-            configs_pool['ready_packages'] = READY_PACKAGES
-            schedule_save(2.0)
-            desc_preview = _safe_desc_preview(category_data.get('description'), 'ندارد' if lang == 'fa' else 'None', limit=100)
-            await message.reply(
-                t('b_category_added_successfull_9e88a71983', lang, fa_parts=lambda: (f"{safe_html(category_data.get('name'))}", f"{category_data.get('id')}", f"{category_data.get('icon', '📦')}", desc_preview), en_parts=lambda: (f"{safe_html(category_data.get('name'))}", f"{category_data.get('id')}", f"{category_data.get('icon', '📦')}", desc_preview)),
-                parse_mode=ParseMode.HTML
+            user_states[admin_id] = {
+                'awaiting_category_add': True,
+                'step': 'panel_select',
+                'category_data': category_data,
+            }
+            from config import is_senai_panel_enabled, is_wg_panel_enabled
+            sanaei_state = ("🟢 فعال" if lang == "fa" else "🟢 Active") if is_senai_panel_enabled() else ("⚪ غیرفعال" if lang == "fa" else "⚪ Disabled")
+            wg_state = ("🟢 فعال" if lang == "fa" else "🟢 Active") if is_wg_panel_enabled() else ("⚪ غیرفعال" if lang == "fa" else "⚪ Disabled")
+            prompt_text = (
+                f"🎛 <b>انتخاب پنل دسته</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"لطفاً مشخص کنید این دسته روی کدام پنل ساخته شود:\n\n"
+                f"• 🔵 <b>پنل سنایی (3X-UI):</b> {sanaei_state}\n"
+                f"• 🔴 <b>پنل وایرگارد (Azumi WG):</b> {wg_state}"
+                if lang == "fa"
+                else
+                f"🎛 <b>Select Category Panel</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"Choose which panel this category belongs to:\n\n"
+                f"• 🔵 <b>Sanaei Panel (3X-UI):</b> {sanaei_state}\n"
+                f"• 🔴 <b>WireGuard Panel (Azumi WG):</b> {wg_state}"
             )
-            user_states.pop(admin_id, None)
-            await show_ready_packages_menu(message)
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="🔵 پنل سنایی (3X-UI)" if lang == "fa" else "🔵 Sanaei Panel (3X-UI)",
+                    callback_data="admin_cat_add_panel_xui",
+                    style="primary",
+                )],
+                [InlineKeyboardButton(
+                    text="🔴 پنل وایرگارد (Azumi WG)" if lang == "fa" else "🔴 WireGuard Panel (Azumi WG)",
+                    callback_data="admin_cat_add_panel_wg",
+                    style="danger",
+                )],
+                [InlineKeyboardButton(
+                    text="❌ لغو" if lang == "fa" else "❌ Cancel",
+                    callback_data="admin_cat_add_panel_cancel",
+                )],
+            ])
+            await message.reply(prompt_text, reply_markup=kb, parse_mode=ParseMode.HTML)
     
     except Exception as e:
         logger.error(f"Error adding category: {e}", exc_info=True)
         err_type = html.escape(type(e).__name__)
         await message.reply(t('i18n_error_prefix', lang, fa_parts=lambda: (err_type,), en_parts=lambda: (err_type,)))
         user_states.pop(admin_id, None)
+
+
+def _save_new_category_record(category_data: dict, panel_type: str, wg_config_file: Optional[str] = None) -> dict:
+    """Persist a newly created category with its selected panel metadata."""
+    category_data['specs_photo'] = None
+    category_data['discount_percent'] = 0
+    category_data['button_style'] = 'primary'
+    category_data['is_active'] = True
+    category_data['inbound_id'] = None
+    category_data['panel_type'] = panel_type
+    category_data['wg_config_file'] = wg_config_file if panel_type == 'wg_panel' else None
+    category_data['packages'] = []
+    existing_ids = [c.get('id', 0) for c in READY_PACKAGES.get('categories', [])]
+    new_id = max(existing_ids) + 1 if existing_ids else 1
+    category_data['id'] = new_id
+    category_data['order'] = len(READY_PACKAGES.get('categories', [])) + 1
+    READY_PACKAGES['categories'].append(category_data)
+    READY_PACKAGES['last_updated'] = now_tehran_iso()
+    configs_pool['ready_packages'] = READY_PACKAGES
+    schedule_save(2.0)
+    return category_data
+
+
+@router.callback_query(F.data == "admin_cat_add_panel_cancel")
+@admin_only
+async def admin_cat_add_panel_cancel(callback: CallbackQuery):
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get('lang', 'fa')
+    user_states.pop(admin_id, None)
+    await callback.message.edit_text(t('cancelled_68c51319f6', lang))
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("admin_cat_add_panel_"))
+@admin_only
+async def admin_cat_add_panel_pick(callback: CallbackQuery):
+    """انتخاب پنل سنایی یا وایرگارد هنگام افزودن دسته جدید"""
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get('lang', 'fa')
+    state = user_states.get(admin_id, {})
+    category_data = state.get('category_data')
+    if not state.get('awaiting_category_add') or not isinstance(category_data, dict):
+        await safe_answer(callback, t('i18n_invalid_state', lang), alert=True)
+        return
+
+    choice = callback.data.replace("admin_cat_add_panel_", "")
+    if choice == "xui":
+        saved = _save_new_category_record(category_data, panel_type="xui", wg_config_file=None)
+        desc_preview = _safe_desc_preview(saved.get('description'), 'ندارد' if lang == 'fa' else 'None', limit=100)
+        msg_text = t(
+            'b_category_added_successfull_9e88a71983',
+            lang,
+            fa_parts=lambda: (f"{safe_html(saved.get('name'))}", f"{saved.get('id')}", f"{safe_html(saved.get('icon', '📦'))}", desc_preview),
+            en_parts=lambda: (f"{safe_html(saved.get('name'))}", f"{saved.get('id')}", f"{safe_html(saved.get('icon', '📦'))}", desc_preview),
+        )
+        msg_text += ("\n🌐 <b>پنل:</b> سنایی (3X-UI)" if lang == "fa" else "\n🌐 <b>Panel:</b> Sanaei (3X-UI)")
+        await callback.message.edit_text(msg_text, parse_mode=ParseMode.HTML)
+        user_states.pop(admin_id, None)
+        await show_ready_packages_menu(callback.message)
+        await safe_answer(callback)
+        return
+
+    if choice == "wg":
+        from services.wg_panel_api import wg_get_configs, wg_is_enabled, wg_normalize_config_file
+        configs: list = []
+        if wg_is_enabled():
+            configs = await wg_get_configs()
+
+        if len(configs) > 1:
+            user_states[admin_id] = {
+                'awaiting_category_add': True,
+                'step': 'wg_iface_select',
+                'category_data': category_data,
+            }
+            kb_rows = [
+                [InlineKeyboardButton(text=f"🎛 {cfg}", callback_data=f"admin_cat_add_wgcfg_{cfg}")]
+                for cfg in configs
+            ]
+            kb_rows.append([InlineKeyboardButton(
+                text="❌ لغو" if lang == "fa" else "❌ Cancel",
+                callback_data="admin_cat_add_panel_cancel",
+            )])
+            await callback.message.edit_text(
+                "🎛 <b>انتخاب اینترفیس وایرگارد</b>\nلطفاً فایل کانفیگ سرور وایرگارد برای این دسته را انتخاب کنید:"
+                if lang == "fa"
+                else "🎛 <b>Select WireGuard Interface</b>\nChoose the WireGuard server interface (.conf) for this category:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
+                parse_mode=ParseMode.HTML,
+            )
+            await safe_answer(callback)
+            return
+
+        selected_cfg = wg_normalize_config_file(configs[0] if configs else None)
+        saved = _save_new_category_record(category_data, panel_type="wg_panel", wg_config_file=selected_cfg)
+        desc_preview = _safe_desc_preview(saved.get('description'), 'ندارد' if lang == 'fa' else 'None', limit=100)
+        msg_text = t(
+            'b_category_added_successfull_9e88a71983',
+            lang,
+            fa_parts=lambda: (f"{safe_html(saved.get('name'))}", f"{saved.get('id')}", f"{safe_html(saved.get('icon', '📦'))}", desc_preview),
+            en_parts=lambda: (f"{safe_html(saved.get('name'))}", f"{saved.get('id')}", f"{safe_html(saved.get('icon', '📦'))}", desc_preview),
+        )
+        msg_text += (
+            f"\n🔴 <b>پنل:</b> وایرگارد (Azumi WG)\n🎛 <b>اینترفیس:</b> <code>{html.escape(selected_cfg)}</code>"
+            if lang == "fa"
+            else f"\n🔴 <b>Panel:</b> WireGuard (Azumi WG)\n🎛 <b>Interface:</b> <code>{html.escape(selected_cfg)}</code>"
+        )
+        await callback.message.edit_text(msg_text, parse_mode=ParseMode.HTML)
+        user_states.pop(admin_id, None)
+        await show_ready_packages_menu(callback.message)
+        await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("admin_cat_add_wgcfg_"))
+@admin_only
+async def admin_cat_add_wgcfg_pick(callback: CallbackQuery):
+    """انتخاب فایل اینترفیس وایرگارد هنگام ساخت دسته"""
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get('lang', 'fa')
+    state = user_states.get(admin_id, {})
+    category_data = state.get('category_data')
+    if not state.get('awaiting_category_add') or not isinstance(category_data, dict):
+        await safe_answer(callback, t('i18n_invalid_state', lang), alert=True)
+        return
+
+    from services.wg_panel_api import wg_normalize_config_file
+    selected_cfg = wg_normalize_config_file(callback.data.replace("admin_cat_add_wgcfg_", ""))
+    saved = _save_new_category_record(category_data, panel_type="wg_panel", wg_config_file=selected_cfg)
+    desc_preview = _safe_desc_preview(saved.get('description'), 'ندارد' if lang == 'fa' else 'None', limit=100)
+    msg_text = t(
+        'b_category_added_successfull_9e88a71983',
+        lang,
+        fa_parts=lambda: (f"{safe_html(saved.get('name'))}", f"{saved.get('id')}", f"{safe_html(saved.get('icon', '📦'))}", desc_preview),
+        en_parts=lambda: (f"{safe_html(saved.get('name'))}", f"{saved.get('id')}", f"{safe_html(saved.get('icon', '📦'))}", desc_preview),
+    )
+    msg_text += (
+        f"\n🔴 <b>پنل:</b> وایرگارد (Azumi WG)\n🎛 <b>اینترفیس:</b> <code>{html.escape(selected_cfg)}</code>"
+        if lang == "fa"
+        else f"\n🔴 <b>Panel:</b> WireGuard (Azumi WG)\n🎛 <b>Interface:</b> <code>{html.escape(selected_cfg)}</code>"
+    )
+    await callback.message.edit_text(msg_text, parse_mode=ParseMode.HTML)
+    user_states.pop(admin_id, None)
+    await show_ready_packages_menu(callback.message)
+    await safe_answer(callback)
 
 
 @router.callback_query(F.data == "admin_category_edit_select")
@@ -2437,6 +2598,10 @@ async def admin_category_edit(callback: CallbackQuery):
         return
     
     status_text = ("🟢 فعال" if lang == "fa" else "🟢 Active") if category.get('is_active', True) else ("🔴 غیرفعال" if lang == "fa" else "🔴 Inactive")
+    from services.wg_panel_service import get_category_wg_config_file, is_wg_panel_category
+    is_wg_cat = is_wg_panel_category(category)
+    wg_cfg = get_category_wg_config_file(category) if is_wg_cat else None
+
     inbound_ids = category.get('inbound_ids', [])
     if not inbound_ids:
         old_inbound = category.get('inbound_id')
@@ -2444,22 +2609,31 @@ async def admin_category_edit(callback: CallbackQuery):
             inbound_ids = [old_inbound]
             category['inbound_ids'] = inbound_ids
             category['inbound_id'] = None  # حذف کلید قدیمی
-    inbound_info = "❌ پیش‌فرض (همانند کاربر)" if lang == "fa" else "❌ Default (same as user)"
-    if inbound_ids:
-        from services.panel_api import get_inbound_display_names
-        inbound_map = await get_inbound_display_names(include_disabled=True)
-        inbound_names = [
-            inbound_map[int(ib_id)]
-            for ib_id in inbound_ids
-            if str(ib_id).lstrip('-').isdigit() and int(ib_id) in inbound_map
-        ]
-        if inbound_names:
-            header_ib = "📡 اینباندهای اختصاصی:\n" if lang == "fa" else "📡 Custom Inbounds:\n"
-            inbound_info = header_ib + "\n".join([f"  • {safe_html(name)}" for name in inbound_names])
-        elif not inbound_map:
-            inbound_info = f"📡 Selected inbounds: {inbound_ids}" if lang == "en" else f"📡 اینباندهای انتخاب شده: {inbound_ids}"
-        else:
-            inbound_info = "❌ پیش‌فرض (همانند کاربر)" if lang == "fa" else "❌ Default (same as user)"
+    if is_wg_cat:
+        inbound_info = (
+            f"🌐 پنل: 🔴 وایرگارد (Azumi WG)\n🎛 اینترفیس: <code>{safe_html(wg_cfg)}</code>"
+            if lang == "fa"
+            else f"🌐 Panel: 🔴 WireGuard (Azumi WG)\n🎛 Interface: <code>{safe_html(wg_cfg)}</code>"
+        )
+    else:
+        inbound_info = "❌ پیش‌فرض (همانند کاربر)" if lang == "fa" else "❌ Default (same as user)"
+        if inbound_ids:
+            from services.panel_api import get_inbound_display_names
+            inbound_map = await get_inbound_display_names(include_disabled=True)
+            inbound_names = [
+                inbound_map[int(ib_id)]
+                for ib_id in inbound_ids
+                if str(ib_id).lstrip('-').isdigit() and int(ib_id) in inbound_map
+            ]
+            if inbound_names:
+                header_ib = "📡 اینباندهای اختصاصی:\n" if lang == "fa" else "📡 Custom Inbounds:\n"
+                inbound_info = header_ib + "\n".join([f"  • {safe_html(name)}" for name in inbound_names])
+            elif not inbound_map:
+                inbound_info = f"📡 Selected inbounds: {inbound_ids}" if lang == "en" else f"📡 اینباندهای انتخاب شده: {inbound_ids}"
+            else:
+                inbound_info = "❌ پیش‌فرض (همانند کاربر)" if lang == "fa" else "❌ Default (same as user)"
+        panel_hdr = "🌐 پنل: 🔵 سنایی (3X-UI)\n" if lang == "fa" else "🌐 Panel: 🔵 Sanaei (3X-UI)\n"
+        inbound_info = panel_hdr + inbound_info
 
     has_photo = bool(str(category.get('specs_photo') or '').strip())
     desc_fa_prev = _safe_desc_preview(category.get('description'), 'ندارد')
@@ -2552,8 +2726,18 @@ async def admin_category_edit(callback: CallbackQuery):
             callback_data=f"admin_category_toggle_{category_id}"
         )],
         [InlineKeyboardButton(
-            text=t('set_custom_inbounds_e4a4d437d7', lang),
-            callback_data=f"admin_category_inbounds_{category_id}"
+            text=(
+                f"🎛 اینترفیس وایرگارد ({wg_cfg})" if lang == "fa" else f"🎛 WG Interface ({wg_cfg})"
+            ) if is_wg_cat else t('set_custom_inbounds_e4a4d437d7', lang),
+            callback_data=f"admin_category_wg_iface_{category_id}" if is_wg_cat else f"admin_category_inbounds_{category_id}"
+        )],
+        [InlineKeyboardButton(
+            text=(
+                "🔀 تغییر پنل (وایرگارد 🔴)" if is_wg_cat else "🔀 تغییر پنل (سنایی 🔵)"
+            ) if lang == "fa" else (
+                "🔀 Switch Panel (WireGuard 🔴)" if is_wg_cat else "🔀 Switch Panel (Sanaei 🔵)"
+            ),
+            callback_data=f"admin_category_panel_{category_id}"
         )],
         [InlineKeyboardButton(
             text=t('back_to_list_eca8a9c338', lang),
@@ -2819,10 +3003,23 @@ async def save_package_edit(message: Message):
         return
     
     try:
+        from services.wg_panel_service import find_category_by_id, is_wg_panel_category
+        target_cat = find_category_by_id(category_id)
+        is_wg_cat = is_wg_panel_category(target_cat)
+
         new_value = int(message.text.replace(',', '').replace(' ', '').strip())
-        if edit_field == 'volume' and (new_value < 0 or new_value > 1000):
-            await message.reply(t('volume_must_be_between_0_and_35c477f9da', lang))
-            return
+        if edit_field == 'volume':
+            if is_wg_cat:
+                if new_value < 1 or new_value > 1024:
+                    await message.reply(
+                        "❌ پنل وایرگارد حجم نامحدود (0) را پشتیبانی نمی‌کند! حجم باید بین 1 تا 1024 گیگابایت باشد."
+                        if lang == "fa"
+                        else "❌ WireGuard panel does not support unlimited (0) volume! Enter between 1 and 1024 GB."
+                    )
+                    return
+            elif new_value < 0 or new_value > 1000:
+                await message.reply(t('volume_must_be_between_0_and_35c477f9da', lang))
+                return
         
         if edit_field == 'days' and (new_value < 1 or new_value > 365):
             await message.reply(t('duration_must_be_between_1_a_9735cb0bea', lang))
@@ -3514,6 +3711,200 @@ async def admin_confirm_clear_history(callback: CallbackQuery):
 
         
         
+@router.callback_query(F.data.startswith("admin_category_panel_set_"))
+@admin_only
+async def admin_category_panel_set(callback: CallbackQuery):
+    """تغییر پنل دسته بین سنایی و وایرگارد"""
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    try:
+        parts = callback.data.split("_")
+        # admin_category_panel_set_{category_id}_{xui|wg}
+        category_id = int(parts[4])
+        panel_choice = parts[5]
+    except (ValueError, IndexError):
+        await safe_answer(callback, t('i18n_process_error', lang), alert=True)
+        return
+
+    from services.wg_panel_service import find_category_by_id
+    from services.wg_panel_api import wg_normalize_config_file
+    category = find_category_by_id(category_id)
+    if not category:
+        await safe_answer(callback, t('i18n_category_not_found_bang', lang), alert=True)
+        return
+
+    if panel_choice == "wg":
+        has_unlimited = any((p.get('volume') or 0) <= 0 for p in category.get('packages', []))
+        if has_unlimited:
+            await safe_answer(
+                callback,
+                "❌ این دسته دارای پکیج با حجم نامحدود (0) است. پنل وایرگارد فقط حجم 1 تا 1024 گیگ را پشتیبانی می‌کند؛ ابتدا پکیج‌ها را ویرایش کنید."
+                if lang == "fa"
+                else "❌ This category has unlimited (0 GB) packages. WireGuard panel requires 1-1024 GB; edit those packages first.",
+                alert=True,
+            )
+            return
+        category['panel_type'] = 'wg_panel'
+        category['wg_config_file'] = wg_normalize_config_file(category.get('wg_config_file'))
+        category['inbound_id'] = None
+        category['inbound_ids'] = []
+    else:
+        category['panel_type'] = 'xui'
+        category['wg_config_file'] = None
+
+    READY_PACKAGES['last_updated'] = now_tehran_iso()
+    configs_pool['ready_packages'] = READY_PACKAGES
+    schedule_save(2.0)
+
+    await safe_answer(
+        callback,
+        "✅ پنل دسته تغییر یافت." if lang == "fa" else "✅ Category panel updated.",
+        alert=True,
+    )
+    edit_cb = callback.model_copy(update={'data': f"admin_category_edit_{category_id}"})
+    await admin_category_edit(edit_cb)
+
+
+@router.callback_query(F.data.startswith("admin_category_panel_"))
+@admin_only
+async def admin_category_panel_menu(callback: CallbackQuery):
+    """منوی انتخاب پنل برای دسته"""
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    try:
+        category_id = int(callback.data.split("_")[3])
+    except (ValueError, IndexError):
+        await safe_answer(callback, t('i18n_process_error', lang), alert=True)
+        return
+
+    from services.wg_panel_service import find_category_by_id, is_wg_panel_category
+    category = find_category_by_id(category_id)
+    if not category:
+        await safe_answer(callback, t('i18n_category_not_found_bang', lang), alert=True)
+        return
+
+    is_wg = is_wg_panel_category(category)
+    cur_label = ("🔴 وایرگارد (Azumi WG)" if is_wg else "🔵 سنایی (3X-UI)") if lang == "fa" else ("🔴 WireGuard (Azumi WG)" if is_wg else "🔵 Sanaei (3X-UI)")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="🔵 پنل سنایی (3X-UI)" if lang == "fa" else "🔵 Sanaei Panel (3X-UI)",
+            callback_data=f"admin_category_panel_set_{category_id}_xui",
+            style="primary",
+        )],
+        [InlineKeyboardButton(
+            text="🔴 پنل وایرگارد (Azumi WG)" if lang == "fa" else "🔴 WireGuard Panel (Azumi WG)",
+            callback_data=f"admin_category_panel_set_{category_id}_wg",
+            style="danger",
+        )],
+        [InlineKeyboardButton(
+            text=t('back_14968ad63f', lang),
+            callback_data=f"admin_category_edit_{category_id}",
+        )],
+    ])
+    await callback.message.edit_text(
+        (
+            f"🔀 <b>تغییر پنل دسته «{safe_html(category.get('name'))}»</b>\n"
+            f"پنل فعلی: {cur_label}\n\n"
+            f"پنل جدید را انتخاب کنید:"
+            if lang == "fa"
+            else f"🔀 <b>Switch Panel for «{safe_html(category.get('name_en') or category.get('name'))}»</b>\n"
+            f"Current panel: {cur_label}\n\n"
+            f"Select the target panel:"
+        ),
+        reply_markup=kb,
+        parse_mode=ParseMode.HTML,
+    )
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("admin_category_wg_iface_set_"))
+@admin_only
+async def admin_category_wg_iface_set(callback: CallbackQuery):
+    """ذخیره اینترفیس وایرگارد انتخاب‌شده برای دسته"""
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    try:
+        remainder = callback.data.replace("admin_category_wg_iface_set_", "", 1)
+        cat_str, cfg_raw = remainder.split("_", 1)
+        category_id = int(cat_str)
+    except (ValueError, IndexError):
+        await safe_answer(callback, t('i18n_process_error', lang), alert=True)
+        return
+
+    from services.wg_panel_service import find_category_by_id
+    from services.wg_panel_api import wg_normalize_config_file
+    category = find_category_by_id(category_id)
+    if not category:
+        await safe_answer(callback, t('i18n_category_not_found_bang', lang), alert=True)
+        return
+
+    cfg_file = wg_normalize_config_file(cfg_raw)
+    category['panel_type'] = 'wg_panel'
+    category['wg_config_file'] = cfg_file
+    READY_PACKAGES['last_updated'] = now_tehran_iso()
+    configs_pool['ready_packages'] = READY_PACKAGES
+    schedule_save(2.0)
+
+    await safe_answer(
+        callback,
+        f"✅ اینترفیس دسته روی {cfg_file} تنظیم شد." if lang == "fa" else f"✅ Interface set to {cfg_file}.",
+        alert=True,
+    )
+    edit_cb = callback.model_copy(update={'data': f"admin_category_edit_{category_id}"})
+    await admin_category_edit(edit_cb)
+
+
+@router.callback_query(F.data.startswith("admin_category_wg_iface_"))
+@admin_only
+async def admin_category_wg_iface_menu(callback: CallbackQuery):
+    """نمایش و انتخاب فایل اینترفیس وایرگارد برای دسته"""
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    try:
+        category_id = int(callback.data.split("_")[4])
+    except (ValueError, IndexError):
+        await safe_answer(callback, t('i18n_process_error', lang), alert=True)
+        return
+
+    from services.wg_panel_service import find_category_by_id, get_category_wg_config_file
+    from services.wg_panel_api import wg_get_configs, wg_is_enabled, wg_normalize_config_file
+    category = find_category_by_id(category_id)
+    if not category:
+        await safe_answer(callback, t('i18n_category_not_found_bang', lang), alert=True)
+        return
+
+    cur_cfg = get_category_wg_config_file(category)
+    configs = await wg_get_configs() if wg_is_enabled() else []
+    default_cfg = wg_normalize_config_file(None)
+    candidates = []
+    for item in [cur_cfg, default_cfg] + list(configs or []):
+        norm = wg_normalize_config_file(item)
+        if norm not in candidates:
+            candidates.append(norm)
+
+    kb_rows = [
+        [InlineKeyboardButton(
+            text=f"{'✅ ' if cfg == cur_cfg else '🎛 '}{cfg}",
+            callback_data=f"admin_category_wg_iface_set_{category_id}_{cfg}",
+        )]
+        for cfg in candidates
+    ]
+    kb_rows.append([InlineKeyboardButton(
+        text=t('back_14968ad63f', lang),
+        callback_data=f"admin_category_edit_{category_id}",
+    )])
+    await callback.message.edit_text(
+        (
+            f"🎛 <b>انتخاب اینترفیس وایرگارد</b>\n"
+            f"دسته: {safe_html(category.get('name'))}\n"
+            f"اینترفیس فعلی: <code>{safe_html(cur_cfg)}</code>"
+            if lang == "fa"
+            else f"🎛 <b>Select WireGuard Interface</b>\n"
+            f"Category: {safe_html(category.get('name_en') or category.get('name'))}\n"
+            f"Current: <code>{safe_html(cur_cfg)}</code>"
+        ),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
+        parse_mode=ParseMode.HTML,
+    )
+    await safe_answer(callback)
+
+
 @router.callback_query(F.data.startswith("admin_category_inbounds_"))
 @admin_only
 async def admin_category_inbounds(callback: CallbackQuery):
@@ -4017,8 +4408,19 @@ async def admin_package_add_category(callback: CallbackQuery):
         'package_data': {}
     }
     
+    from services.wg_panel_service import find_category_by_id, is_wg_panel_category
+    target_cat = find_category_by_id(category_id)
+    prompt_msg = t('b_add_new_package_step_1_of_315fb6aa4f', lang)
+    if is_wg_panel_category(target_cat):
+        wg_note = (
+            "\n\n⚠️ <i>این دسته روی پنل وایرگارد است (حجم بین 1 تا 1024 گیگابایت؛ عدد 0 مجاز نیست).</i>"
+            if lang == "fa"
+            else "\n\n⚠️ <i>This category uses WireGuard panel (volume 1-1024 GB; 0/unlimited is not supported).</i>"
+        )
+        prompt_msg += wg_note
+
     await callback.message.answer(
-        t('b_add_new_package_step_1_of_315fb6aa4f', lang),
+        prompt_msg,
         parse_mode=ParseMode.HTML
     )
     
@@ -4048,8 +4450,20 @@ async def admin_package_add_process(message: Message):
     
     try:
         if step == 'volume':
+            from services.wg_panel_service import find_category_by_id, is_wg_panel_category
+            target_cat = find_category_by_id(category_id)
+            is_wg_cat = is_wg_panel_category(target_cat)
+
             volume = int(message.text.replace(',', '').replace(' ', '').strip())
-            if volume < 0 or volume > 1000:
+            if is_wg_cat:
+                if volume < 1 or volume > 1024:
+                    await message.reply(
+                        "❌ پنل وایرگارد حجم نامحدود (0) را پشتیبانی نمی‌کند! لطفاً حجم بین 1 تا 1024 گیگابایت وارد کنید."
+                        if lang == "fa"
+                        else "❌ WireGuard panel does not support unlimited (0) volume! Enter between 1 and 1024 GB."
+                    )
+                    return
+            elif volume < 0 or volume > 1000:
                 await message.reply(t('volume_must_be_between_0_and_35c477f9da', lang))
                 return
             

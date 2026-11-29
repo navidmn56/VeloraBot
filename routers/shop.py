@@ -592,30 +592,43 @@ async def show_ready_categories(callback: CallbackQuery):
     
     buttons = []
     
+    from services.wg_panel_service import (
+        get_category_panel_type,
+        get_order_panel_type,
+    )
+    extend_panel_type = None
+    if is_extend and extend_order_id:
+        extend_order_obj = orders.get(str(extend_order_id))
+        if extend_order_obj:
+            extend_panel_type = get_order_panel_type(extend_order_obj)
+
     # ─── دکمه «همون همیشگی» (سفارش مجدد آخرین بسته خریداری شده) ───
     last_pkg_info = get_user_last_purchased_package(user_id, target_order_id=extend_order_id if is_extend else None)
     if last_pkg_info:
         last_cat, last_pkg = last_pkg_info
-        last_vol_display = format_package_volume(last_pkg.get('volume', 0), lang)
-        last_days = last_pkg.get('days', 30)
-        
-        repeat_label = (
-            f"🟢 همون همیشگی ({last_vol_display} / {last_days} روزه)"
-            if lang == "fa"
-            else f"🟢 Usual Choice ({last_vol_display} / {last_days}d)"
-        )
-        buttons.append([
-            InlineKeyboardButton(
-                text=repeat_label,
-                callback_data=f"buy_package_{last_cat.get('id')}_{last_pkg.get('id')}",
-                style="success"
+        if not extend_panel_type or get_category_panel_type(last_cat) == extend_panel_type:
+            last_vol_display = format_package_volume(last_pkg.get('volume', 0), lang)
+            last_days = last_pkg.get('days', 30)
+            
+            repeat_label = (
+                f"🟢 همون همیشگی ({last_vol_display} / {last_days} روزه)"
+                if lang == "fa"
+                else f"🟢 Usual Choice ({last_vol_display} / {last_days}d)"
             )
-        ])
+            buttons.append([
+                InlineKeyboardButton(
+                    text=repeat_label,
+                    callback_data=f"buy_package_{last_cat.get('id')}_{last_pkg.get('id')}",
+                    style="success"
+                )
+            ])
     
     # ─── دکمه‌های دسته‌بندی‌ها ───
     active_categories = []
     for cat in READY_PACKAGES.get('categories', []):
         if cat.get('is_active', True):
+            if extend_panel_type and get_category_panel_type(cat) != extend_panel_type:
+                continue
             active_packages = [p for p in cat.get('packages', []) if p.get('is_active', True)]
             if active_packages:
                 active_categories.append((cat, len(active_packages)))
@@ -912,7 +925,15 @@ async def show_category_packages(callback: CallbackQuery):
             email = order.get('email', '')
             used_vol_gb = 0
             
-            if email:
+            from services.wg_panel_service import is_wg_panel_order, wg_get_live_client_and_traffic
+            if is_wg_panel_order(order):
+                try:
+                    wg_client, traffic_info = await wg_get_live_client_and_traffic(extend_order_id)
+                    if traffic_info and isinstance(traffic_info, dict):
+                        used_vol_gb = (traffic_info.get('total') or 0) / (1024**3)
+                except Exception as e:
+                    logger.warning(f"⚠️ [show_category_packages] Error retrieving WG usage for renewal: {e}")
+            elif email:
                 try:
                     traffic_info = await xui_get_client_traffic(email)
                     if traffic_info and isinstance(traffic_info, dict):
@@ -1369,7 +1390,35 @@ async def buy_specific_package(callback: CallbackQuery):
             configs_pool['ready_packages'] = READY_PACKAGES
             schedule_save(2.0)
     
-    if not category_inbound_ids:
+    from services.wg_panel_service import (
+        get_category_panel_type,
+        get_category_wg_config_file,
+        get_order_panel_type,
+        is_wg_panel_category,
+    )
+    cat_panel_type = get_category_panel_type(category)
+    is_wg_cat = (cat_panel_type == "wg_panel")
+    cat_wg_config_file = get_category_wg_config_file(category) if is_wg_cat else None
+
+    old_state = user_states.get(user_id, {})
+    is_extend = old_state.get('is_extend', False)
+    extend_order_id = old_state.get('extend_order_id')
+
+    if is_extend and extend_order_id:
+        extend_order_obj = orders.get(str(extend_order_id))
+        if extend_order_obj and get_order_panel_type(extend_order_obj) != cat_panel_type:
+            await safe_answer(
+                callback,
+                "❌ امکان تمدید بین پنل سنایی و پنل وایرگارد وجود ندارد. لطفاً بسته‌ای از همان پنل سرویس انتخاب کنید."
+                if lang == "fa"
+                else "❌ Cannot renew across different panels. Please select a package from the same panel.",
+                alert=True,
+            )
+            return
+
+    if is_wg_cat:
+        category_inbound_ids = []
+    elif not category_inbound_ids:
         default_ids = configs_pool.get('default_inbound_ids', [])
         if default_ids:
             category_inbound_ids = default_ids
@@ -1386,9 +1435,6 @@ async def buy_specific_package(callback: CallbackQuery):
     update_user(user_id, 'volume', volume if volume > 0 else 1)
     update_user(user_id, 'days', days)
     
-    old_state = user_states.get(user_id, {})
-    is_extend = old_state.get('is_extend', False)
-    extend_order_id = old_state.get('extend_order_id')
     current_volume = old_state.get('current_volume', 0)
     current_days = old_state.get('current_days', 0)
     coupon_code_old = old_state.get('coupon_code')
@@ -1414,6 +1460,8 @@ async def buy_specific_package(callback: CallbackQuery):
         'discount_percent': discount_percent,
         'discount_source': discount_source,
         'inbound_ids': category_inbound_ids,
+        'panel_type': cat_panel_type,
+        'wg_config_file': cat_wg_config_file,
         'category_name': category.get('name'),
         'category_name_en': category.get('name_en') or '',
         'is_ready_package': True,
@@ -1602,13 +1650,24 @@ async def _process_pay_ready_package_balance(callback: CallbackQuery, user_id: i
 
     await callback.message.edit_text(t('i18n_processing_please_wait', lang))
     
+    from services.wg_panel_service import (
+        get_category_panel_type,
+        get_category_wg_config_file,
+        is_wg_panel_category,
+        wg_create_order_peer,
+    )
+    is_wg_cat = is_wg_panel_category(category)
+    wg_cfg_file = get_category_wg_config_file(category) if is_wg_cat else None
+
     order_id = create_order(user_id, volume, days, price, "ready_package")
     update_order(order_id, 
                 status='approved',
                 category_id=category_id,
                 category_name=category.get('name'),
                 package_id=package_id,
-                inbound_id=inbound_id,
+                inbound_id=None if is_wg_cat else inbound_id,
+                panel_type=get_category_panel_type(category),
+                wg_config_file=wg_cfg_file,
                 original_price=orig_price,
                 discount_percent=discount_percent,
                 discount_source=discount_source,
@@ -1626,10 +1685,19 @@ async def _process_pay_ready_package_balance(callback: CallbackQuery, user_id: i
     email = f"user{user_id}_{timestamp}"
     user_name = user.get('name', f'کاربر_{user_id}')
     
-    sub_link = await xui_create_client_with_inbound(email, volume, days, user_name, user_id, inbound_id)
+    if is_wg_cat:
+        ok_wg, conf_text, wg_err = await wg_create_order_peer(
+            order_id, user_id, volume, days, category_id=category_id, config_file=wg_cfg_file
+        )
+        sub_link = conf_text if ok_wg else None
+        if not ok_wg:
+            logger.error(f"❌ [pay_ready_package_balance] WG peer creation failed for order #{order_id}: {wg_err}")
+    else:
+        sub_link = await xui_create_client_with_inbound(email, volume, days, user_name, user_id, inbound_id)
     
     if sub_link:
-        update_order(order_id, config_link=sub_link, sub_link=sub_link, email=email)
+        if not is_wg_cat:
+            update_order(order_id, config_link=sub_link, sub_link=sub_link, email=email)
         
         await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
         
