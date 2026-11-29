@@ -426,13 +426,15 @@ async def admin_pgift_create_select_pkg(callback: CallbackQuery):
     if not cat or not cat.get('packages'):
         await callback.answer(t('admin_pgift_no_packages', lang), show_alert=True)
         return
+    from services.wg_panel_service import is_wg_panel_category
+    _pgift_is_wg = is_wg_panel_category(cat)
     cat_name = (cat.get('name') if lang == "fa" else cat.get('name_en') or cat.get('name')) or f"#{cat_id}"
     buttons = []
     for pkg in cat.get('packages', []):
         pkg_id = pkg.get('id')
         status_dot = "🟢" if pkg.get('is_active', True) else "🔴"
         vol_txt, days_txt = _pgift_package_label(pkg, lang)
-        ip_lim = pkg.get('ip_limit', 0) or 0
+        ip_lim = 0 if _pgift_is_wg else (pkg.get('ip_limit', 0) or 0)
         ip_str = f" · {ip_lim}👤" if ip_lim > 0 else ""
         buttons.append([InlineKeyboardButton(
             text=f"{status_dot} {vol_txt} · {days_txt}{' روز' if lang == 'fa' else 'd'}{ip_str}"[:55],
@@ -1491,11 +1493,13 @@ async def get_ready_packages_text(lang: str = "fa") -> tuple:
     if lang == "fa":
         text = t('b_ready_packages_management_8039a76616', lang, fa_parts=lambda: (f'{status_text}', f'{restrict_status_fa}', f'{len(categories)}', f'{total_packages}', f"{READY_PACKAGES.get('last_updated', 'N/A')}"))
         if categories:
+            from services.wg_panel_service import is_wg_panel_category as _is_wg_cat_menu
             for cat in categories:
                 status = t('i18n_ready_category_active', lang) if cat.get('is_active', True) else t('i18n_ready_category_inactive', lang)
                 pkg_count = len(cat.get('packages', []))
                 cat_disc = int(cat.get('discount_percent') or 0)
                 disc_tag = f" · 🏷️ {cat_disc}%" if cat_disc > 0 else ""
+                _cat_is_wg = _is_wg_cat_menu(cat)
                 text += f"\n{cat.get('icon', '📦')} {safe_html(cat.get('name'))} - {status} ({pkg_count}){disc_tag}\n"
                 for pkg in cat.get('packages', []):
                     pkg_status = "✅" if pkg.get('is_active', True) else "❌"
@@ -1506,7 +1510,7 @@ async def get_ready_packages_text(lang: str = "fa") -> tuple:
                     
                     vol_display = "UNL" if volume == 0 else f"{volume}G"
                     
-                    if ip_limit == 0:
+                    if ip_limit == 0 or _cat_is_wg:
                         text += f"  {pkg_status} {vol_display} - {days}d - {price:,}T (ID: {pkg.get('id')})\n"
                     else:
                         text += f"  {pkg_status} {vol_display} | {ip_limit}U - {days}d - {price:,}T (ID: {pkg.get('id')})\n"
@@ -1550,11 +1554,13 @@ async def get_ready_packages_text(lang: str = "fa") -> tuple:
     else:
         text = t('b_ready_packages_management_8039a76616', lang, en_parts=lambda: (f'{status_text}', f'{restrict_status_en}', f'{len(categories)}', f'{total_packages}', f"{READY_PACKAGES.get('last_updated', 'N/A')}"))
         if categories:
+            from services.wg_panel_service import is_wg_panel_category as _is_wg_cat_menu_en
             for cat in categories:
                 status = t('i18n_ready_category_active', lang) if cat.get('is_active', True) else t('i18n_ready_category_inactive', lang)
                 pkg_count = len(cat.get('packages', []))
                 cat_disc = int(cat.get('discount_percent') or 0)
                 disc_tag = f" · 🏷️ {cat_disc}%" if cat_disc > 0 else ""
+                _cat_is_wg = _is_wg_cat_menu_en(cat)
                 text += f"\n{cat.get('icon', '📦')} {safe_html(cat.get('name_en', cat.get('name')))} - {status} ({pkg_count}){disc_tag}\n"
                 for pkg in cat.get('packages', []):
                     pkg_status = "✅" if pkg.get('is_active', True) else "❌"
@@ -1565,7 +1571,7 @@ async def get_ready_packages_text(lang: str = "fa") -> tuple:
                     
                     vol_display = "UNL" if volume == 0 else f"{volume}G"
                     
-                    if ip_limit == 0:
+                    if ip_limit == 0 or _cat_is_wg:
                         text += f"  {pkg_status} {vol_display} - {days}d - {price:,}T (ID: {pkg.get('id')})\n"
                     else:
                         text += f"  {pkg_status} {vol_display} | {ip_limit}U - {days}d - {price:,}T (ID: {pkg.get('id')})\n"
@@ -2814,10 +2820,15 @@ async def admin_package_edit(callback: CallbackQuery):
         await callback.answer(t('i18n_package_or_category_not_found', lang), show_alert=True)
         return
     
+    from services.wg_panel_service import is_wg_panel_category
+    is_wg_cat = is_wg_panel_category(category)
+
     volume_display = "♾️ نامحدود" if package.get('volume', 0) == 0 else f"{package.get('volume', 0)} GB"
     
     ip_limit = package.get('ip_limit', 0)
-    if ip_limit == 0:
+    if is_wg_cat:
+        ip_display = "🔒 اختصاصی وایرگارد" if lang == "fa" else "🔒 WireGuard Dedicated"
+    elif ip_limit == 0:
         ip_display = "♾️ نامحدود"
     elif ip_limit == 1:
         ip_display = "۱ دستگاه"
@@ -2839,10 +2850,13 @@ async def admin_package_edit(callback: CallbackQuery):
             text=t('edit_price_6485ea7434', lang),
             callback_data=f"package_edit_price_{category_id}_{package_id}"
         )],
-        [InlineKeyboardButton(
+    ]
+    if not is_wg_cat:
+        buttons.append([InlineKeyboardButton(
             text=t('edit_users_0_unlimited_fa344d0b0d', lang),
             callback_data=f"package_edit_ip_limit_{category_id}_{package_id}"
-        )],
+        )])
+    buttons.extend([
         [InlineKeyboardButton(
             text=f"🔘 {t('disable_26c50d45c1', lang) if package.get('is_active', True) else t('enable_a8db0a64c5', lang)}" if lang == "fa" else f"🔘 {t('disable_26c50d45c1', lang) if package.get('is_active', True) else t('enable_a8db0a64c5', lang)}",
             callback_data=f"package_toggle_{category_id}_{package_id}"
@@ -2856,7 +2870,7 @@ async def admin_package_edit(callback: CallbackQuery):
             text=t('back_to_packages_list_56583592c2', lang),
             callback_data=f"admin_category_packages_{category_id}"
         )]
-    ]
+    ])
     
     await callback.message.edit_text(
         text,
@@ -2887,8 +2901,16 @@ async def package_edit_volume(callback: CallbackQuery):
         'edit_field': 'volume'
     }
     
+    from services.wg_panel_service import find_category_by_id, is_wg_panel_category
+    vol_prompt = t('b_edit_package_volume_b_plea_c9502e9a6f', lang)
+    if is_wg_panel_category(find_category_by_id(category_id)):
+        vol_prompt += (
+            "\n\n⚠️ <i>این دسته روی پنل وایرگارد است (حجم بین 1 تا 1024 گیگابایت؛ 0 مجاز نیست).</i>"
+            if lang == "fa"
+            else "\n\n⚠️ <i>This category uses WireGuard panel (1-1024 GB; 0/unlimited is not supported).</i>"
+        )
     await callback.message.answer(
-        t('b_edit_package_volume_b_plea_c9502e9a6f', lang),
+        vol_prompt,
         parse_mode=ParseMode.HTML
     )
     
@@ -2939,6 +2961,16 @@ async def package_edit_ip_limit(callback: CallbackQuery):
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     
+    from services.wg_panel_service import find_category_by_id, is_wg_panel_category
+    if is_wg_panel_category(find_category_by_id(category_id)):
+        await callback.answer(
+            "🔒 پنل وایرگارد محدودیت کاربر (IP Limit) را پشتیبانی نمی‌کند."
+            if lang == "fa"
+            else "🔒 WireGuard panel does not support IP limit.",
+            show_alert=True,
+        )
+        return
+
     user_states[callback.from_user.id] = {
         'awaiting_package_edit': True,
         'category_id': category_id,
@@ -4427,6 +4459,63 @@ async def admin_package_add_category(callback: CallbackQuery):
     await safe_answer(callback)
 
 
+async def _finalize_add_package(
+    message: Message,
+    admin_id: int,
+    category_id: int,
+    package_data: dict,
+    lang: str,
+    is_wg_cat: bool = False,
+):
+    """Save a newly added package into its category and send confirmation."""
+    package_data['is_active'] = True
+    for cat in READY_PACKAGES.get('categories', []):
+        if cat.get('id') == category_id:
+            existing_ids = [p.get('id', 0) for p in cat.get('packages', [])]
+            package_data['id'] = max(existing_ids) + 1 if existing_ids else 1
+
+            cat['packages'].append(package_data)
+            READY_PACKAGES['last_updated'] = now_tehran_iso()
+
+            configs_pool['ready_packages'] = READY_PACKAGES
+            schedule_save(2.0)
+
+            volume_display = "نامحدود" if package_data.get('volume', 0) == 0 else f"{package_data.get('volume')} GB"
+            if is_wg_cat:
+                confirm_text = (
+                    f"✅ <b>بسته وایرگارد با موفقیت اضافه شد!</b>\n\n"
+                    f"📦 دسته: {safe_html(cat.get('name'))}\n"
+                    f"📊 حجم: {volume_display}\n"
+                    f"⏱ مدت: {package_data.get('days')} روز\n"
+                    f"💰 قیمت: {package_data.get('price'):,} تومان\n"
+                    f"🆔 آیدی: {package_data.get('id')}"
+                    if lang == "fa"
+                    else
+                    f"✅ <b>WireGuard Package Added!</b>\n\n"
+                    f"📦 Category: {safe_html(cat.get('name_en') or cat.get('name'))}\n"
+                    f"📊 Volume: {volume_display}\n"
+                    f"⏱ Duration: {package_data.get('days')} days\n"
+                    f"💰 Price: {package_data.get('price'):,} Toman\n"
+                    f"🆔 ID: {package_data.get('id')}"
+                )
+            else:
+                ip_display = "نامحدود" if package_data.get('ip_limit', 0) == 0 else package_data.get('ip_limit')
+                confirm_text = t(
+                    'b_package_added_successfully_6a38682392',
+                    lang,
+                    fa_parts=lambda: (f"{cat.get('name')}", f'{volume_display}', f"{package_data.get('days')}", f"{package_data.get('price'):,}", f'{ip_display}', f"{package_data.get('id')}"),
+                    en_parts=lambda: (f"{cat.get('name')}", f'{volume_display}', f"{package_data.get('days')}", f"{package_data.get('price'):,}", f'{ip_display}', f"{package_data.get('id')}"),
+                )
+
+            await message.reply(confirm_text, parse_mode=ParseMode.HTML)
+            user_states.pop(admin_id, None)
+            await show_ready_packages_menu(message)
+            return
+
+    await message.reply(t('category_not_found_04182ef028', lang))
+    user_states.pop(admin_id, None)
+
+
 @router.message(IsAdmin(), lambda m: user_states.get(m.from_user.id, {}).get('awaiting_package_add'))
 async def admin_package_add_process(message: Message):
     """پردازش مراحل افزودن بسته با پشتیبانی از IP Limit و حجم نامحدود"""
@@ -4449,11 +4538,11 @@ async def admin_package_add_process(message: Message):
         return
     
     try:
-        if step == 'volume':
-            from services.wg_panel_service import find_category_by_id, is_wg_panel_category
-            target_cat = find_category_by_id(category_id)
-            is_wg_cat = is_wg_panel_category(target_cat)
+        from services.wg_panel_service import find_category_by_id, is_wg_panel_category
+        target_cat = find_category_by_id(category_id)
+        is_wg_cat = is_wg_panel_category(target_cat)
 
+        if step == 'volume':
             volume = int(message.text.replace(',', '').replace(' ', '').strip())
             if is_wg_cat:
                 if volume < 1 or volume > 1024:
@@ -4475,10 +4564,17 @@ async def admin_package_add_process(message: Message):
                 'package_data': package_data
             }
             
-            await message.reply(
-                t('b_step_2_of_4_duration_days_77136d3d00', lang),
-                parse_mode=ParseMode.HTML
+            days_prompt = (
+                (
+                    "📝 <b>افزودن بسته جدید - مرحله ۲ از ۳ (مدت)</b>\n\n"
+                    "لطفاً <b>مدت</b> را به روز وارد کنید:\n(۱ تا ۳۶۵)\n\nبرای لغو /cancel را بفرستید"
+                    if lang == "fa"
+                    else "📝 <b>Add Package - Step 2 of 3 (Duration)</b>\n\nEnter <b>duration</b> in days (1-365):\n\nSend /cancel to cancel"
+                )
+                if is_wg_cat
+                else t('b_step_2_of_4_duration_days_77136d3d00', lang)
             )
+            await message.reply(days_prompt, parse_mode=ParseMode.HTML)
         
         elif step == 'days':
             days = int(message.text.replace(',', '').replace(' ', '').strip())
@@ -4494,10 +4590,17 @@ async def admin_package_add_process(message: Message):
                 'package_data': package_data
             }
             
-            await message.reply(
-                t('b_step_3_of_4_price_toman_b_89b49fd8f8', lang),
-                parse_mode=ParseMode.HTML
+            price_prompt = (
+                (
+                    "📝 <b>افزودن بسته جدید - مرحله ۳ از ۳ (قیمت)</b>\n\n"
+                    "لطفاً <b>قیمت</b> را به تومان وارد کنید:\n(بزرگتر از صفر)\n\nبرای لغو /cancel را بفرستید"
+                    if lang == "fa"
+                    else "📝 <b>Add Package - Step 3 of 3 (Price)</b>\n\nEnter <b>price</b> (Toman, > 0):\n\nSend /cancel to cancel"
+                )
+                if is_wg_cat
+                else t('b_step_3_of_4_price_toman_b_89b49fd8f8', lang)
             )
+            await message.reply(price_prompt, parse_mode=ParseMode.HTML)
         
         elif step == 'price':
             price = int(message.text.replace(',', '').replace(' ', '').strip())
@@ -4506,6 +4609,11 @@ async def admin_package_add_process(message: Message):
                 return
             
             package_data['price'] = price
+            if is_wg_cat:
+                package_data['ip_limit'] = 0
+                await _finalize_add_package(message, admin_id, category_id, package_data, lang, is_wg_cat=True)
+                return
+
             user_states[admin_id] = {
                 'awaiting_package_add': True,
                 'category_id': category_id,
@@ -4525,33 +4633,7 @@ async def admin_package_add_process(message: Message):
                 return
             
             package_data['ip_limit'] = ip_limit
-            package_data['is_active'] = True
-            
-            for cat in READY_PACKAGES.get('categories', []):
-                if cat.get('id') == category_id:
-                    existing_ids = [p.get('id', 0) for p in cat.get('packages', [])]
-                    package_data['id'] = max(existing_ids) + 1 if existing_ids else 1
-                    
-                    cat['packages'].append(package_data)
-                    READY_PACKAGES['last_updated'] = now_tehran_iso()
-                    
-                    configs_pool['ready_packages'] = READY_PACKAGES
-                    schedule_save(2.0)
-                    
-                    volume_display = "نامحدود" if package_data.get('volume', 0) == 0 else f"{package_data.get('volume')} GB"
-                    ip_display = "نامحدود" if package_data.get('ip_limit', 0) == 0 else package_data.get('ip_limit')
-                    
-                    await message.reply(
-                        t('b_package_added_successfully_6a38682392', lang, fa_parts=lambda: (f"{cat.get('name')}", f'{volume_display}', f"{package_data.get('days')}", f"{package_data.get('price'):,}", f'{ip_display}', f"{package_data.get('id')}"), en_parts=lambda: (f"{cat.get('name')}", f'{volume_display}', f"{package_data.get('days')}", f"{package_data.get('price'):,}", f'{ip_display}', f"{package_data.get('id')}")),
-                        parse_mode=ParseMode.HTML
-                    )
-                    
-                    user_states.pop(admin_id, None)
-                    await show_ready_packages_menu(message)
-                    return
-            
-            await message.reply(t('category_not_found_04182ef028', lang))
-            user_states.pop(admin_id, None)
+            await _finalize_add_package(message, admin_id, category_id, package_data, lang, is_wg_cat=False)
     
     except ValueError:
         await message.reply(t('please_enter_a_valid_number_afbbd0c0b3', lang))

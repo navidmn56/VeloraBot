@@ -1639,12 +1639,22 @@ async def pay_card(callback: CallbackQuery):
                             parent_order_id=extend_order_id,
                             is_extend=True)
                 if is_ready_package:
+                    from services.wg_panel_service import (
+                        find_category_by_id as _find_cat_ext,
+                        get_category_panel_type as _get_cat_panel_ext,
+                        get_category_wg_config_file as _get_cat_wg_ext,
+                    )
+                    _ext_cat_obj = _find_cat_ext(category_id)
+                    _ext_panel = full_state.get('panel_type') or (_get_cat_panel_ext(_ext_cat_obj) if _ext_cat_obj else 'xui')
+                    _ext_wg_cfg = full_state.get('wg_config_file') or (_get_cat_wg_ext(_ext_cat_obj) if _ext_panel == 'wg_panel' else None)
                     update_order(order_id, 
                                 category_id=category_id,
                                 category_name=category_name,
                                 category_name_en=category_name_en,
                                 package_id=package_id,
-                                inbound_id=inbound_ids)
+                                inbound_id=None if _ext_panel == 'wg_panel' else inbound_ids,
+                                panel_type=_ext_panel,
+                                wg_config_file=_ext_wg_cfg)
                 
                 if discount_source == 'coupon':
                     consume_coupon(user_id)
@@ -1728,8 +1738,8 @@ async def pay_card(callback: CallbackQuery):
             wg_create_order_peer,
         )
         _cat_obj = find_category_by_id(category_id) if is_ready_package else None
-        _panel_type = state.get('panel_type') or (get_category_panel_type(_cat_obj) if _cat_obj else 'xui')
-        _wg_cfg = state.get('wg_config_file') or (get_category_wg_config_file(_cat_obj) if _panel_type == 'wg_panel' else None)
+        _panel_type = full_state.get('panel_type') or (get_category_panel_type(_cat_obj) if _cat_obj else 'xui')
+        _wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_cat_obj) if _panel_type == 'wg_panel' else None)
 
         if is_ready_package:
             update_order(order_id, 
@@ -1828,8 +1838,8 @@ async def pay_card(callback: CallbackQuery):
             get_category_wg_config_file,
         )
         _card_cat = find_category_by_id(category_id)
-        _card_panel = state.get('panel_type') or (get_category_panel_type(_card_cat) if _card_cat else 'xui')
-        _card_wg_cfg = state.get('wg_config_file') or (get_category_wg_config_file(_card_cat) if _card_panel == 'wg_panel' else None)
+        _card_panel = full_state.get('panel_type') or (get_category_panel_type(_card_cat) if _card_cat else 'xui')
+        _card_wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_card_cat) if _card_panel == 'wg_panel' else None)
         update_order(order_id,
                     category_id=category_id,
                     category_name=category_name,

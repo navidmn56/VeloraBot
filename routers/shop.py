@@ -989,11 +989,14 @@ async def show_category_packages(callback: CallbackQuery):
         )
     )
 
+    from services.wg_panel_service import is_wg_panel_category as _is_wg_cat_fn
+    _is_wg_category = _is_wg_cat_fn(category)
+
     for pkg in sorted_packages:
         vol = pkg.get('volume', 0) or 0
         days = pkg.get('days', 30)
         orig_price = pkg.get('price', 0)
-        ip_limit = pkg.get('ip_limit', 0) or 0
+        ip_limit = 0 if _is_wg_category else (pkg.get('ip_limit', 0) or 0)
 
         # محاسبه قیمت با تخفیف
         if effective_discount > 0:
@@ -1016,7 +1019,7 @@ async def show_category_packages(callback: CallbackQuery):
             vol_display = format_package_volume(vol, lang)
 
         info_parts = [vol_display]
-        if ip_limit > 0:
+        if not _is_wg_category and ip_limit > 0:
             if lang == "fa":
                 info_parts.append(f"{ip_limit} کاربر")
             else:
@@ -1357,10 +1360,13 @@ async def buy_specific_package(callback: CallbackQuery):
     volume = package.get('volume', 0)
     days = package.get('days', 30)
     original_price = package.get('price', 0)
-    ip_limit = package.get('ip_limit', 0)
-    
+    from services.wg_panel_service import is_wg_panel_category as _is_wg_pkg_cat
+    _pkg_is_wg = _is_wg_pkg_cat(category)
+    ip_limit = 0 if _pkg_is_wg else package.get('ip_limit', 0)
     volume_display = format_package_volume(volume, lang)
-    if ip_limit == 0:
+    if _pkg_is_wg:
+        ip_display = "🔒 سرویس اختصاصی وایرگارد (WireGuard)" if lang == "fa" else "🔒 Dedicated WireGuard Peer"
+    elif ip_limit == 0:
         ip_display = t('users_unlimited_ff31ebd666', lang)
     elif ip_limit == 1:
         ip_display = t('users_1_device_f030aff7fa', lang)

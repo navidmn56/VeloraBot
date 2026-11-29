@@ -449,8 +449,8 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         wg_create_order_peer,
     )
     _bal_cat = find_category_by_id(category_id) if is_ready_package else None
-    _bal_panel = state.get('panel_type') or (get_category_panel_type(_bal_cat) if _bal_cat else 'xui')
-    _bal_wg_cfg = state.get('wg_config_file') or (get_category_wg_config_file(_bal_cat) if _bal_panel == 'wg_panel' else None)
+    _bal_panel = full_state.get('panel_type') or (get_category_panel_type(_bal_cat) if _bal_cat else 'xui')
+    _bal_wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_bal_cat) if _bal_panel == 'wg_panel' else None)
 
     if is_ready_package:
         update_order(order_id, 
@@ -654,7 +654,9 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             order_id, user_id, vol, days, category_id=category_id, config_file=_bal_wg_cfg
         )
         sub_link = conf_text if ok_wg else None
-        if not ok_wg:
+        if ok_wg:
+            email = orders.get(str(order_id), {}).get('wg_peer_name') or email
+        else:
             logger.error(f"❌ [pay_balance] WG peer creation failed for order #{order_id}: {wg_err}")
     elif is_senai_panel_enabled():
         # حالت پنل فعال - ساخت مستقیم کلاینت
@@ -1329,19 +1331,27 @@ async def handle_receipt(message: Message):
             }.get(payment_method, str(payment_method))
             admin_text += f"💳 <b>روش پرداخت:</b> {html.escape(payment_method_display)}\n"
         
-        if ip_limit > 0:
-            admin_text += f"👤 <b>محدودیت IP:</b> {ip_limit}\n"
+        from services.wg_panel_service import (
+            get_order_wg_config_file as _wg_cfg_pending,
+            is_wg_panel_order as _is_wg_pending,
+        )
+        if _is_wg_pending(pending):
+            admin_text += f"🌐 <b>پنل:</b> 🔴 وایرگارد (<code>{html.escape(_wg_cfg_pending(pending))}</code>)\n"
+            admin_text += "🔒 <b>نوع اتصال:</b> تک‌کانفیگ اختصاصی WireGuard\n"
         else:
-            admin_text += "👤 <b>محدودیت IP:</b> نامحدود\n"
-        
-        if inbound_ids:
-            if isinstance(inbound_ids, list):
-                inbound_display = ', '.join(str(ib) for ib in inbound_ids if ib)
+            if ip_limit > 0:
+                admin_text += f"👤 <b>محدودیت IP:</b> {ip_limit}\n"
             else:
-                inbound_display = str(inbound_ids)
+                admin_text += "👤 <b>محدودیت IP:</b> نامحدود\n"
             
-            if inbound_display and inbound_display != 'None':
-                admin_text += f"📡 <b>اینباند:</b> {inbound_display}\n"
+            if inbound_ids:
+                if isinstance(inbound_ids, list):
+                    inbound_display = ', '.join(str(ib) for ib in inbound_ids if ib)
+                else:
+                    inbound_display = str(inbound_ids)
+                
+                if inbound_display and inbound_display != 'None':
+                    admin_text += f"📡 <b>اینباند:</b> {inbound_display}\n"
     else:
         admin_text += "━━━━━━━━━━━━━━━━━━━━━━\n"
         admin_text += f"💰 <b>مبلغ شارژ:</b> {expected_price:,} تومان\n"

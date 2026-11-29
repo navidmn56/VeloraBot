@@ -6658,13 +6658,23 @@ async def admin_view_config_detail(callback: CallbackQuery):
     if not order:
         await callback.answer(t('i18n_order_not_found', get_user(callback.from_user.id).get('lang', 'fa')), show_alert=True)
         return
-    ip_limit = order.get('ip_limit', 0)
-    if ip_limit == 0:
-        ip_display = "تعداد کاربر: ♾️ نامحدود"
-    elif ip_limit == 1:
-        ip_display = "تعداد کاربر: ۱ دستگاه"
+    from services.wg_panel_service import (
+        get_order_wg_config_file,
+        is_wg_panel_order,
+        wg_fetch_order_models,
+    )
+    _is_wg_detail_order = is_wg_panel_order(order)
+    if _is_wg_detail_order:
+        ip_display_line = "🔒 سرویس اختصاصی وایرگارد (WireGuard)\n"
     else:
-        ip_display = f"تعداد کاربر: {ip_limit} دستگاه"
+        ip_limit = order.get('ip_limit', 0)
+        if ip_limit == 0:
+            ip_display = "تعداد کاربر: ♾️ نامحدود"
+        elif ip_limit == 1:
+            ip_display = "تعداد کاربر: ۱ دستگاه"
+        else:
+            ip_display = f"تعداد کاربر: {ip_limit} دستگاه"
+        ip_display_line = f"👤 {ip_display}\n"
     
     email = get_order_client_email(order)
     if not email:
@@ -6678,14 +6688,9 @@ async def admin_view_config_detail(callback: CallbackQuery):
     text += f"👤 کاربر: {order.get('user_id')}\n"
     text += f"📦 حجم خرید: {order.get('volume')}GB | ⏳ {order.get('days')} روز\n"
     text += f"💰 قیمت: {order.get('price', 0):,} تومان\n"
-    text += f"👤 {ip_display}\n"
+    text += ip_display_line
     
-    from services.wg_panel_service import (
-        get_order_wg_config_file,
-        is_wg_panel_order,
-        wg_fetch_order_models,
-    )
-    if is_wg_panel_order(order):
+    if _is_wg_detail_order:
         wg_cfg = get_order_wg_config_file(order)
         peer_ip = order.get('wg_peer_ip') or '-'
         text += f"🌐 <b>پنل:</b> 🔴 وایرگارد (<code>{html.escape(wg_cfg)}</code>)\n"
