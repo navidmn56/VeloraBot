@@ -88,9 +88,7 @@ from routers.shop import (
 )
 from routers.admin_test import save_user_inbound_selection
 from services.panel_api import (
-    _ensure_session,
-    xui_login,
-    xui_get_csrf_token,
+    _api_request,
     xui_get_client_info,
     get_client_inbounds,
     xui_detach_inbounds,
@@ -494,16 +492,6 @@ async def extend_service(
         final_ip_limit = new_ip_limit if new_ip_limit is not None else current_ip_limit
         logger.info(f"👤 New IP limit: {final_ip_limit if final_ip_limit > 0 else 'unlimited'}")
         
-        session = await _ensure_session()
-        logger.info("🔑 Logging in to the panel...")
-        cookie = await xui_login()
-        if not cookie:
-            logger.error("❌ Error logging in to the panel")
-            return False
-
-        logger.info("🔐 Retrieving CSRF token...")
-        csrf = await xui_get_csrf_token(session)
-        headers = {"X-CSRF-Token": csrf} if csrf else {}
         update_data = {
             "email": email,
             "totalGB": new_volume_bytes,
@@ -522,28 +510,16 @@ async def extend_service(
         logger.info(f"   📝 Data: {'unlimited' if new_volume_bytes == 0 else f'{new_volume_gb:.2f}GB'}")
         logger.info(f"   👤 IP limit: {final_ip_limit if final_ip_limit > 0 else 'unlimited'}")
 
-        async with session.post(
-            f"{SENAI_PANEL_URL}/panel/api/clients/update/{email}",
-            cookies={"3x-ui": cookie},
-            headers=headers,
+        data = await _api_request(
+            "POST",
+            f"/panel/api/clients/update/{email}",
             json=update_data,
-            timeout=aiohttp.ClientTimeout(total=15)
-        ) as response:
-            response_text = await response.text()
-            logger.info(f"📥 UPDATE response: Status {response.status}")
-
-            if response.status != 200:
-                logger.error(f"❌ Error in UPDATE: Status {response.status}")
-                return False
-
-            try:
-                data = json.loads(response_text)
-                if not data.get("success"):
-                    logger.error(f"❌ UPDATE failed: {data.get('msg', 'Unknown error')}")
-                    return False
-            except json.JSONDecodeError:
-                logger.error("❌ Invalid JSON response")
-                return False
+            timeout=aiohttp.ClientTimeout(total=15),
+        )
+        logger.info(f"📥 UPDATE response: {'success' if data and data.get('success') else 'failed'}")
+        if not data or not data.get("success"):
+            logger.error(f"❌ UPDATE failed: {(data or {}).get('msg', 'Unknown error')}")
+            return False
 
         logger.info("✅ UPDATE completed successfully")
 
@@ -626,11 +602,6 @@ async def extend_service(
     except Exception as e:
         logger.error(f"❌ Error extending service: {e}", exc_info=True)
         return False
-    finally:
-        try:
-            await connector.close()
-        except Exception:
-            pass
 
 
 def _is_test_order_record(order: Optional[dict]) -> bool:

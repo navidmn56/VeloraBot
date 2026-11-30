@@ -278,6 +278,7 @@ def _build_panel_headers(extra_headers: Optional[Dict[str, str]] = None, include
 
     headers: Dict[str, str] = {
         "Accept": "application/json, text/plain, */*",
+        "X-Requested-With": "XMLHttpRequest",
         "Origin": base_url,
         "Referer": f"{panel_url}/",
     }
@@ -296,6 +297,11 @@ async def _do_login() -> Optional[str]:
 
     try:
         session = await _ensure_session()
+        session.cookie_jar.clear(lambda cookie: cookie.key in ("3x-ui", "session"))
+        SENAI_COOKIE = None
+        COOKIE_TIME = 0.0
+        SENAI_CSRF = None
+        CSRF_TIME = 0.0
         base_headers = _build_panel_headers(include_csrf=False)
 
         # 1. دریافت توکن CSRF و کوکی‌های اولیه
@@ -329,7 +335,7 @@ async def _do_login() -> Optional[str]:
 
         login_headers = _build_panel_headers(
             extra_headers={
-                "Content-Type": "application/x-www-form-urlencoded",
+                "Content-Type": "application/json",
                 "Referer": f"{SENAI_PANEL_URL}/login",
             },
             include_csrf=True,
@@ -338,7 +344,7 @@ async def _do_login() -> Optional[str]:
         # 2. ارسال درخواست لاگین با همان Session و CookieJar
         async with session.post(
             f"{SENAI_PANEL_URL}/login",
-            data={
+            json={
                 "username": SENAI_PANEL_USERNAME,
                 "password": SENAI_PANEL_PASSWORD,
             },
@@ -347,26 +353,33 @@ async def _do_login() -> Optional[str]:
             timeout=LOGIN_TIMEOUT,
         ) as resp:
             resp_text = await resp.text()
-            if resp.status in (200, 302):
-                jar_cookie = _get_cookie_from_session()
-                if jar_cookie:
-                    SENAI_COOKIE = jar_cookie
-                    COOKIE_TIME = time.time()
-                    logger.debug("Login successful (from CookieJar)")
-                    return SENAI_COOKIE
+            location = urlparse(resp.headers.get("Location", "")).path.rstrip("/")
+            login_succeeded = resp.status == 302 and bool(location) and not location.endswith("/login")
+            if resp.status == 200:
+                try:
+                    login_succeeded = bool(json.loads(resp_text).get("success"))
+                except (json.JSONDecodeError, AttributeError):
+                    login_succeeded = False
 
-                for name in ("3x-ui", "session"):
-                    cookie = resp.cookies.get(name)
-                    if cookie and cookie.value:
-                        SENAI_COOKIE = cookie.value
-                        COOKIE_TIME = time.time()
-                        logger.debug("Login successful (from response.cookies)")
-                        return SENAI_COOKIE
+            if login_succeeded:
+                cookie = _get_cookie_from_session()
+                if not cookie:
+                    for name in ("3x-ui", "session"):
+                        response_cookie = resp.cookies.get(name)
+                        if response_cookie and response_cookie.value:
+                            cookie = response_cookie.value
+                            break
 
-                # اگر کوکی با نام متفاوت ست شده ولی لاگین موفق بوده
-                if "success" in resp_text and "true" in resp_text.lower():
-                    SENAI_COOKIE = "session_active"
+                if cookie:
+                    SENAI_COOKIE = cookie
                     COOKIE_TIME = time.time()
+                    SENAI_CSRF = None
+                    CSRF_TIME = 0.0
+                    try:
+                        await xui_get_csrf_token(session)
+                    except Exception as e:
+                        logger.warning(f"Could not refresh CSRF token after login: {e}")
+                    logger.debug("Login successful")
                     return SENAI_COOKIE
 
                 logger.error(f"Cookie not found after login (status={resp.status}, body={resp_text[:200]})")
@@ -438,7 +451,7 @@ async def xui_get_csrf_token(session=None) -> Optional[str]:
 
 
 async def _api_request(method: str, path: str, **kwargs) -> Optional[dict]:
-    """درخواست به API با retry خودکار در صورت 401"""
+    """درخواست API با refresh نشست و CSRF در پاسخ‌های 401 و 403"""
     global SENAI_COOKIE, COOKIE_TIME, SENAI_CSRF, CSRF_TIME
 
     await _ensure_session()
@@ -447,59 +460,66 @@ async def _api_request(method: str, path: str, **kwargs) -> Optional[dict]:
         return None
 
     extra_headers = kwargs.pop("headers", {})
+    request_timeout = kwargs.pop("timeout", API_TIMEOUT)
     needs_csrf = method.upper() != "GET"
-    if needs_csrf and (not SENAI_CSRF or (time.time() - CSRF_TIME) >= CSRF_TTL):
-        await xui_get_csrf_token(HTTP_SESSION)
+    if needs_csrf and not await xui_get_csrf_token(HTTP_SESSION):
+        logger.error("API request aborted: CSRF token unavailable")
+        return None
 
-    headers = _build_panel_headers(extra_headers=extra_headers, include_csrf=needs_csrf)
     url = f"{SENAI_PANEL_URL}{path}"
 
-    try:
+    async def send_request():
+        headers = _build_panel_headers(extra_headers=extra_headers, include_csrf=needs_csrf)
         async with HTTP_SESSION.request(
-            method, url,
+            method,
+            url,
             headers=headers,
-            timeout=API_TIMEOUT,
+            timeout=request_timeout,
             **kwargs,
         ) as resp:
-            if resp.status == 401:
-                logger.warning('401 - logging in again...')
+            return resp.status, await resp.text()
 
-                async with LOGIN_LOCK:
-                    cookie_check = _get_cookie_from_session()
-                    if cookie_check and cookie_check != SENAI_COOKIE:
-                        SENAI_COOKIE = cookie_check
-                        COOKIE_TIME = time.time()
-                        SENAI_CSRF = None
-                        CSRF_TIME = 0.0
-                        logger.debug('Concurrent login detected')
-                    else:
-                        SENAI_COOKIE = None
-                        COOKIE_TIME = 0.0
-                        SENAI_CSRF = None
-                        CSRF_TIME = 0.0
-                        HTTP_SESSION.cookie_jar.clear()
-                        await _do_login()
+    try:
+        status, response_text = await send_request()
+        if status == 401:
+            logger.warning("401 - logging in again...")
+            async with LOGIN_LOCK:
+                cookie_check = _get_cookie_from_session()
+                if cookie_check and cookie_check != SENAI_COOKIE:
+                    SENAI_COOKIE = cookie_check
+                    COOKIE_TIME = time.time()
+                    SENAI_CSRF = None
+                    CSRF_TIME = 0.0
+                    logger.debug("Concurrent login detected")
+                else:
+                    SENAI_COOKIE = None
+                    COOKIE_TIME = 0.0
+                    SENAI_CSRF = None
+                    CSRF_TIME = 0.0
+                    await _do_login()
 
-                if not SENAI_COOKIE:
-                    return None
+            if not SENAI_COOKIE:
+                return None
+            if needs_csrf and not await xui_get_csrf_token(HTTP_SESSION):
+                return None
+            status, response_text = await send_request()
 
-                if needs_csrf and not SENAI_CSRF:
-                    await xui_get_csrf_token(HTTP_SESSION)
+        if status == 403 and needs_csrf:
+            logger.warning("403 - refreshing CSRF token and retrying once")
+            SENAI_CSRF = None
+            CSRF_TIME = 0.0
+            if not await xui_get_csrf_token(HTTP_SESSION):
+                return None
+            status, response_text = await send_request()
 
-                headers_retry = _build_panel_headers(extra_headers=extra_headers, include_csrf=needs_csrf)
+        if status != 200:
+            logger.error(f"API request failed with status={status}, body={response_text[:200]}")
+            return None
 
-                async with HTTP_SESSION.request(
-                    method, url,
-                    headers=headers_retry,
-                    timeout=API_TIMEOUT,
-                    **kwargs,
-                ) as retry_resp:
-                    if retry_resp.status == 200:
-                        return await retry_resp.json(content_type=None)
-                    return None
-            if resp.status == 200:
-                return await resp.json(content_type=None)
-
+        try:
+            return json.loads(response_text)
+        except json.JSONDecodeError:
+            logger.error(f"Invalid JSON response from API: {response_text[:200]}")
             return None
 
     except Exception as e:
@@ -1021,56 +1041,34 @@ async def xui_create_client_with_inbound(
                 logger.info('📤 Client creation request sent to the panel (%s inbounds)', len(valid_inbound_ids))
                 logger.info(f"👤 IP limit: {ip_limit if ip_limit > 0 else 'unlimited'}")
                 logger.info(f"📦 Data: {'unlimited' if volume_gb == 0 else f'{volume_gb} GB'}")
-                await _ensure_session()
-                await xui_get_csrf_token(HTTP_SESSION)
-                headers = _build_panel_headers(include_csrf=True)
-
-                async with HTTP_SESSION.post(
-                    f"{SENAI_PANEL_URL}/panel/api/clients/bulkCreate",
-                    headers=headers,
+                data = await _api_request(
+                    "POST",
+                    "/panel/api/clients/bulkCreate",
                     json=bulk_data,
                     timeout=aiohttp.ClientTimeout(total=30),
-                ) as response:
-                    response_text = await response.text()
-                    logger.info(f"📥 Panel response: Status {response.status}")
-                    if response.status == 200:
-                        try:
-                            data = json.loads(response_text)
-                            if data.get("success"):
-                                logger.info(f"✅ Client {email} with inbounds {valid_inbound_ids} created!")
-                                logger.info(f"   📦 Volume: {'unlimited' if volume_gb == 0 else f'{volume_gb} GB'}")
-                                logger.info(f"   👤 IP limit: {ip_limit if ip_limit > 0 else 'unlimited'}")
-                                logger.info(f"   📡 Inbounds: {valid_inbound_ids}")
-                                logger.info(f"   📝 Comment: {comment_text}")
-                                try:
-                                    actual_client = await xui_get_client_info(email)
-                                    if actual_client:
-                                        actual_sub_id = actual_client.get('subId', '') or email
-                                        logger.info(f"   🔗 Actual subId from panel: {actual_sub_id}")
-                                        base_sub = await ensure_sub_base_url()
-                                        return f"{base_sub}/{actual_sub_id}"
-                                except Exception as e:
-                                    logger.warning(f"⚠️ Error retrieving actual subId: {e}")
+                )
+                logger.info(f"📥 Panel response: {'success' if data and data.get('success') else 'failed'}")
+                if data and data.get("success"):
+                    logger.info(f"✅ Client {email} with inbounds {valid_inbound_ids} created!")
+                    logger.info(f"   📦 Volume: {'unlimited' if volume_gb == 0 else f'{volume_gb} GB'}")
+                    logger.info(f"   👤 IP limit: {ip_limit if ip_limit > 0 else 'unlimited'}")
+                    logger.info(f"   📡 Inbounds: {valid_inbound_ids}")
+                    logger.info(f"   📝 Comment: {comment_text}")
+                    try:
+                        actual_client = await xui_get_client_info(email)
+                        if actual_client:
+                            actual_sub_id = actual_client.get('subId', '') or email
+                            logger.info(f"   🔗 Actual subId from panel: {actual_sub_id}")
+                            base_sub = await ensure_sub_base_url()
+                            return f"{base_sub}/{actual_sub_id}"
+                    except Exception as e:
+                        logger.warning(f"⚠️ Error retrieving actual subId: {e}")
 
-                                base_sub = await ensure_sub_base_url()
-                                return f"{base_sub}/{email}"
-                            else:
-                                error_msg = data.get('msg', 'Unknown error')
-                                logger.error(f"❌ Error creating client: {error_msg}")
-                                logger.info(f"📝 Full response: {response_text[:500]}")
-                        except json.JSONDecodeError:
-                            logger.error(f"❌ Invalid JSON response: {response_text[:200]}")
-                    elif response.status == 403:
-                        logger.error('❌ Error 403 - Unauthorized access')
-                        SENAI_COOKIE = None
-                        SENAI_CSRF = None
-                        await asyncio.sleep(3)
-                    elif response.status == 429:
-                        logger.warning('⚠️ Request rate limit (429)')
-                        await asyncio.sleep(5 * (attempt + 1))
-                    else:
-                        logger.error(f"❌ Error creating client: Status {response.status}")
-                        logger.info(f"📝 Response: {response_text[:200]}")
+                    base_sub = await ensure_sub_base_url()
+                    return f"{base_sub}/{email}"
+                if data:
+                    logger.error(f"❌ Error creating client: {data.get('msg', 'Unknown error')}")
+                    logger.info(f"📝 Full response: {str(data)[:500]}")
 
         except asyncio.TimeoutError:
             logger.error(f"⏰ Timeout creating client {email} (attempt {attempt+1}/3)")
