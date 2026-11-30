@@ -35,6 +35,7 @@ from core.state_stores import (
 )
 from database import (
     DB_FILES,
+    READY_PACKAGES,
     configs_pool,
     now_tehran_iso,
     orders,
@@ -270,57 +271,112 @@ def _get_cookie_from_session() -> Optional[str]:
 
     return None
 
+def _build_panel_headers(extra_headers: Optional[Dict[str, str]] = None, include_csrf: bool = False) -> Dict[str, str]:
+    """ساخت هدرهای استاندارد با پشتیبانی از Origin/Referer برای عبور از CSRF در سنایی 3.12"""
+    base_url = str(_get_base_url()).rstrip("/")
+    panel_url = (SENAI_PANEL_URL or base_url).rstrip("/")
+
+    headers: Dict[str, str] = {
+        "Accept": "application/json, text/plain, */*",
+        "Origin": base_url,
+        "Referer": f"{panel_url}/",
+    }
+
+    if include_csrf and SENAI_CSRF:
+        headers["X-CSRF-Token"] = SENAI_CSRF
+
+    if extra_headers:
+        headers.update(extra_headers)
+
+    return headers
 
 async def _do_login() -> Optional[str]:
     """عملیات واقعی لاگین (داخل Lock صدا زده شود)"""
     global SENAI_COOKIE, COOKIE_TIME, SENAI_CSRF, CSRF_TIME
 
     try:
-        await _ensure_session()
-        async with HTTP_SESSION.get(
+        session = await _ensure_session()
+        base_headers = _build_panel_headers(include_csrf=False)
+
+        # 1. دریافت توکن CSRF و کوکی‌های اولیه
+        async with session.get(
             f"{SENAI_PANEL_URL}/csrf-token",
+            headers=base_headers,
             timeout=LOGIN_TIMEOUT,
         ) as resp:
-            if resp.status != 200:
-                return None
-            data = await resp.json(content_type=None)
-            if not data.get("success"):
-                return None
-            SENAI_CSRF = data.get("obj")
-            CSRF_TIME = time.time()
-            logger.debug('CSRF token received')
+            if resp.status == 200:
+                try:
+                    data = await resp.json(content_type=None)
+                    if data.get("success") and data.get("obj"):
+                        SENAI_CSRF = str(data.get("obj"))
+                        CSRF_TIME = time.time()
+                except Exception:
+                    pass
 
-        async with HTTP_SESSION.post(
+        # در صورت نیاز، یک GET هم به صفحه لاگین بزنید تا کوکی‌های سشن/CSRF در jar ثبت شوند
+        async with session.get(
+            f"{SENAI_PANEL_URL}/login",
+            headers=base_headers,
+            allow_redirects=True,
+            timeout=LOGIN_TIMEOUT,
+        ) as login_page_resp:
+            if not SENAI_CSRF:
+                text = await login_page_resp.text()
+                match = re.search(r'(?:csrf[_-]?token|X-CSRF-Token)["\']?\s*[:=]\s*["\']([^"\']+)["\']', text, re.I)
+                if match:
+                    SENAI_CSRF = match.group(1)
+                    CSRF_TIME = time.time()
+
+        login_headers = _build_panel_headers(
+            extra_headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": f"{SENAI_PANEL_URL}/login",
+            },
+            include_csrf=True,
+        )
+
+        # 2. ارسال درخواست لاگین با همان Session و CookieJar
+        async with session.post(
             f"{SENAI_PANEL_URL}/login",
             data={
                 "username": SENAI_PANEL_USERNAME,
                 "password": SENAI_PANEL_PASSWORD,
             },
-            headers={"X-CSRF-Token": SENAI_CSRF},
+            headers=login_headers,
             allow_redirects=False,
             timeout=LOGIN_TIMEOUT,
         ) as resp:
+            resp_text = await resp.text()
             if resp.status in (200, 302):
                 jar_cookie = _get_cookie_from_session()
                 if jar_cookie:
                     SENAI_COOKIE = jar_cookie
                     COOKIE_TIME = time.time()
-                    logger.debug('Login successful (from CookieJar)')
+                    logger.debug("Login successful (from CookieJar)")
                     return SENAI_COOKIE
+
                 for name in ("3x-ui", "session"):
                     cookie = resp.cookies.get(name)
                     if cookie and cookie.value:
                         SENAI_COOKIE = cookie.value
                         COOKIE_TIME = time.time()
-                        logger.debug('Login successful (from response.cookies)')
+                        logger.debug("Login successful (from response.cookies)")
                         return SENAI_COOKIE
 
-                logger.error('Cookie not found in response or CookieJar')
+                # اگر کوکی با نام متفاوت ست شده ولی لاگین موفق بوده
+                if "success" in resp_text and "true" in resp_text.lower():
+                    SENAI_COOKIE = "session_active"
+                    COOKIE_TIME = time.time()
+                    return SENAI_COOKIE
+
+                logger.error(f"Cookie not found after login (status={resp.status}, body={resp_text[:200]})")
+            else:
+                logger.error(f"Login failed with status={resp.status}, body={resp_text[:200]}")
 
             return None
 
     except Exception as e:
-        logger.error(f"Error logging in: {e}")
+        logger.error(f"Error logging in: {e}", exc_info=True)
         return None
 
 
@@ -363,17 +419,19 @@ async def xui_get_csrf_token(session=None) -> Optional[str]:
     if SENAI_CSRF and (current_time - CSRF_TIME) < CSRF_TTL:
         return SENAI_CSRF
 
-    await _ensure_session()
+    target_session = session or await _ensure_session()
+    headers = _build_panel_headers(include_csrf=False)
 
-    async with HTTP_SESSION.get(
+    async with target_session.get(
         f"{SENAI_PANEL_URL}/csrf-token",
+        headers=headers,
         timeout=API_TIMEOUT,
     ) as resp:
         if resp.status == 200:
             data = await resp.json(content_type=None)
-            if data.get("success"):
-                SENAI_CSRF = data.get("obj")
-                CSRF_TIME = current_time
+            if data.get("success") and data.get("obj"):
+                SENAI_CSRF = str(data.get("obj"))
+                CSRF_TIME = time.time()
                 logger.debug(f"CSRF token: {SENAI_CSRF[:20]}...")
 
     return SENAI_CSRF
@@ -388,13 +446,12 @@ async def _api_request(method: str, path: str, **kwargs) -> Optional[dict]:
     if not SENAI_COOKIE:
         return None
 
-    headers = kwargs.pop("headers", {})
-    if method.upper() != "GET":
-        if not SENAI_CSRF or (time.time() - CSRF_TIME) >= CSRF_TTL:
-            await xui_get_csrf_token()
-        if SENAI_CSRF:
-            headers["X-CSRF-Token"] = SENAI_CSRF
+    extra_headers = kwargs.pop("headers", {})
+    needs_csrf = method.upper() != "GET"
+    if needs_csrf and (not SENAI_CSRF or (time.time() - CSRF_TIME) >= CSRF_TTL):
+        await xui_get_csrf_token(HTTP_SESSION)
 
+    headers = _build_panel_headers(extra_headers=extra_headers, include_csrf=needs_csrf)
     url = f"{SENAI_PANEL_URL}{path}"
 
     try:
@@ -425,12 +482,11 @@ async def _api_request(method: str, path: str, **kwargs) -> Optional[dict]:
 
                 if not SENAI_COOKIE:
                     return None
-                headers_retry = {}
-                if method.upper() != "GET":
-                    if not SENAI_CSRF:
-                        await xui_get_csrf_token()
-                    if SENAI_CSRF:
-                        headers_retry["X-CSRF-Token"] = SENAI_CSRF
+
+                if needs_csrf and not SENAI_CSRF:
+                    await xui_get_csrf_token(HTTP_SESSION)
+
+                headers_retry = _build_panel_headers(extra_headers=extra_headers, include_csrf=needs_csrf)
 
                 async with HTTP_SESSION.request(
                     method, url,
@@ -669,12 +725,103 @@ async def xui_get_inbounds(
         return []
 
 
+def normalize_inbound_ids(raw_inbounds: Any) -> List[int]:
+    """نرمال‌سازی شناسه اینباندها به لیست یکتا از اعداد صحیح مثبت."""
+    if raw_inbounds is None:
+        return []
+    items = raw_inbounds if isinstance(raw_inbounds, (list, tuple, set)) else [raw_inbounds]
+    result: List[int] = []
+    seen = set()
+    for item in items:
+        if item is None or isinstance(item, bool):
+            continue
+        try:
+            ib_id = int(str(item).strip())
+        except (TypeError, ValueError):
+            continue
+        if ib_id > 0 and ib_id not in seen:
+            seen.add(ib_id)
+            result.append(ib_id)
+    return result
+
+
+def _get_category_inbound_ids(
+    category_id: Any,
+    ready_packages: Optional[dict] = None,
+) -> List[int]:
+    """استخراج اینباندهای تعریف‌شده برای یک دسته بسته‌های آماده."""
+    if category_id is None:
+        return []
+    pkgs_store = ready_packages if isinstance(ready_packages, dict) else READY_PACKAGES
+    for cat in pkgs_store.get('categories', []) or []:
+        if cat.get('id') == category_id:
+            cat_ids = normalize_inbound_ids(cat.get('inbound_ids'))
+            if cat_ids:
+                return cat_ids
+            return normalize_inbound_ids(cat.get('inbound_id'))
+    return []
+
+
+def resolve_order_inbounds(
+    order: Optional[dict],
+    *,
+    orders_map: Optional[dict] = None,
+    ready_packages: Optional[dict] = None,
+    include_user_fallback: bool = True,
+    include_default_fallback: bool = True,
+) -> Tuple[List[int], str]:
+    """تعیین دقیق لیست اینباندهای یک سفارش با اولویت‌بندی صحیح (ویرایش ادمین → سفارش → دسته → سفارش والد → کاربر → پیش‌فرض)."""
+    orders_store = orders_map if isinstance(orders_map, dict) else orders
+    uid = None
+
+    if isinstance(order, dict):
+        uid = order.get('user_id')
+
+        # ۱) اگر ادمین روی این سفارش دستی اینباندها را ویرایش/ذخیره کرده باشد، همان لیست (حتی اگر خالی باشد) معتبر است.
+        if order.get('inbound_override'):
+            return normalize_inbound_ids(order.get('inbound_id')), 'admin_override'
+
+        # ۲) اینباند ثبت‌شده مستقیم روی خود سفارش
+        order_ids = normalize_inbound_ids(order.get('inbound_id'))
+        if order_ids:
+            return order_ids, 'order'
+
+        # ۳) اینباندهای تعریف‌شده در دسته بسته آماده سفارش
+        cat_ids = _get_category_inbound_ids(order.get('category_id'), ready_packages=ready_packages)
+        if cat_ids:
+            return cat_ids, 'category'
+
+        # ۴) در سفارش‌های تمدیدِ سفارشی، اینباندهای سرویس والد (یا دسته آن)
+        parent_oid = order.get('parent_order_id')
+        if parent_oid is not None:
+            parent_order = orders_store.get(str(parent_oid)) if isinstance(orders_store, dict) else None
+            if isinstance(parent_order, dict):
+                parent_ids = normalize_inbound_ids(parent_order.get('inbound_id'))
+                if parent_ids:
+                    return parent_ids, 'parent_order'
+                pcat_ids = _get_category_inbound_ids(parent_order.get('category_id'), ready_packages=ready_packages)
+                if pcat_ids:
+                    return pcat_ids, 'parent_order'
+
+    if include_user_fallback and uid is not None:
+        user_ids = normalize_inbound_ids(USER_INBOUND_SELECTION.get(str(uid)))
+        if user_ids:
+            return user_ids, 'user'
+
+    if include_default_fallback:
+        default_ids = normalize_inbound_ids(configs_pool.get('default_inbound_ids', []))
+        if default_ids:
+            return default_ids, 'default'
+
+    return [], 'none'
+
+
 def get_user_inbound(user_id: int) -> Optional[Union[int, List[int]]]:
     """دریافت اینباند انتخاب شده برای کاربر (تک یا لیست)"""
-    user_inbound = USER_INBOUND_SELECTION.get(str(user_id))
+    user_inbound = normalize_inbound_ids(USER_INBOUND_SELECTION.get(str(user_id)))
     if user_inbound:
         return user_inbound
-    default_ids = configs_pool.get('default_inbound_ids', [])
+    default_ids = normalize_inbound_ids(configs_pool.get('default_inbound_ids', []))
     if default_ids:
         return default_ids
     return None
@@ -875,12 +1022,11 @@ async def xui_create_client_with_inbound(
                 logger.info(f"👤 IP limit: {ip_limit if ip_limit > 0 else 'unlimited'}")
                 logger.info(f"📦 Data: {'unlimited' if volume_gb == 0 else f'{volume_gb} GB'}")
                 await _ensure_session()
-                csrf = await xui_get_csrf_token(HTTP_SESSION)
-                headers = {"X-CSRF-Token": csrf} if csrf else {}
+                await xui_get_csrf_token(HTTP_SESSION)
+                headers = _build_panel_headers(include_csrf=True)
 
                 async with HTTP_SESSION.post(
                     f"{SENAI_PANEL_URL}/panel/api/clients/bulkCreate",
-                    cookies={"3x-ui": cookie},
                     headers=headers,
                     json=bulk_data,
                     timeout=aiohttp.ClientTimeout(total=30),

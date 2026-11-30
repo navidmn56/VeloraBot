@@ -98,6 +98,8 @@ from services.panel_api import (
     xui_reset_client_traffic,
     xui_create_client_with_inbound,
     get_user_inbound,
+    normalize_inbound_ids,
+    resolve_order_inbounds,
     find_email_by_sub_id,
     _subscription_id_from_link,
 )
@@ -399,20 +401,16 @@ async def extend_service(
         if not client_info:
             logger.error(f"❌ Client {email} not found in the panel")
             return False
-        current_inbounds = await get_client_inbounds(email)
-        if not isinstance(current_inbounds, list):
-            current_inbounds = [current_inbounds] if current_inbounds else []
+        current_inbounds = normalize_inbound_ids(await get_client_inbounds(email))
         
         logger.info(f"📡 current inbounds: {current_inbounds}")
         if new_inbounds:
-            selected_inbounds = new_inbounds
+            selected_inbounds = normalize_inbound_ids(new_inbounds)
         else:
-            selected_inbounds = order.get('inbound_id', [])
+            selected_inbounds = normalize_inbound_ids(order.get('inbound_id'))
             if not selected_inbounds:
-                selected_inbounds = current_inbounds if current_inbounds else get_user_inbound(user_id)
-        
-        if not isinstance(selected_inbounds, list):
-            selected_inbounds = [selected_inbounds] if selected_inbounds else []
+                resolved_ext, _ = resolve_order_inbounds(order, include_user_fallback=False, include_default_fallback=False)
+                selected_inbounds = resolved_ext or current_inbounds or normalize_inbound_ids(get_user_inbound(user_id))
         
         logger.info(f"📡 new inbounds (selected): {selected_inbounds}")
         inbounds_to_detach = []
@@ -1875,9 +1873,15 @@ async def pay_card(callback: CallbackQuery):
     if is_extend and extend_order_id:
         parent_order = orders.get(str(extend_order_id))
         if parent_order:
-            update_order(order_id, 
-                        parent_order_id=extend_order_id,
-                        is_extend=True)
+            extend_kwargs = {
+                'parent_order_id': extend_order_id,
+                'is_extend': True,
+            }
+            if not is_ready_package and not inbound_ids:
+                parent_inbounds = normalize_inbound_ids(parent_order.get('inbound_id'))
+                if parent_inbounds:
+                    extend_kwargs['inbound_id'] = parent_inbounds
+            update_order(order_id, **extend_kwargs)
             logger.info(f"🔄 [pay_card] Order #{order_id} for renewal of order #{extend_order_id} created")
         else:
             logger.warning(f"⚠️ [pay_card] Original order #{extend_order_id} not found; renewal canceled")

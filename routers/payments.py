@@ -71,6 +71,8 @@ from services.panel_api import (
     filter_valid_inbounds,
     xui_get_inbounds,
     get_inbound_display_names,
+    normalize_inbound_ids,
+    resolve_order_inbounds,
 )
 from strings import t
 from utils.filters import IsAdmin
@@ -465,7 +467,13 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         update_order(order_id, panel_type=_bal_panel, wg_config_file=_bal_wg_cfg)
     
     if is_extend and extend_order_id:
-        update_order(order_id, parent_order_id=extend_order_id, is_extend=True)
+        ext_kwargs = {"parent_order_id": extend_order_id, "is_extend": True}
+        if not is_ready_package and not inbound_ids and _bal_panel != 'wg_panel':
+            _parent_bal = orders.get(str(extend_order_id))
+            _parent_bal_inb = normalize_inbound_ids(_parent_bal.get('inbound_id')) if isinstance(_parent_bal, dict) else []
+            if _parent_bal_inb:
+                ext_kwargs["inbound_id"] = _parent_bal_inb
+        update_order(order_id, **ext_kwargs)
         logger.info(f"🔄 [pay_balance] Order #{order_id} for renewal of order #{extend_order_id} set")
     
     logger.info(f"[pay_balance] payment method: {'account balance' if final_price > 0 else 'free (coupon)'}")
@@ -1855,15 +1863,14 @@ async def custom_payment_receipt_manual_days(message: Message):
         await message.reply(t('please_enter_a_valid_number_afbbd0c0b3', lang))
 
 
-async def _build_inbound_summary(uid: int) -> str:
-    """Resolve user/default inbound selection with real names (even if disabled) and prune missing panel IDs."""
-    user_inbounds = get_user_inbound(uid)
-    if isinstance(user_inbounds, list):
-        selected_inbounds = [ib for ib in user_inbounds if ib is not None]
-    elif user_inbounds is not None:
-        selected_inbounds = [user_inbounds]
+async def _build_inbound_summary(uid: int, order: Optional[dict] = None) -> str:
+    """Resolve order/category/user/default inbound selection with real names (even if disabled) and prune missing panel IDs."""
+    if isinstance(order, dict):
+        selected_inbounds, source = resolve_order_inbounds(order)
     else:
-        selected_inbounds = []
+        user_inbounds = get_user_inbound(uid)
+        selected_inbounds = normalize_inbound_ids(user_inbounds)
+        source = 'user' if selected_inbounds else 'none'
 
     inbound_names = await get_inbound_display_names(include_disabled=True, force_refresh=False)
 
@@ -1881,12 +1888,26 @@ async def _build_inbound_summary(uid: int) -> str:
                 items.append(f"ID: {ib_id}")
         return items
 
+    if source == 'admin_override' and not selected_inbounds:
+        return "⚠️ هیچ اینباندی انتخاب نشده است! (از دکمه «انتخاب اینباند» انتخاب کنید)"
+
     if selected_inbounds:
         resolved = _format_list(selected_inbounds)
         if resolved:
-            return "✅ اینباندهای انتخاب شده:\n" + "".join(f"  • {name}\n" for name in resolved)
+            if source == 'default':
+                header = "📌 اینباندهای پیش‌فرض:\n"
+            elif source in ('order', 'category', 'parent_order'):
+                header = "✅ اینباندهای سفارش/دسته:\n"
+            elif source == 'admin_override':
+                header = "✏️ اینباندهای انتخاب شده (ویرایش ادمین):\n"
+            else:
+                header = "✅ اینباندهای انتخاب شده:\n"
+            return header + "".join(f"  • {name}\n" for name in resolved)
 
-    default_ids = configs_pool.get('default_inbound_ids', [])
+    if source in ('admin_override', 'category', 'order'):
+        return "⚠️ اینباندهای تعریف‌شده روی پنل یافت نشدند! لطفاً از «انتخاب اینباند» بررسی کنید."
+
+    default_ids = normalize_inbound_ids(configs_pool.get('default_inbound_ids', []))
     if default_ids:
         resolved_def = _format_list(default_ids)
         if resolved_def:
@@ -1897,18 +1918,21 @@ async def _build_inbound_summary(uid: int) -> str:
 
 @router.callback_query(F.data.startswith("approve_receipt_"))
 @admin_only
-async def approve_receipt(callback: CallbackQuery):
+async def approve_receipt(callback: CallbackQuery, oid_override: Optional[int] = None):
     """تایید رسید با امکان انتخاب اینباند - با تشخیص تمدید"""
     logger.critical(f"🔴 approve_receipt CALLED! data={callback.data}")
     
     
     admin_lang = get_user(callback.from_user.id).get('lang', 'fa')
 
-    try:
-        oid = int(callback.data.split("_")[2])
-    except (ValueError, IndexError):
-        await callback.answer(t('i18n_order_process_error', admin_lang), show_alert=True)
-        return
+    if oid_override is not None:
+        oid = int(oid_override)
+    else:
+        try:
+            oid = int(callback.data.split("_")[2])
+        except (ValueError, IndexError):
+            await callback.answer(t('i18n_order_process_error', admin_lang), show_alert=True)
+            return
     
     order = orders.get(str(oid))
     if not order:
@@ -1995,7 +2019,7 @@ async def approve_receipt(callback: CallbackQuery):
             )
             buttons = []
         else:
-            inbound_display_text = await _build_inbound_summary(uid)
+            inbound_display_text = await _build_inbound_summary(uid, order=order)
             inbound_section = (
                 f"<b>اینباندها:</b>\n{inbound_display_text}\n\n"
                 f"💡 برای تغییر اینباندها، روی دکمه «انتخاب اینباند» کلیک کنید."
@@ -2167,7 +2191,7 @@ async def approve_receipt(callback: CallbackQuery):
             )
             buttons = []
         else:
-            inbound_display_text = await _build_inbound_summary(uid)
+            inbound_display_text = await _build_inbound_summary(uid, order=order)
             inbound_section = (
                 f"<b>اینباندها:</b>\n{inbound_display_text}\n\n"
                 f"💡 برای تغییر اینباندها، روی دکمه «انتخاب اینباند» کلیک کنید."
@@ -2263,7 +2287,7 @@ async def approve_receipt(callback: CallbackQuery):
 @router.callback_query(F.data.startswith("select_user_inbound_"))
 @admin_only
 async def select_user_inbound(callback: CallbackQuery):
-    """انتخاب اینباند برای کاربر - با بارگذاری و فیلتر اینباندهای فعلی"""
+    """انتخاب اینباند برای کاربر - با بارگذاری و فیلتر اینباندهای فعلی سفارش"""
     
     parts = callback.data.split("_")
     try:
@@ -2273,38 +2297,23 @@ async def select_user_inbound(callback: CallbackQuery):
         await callback.answer(t('i18n_process_error', get_user(callback.from_user.id).get('lang', 'fa')), show_alert=True)
         return
     
-    # ✅ اولویت اول: اینباندهای سفارش
-    current_inbounds = []
     order = orders.get(str(oid))
-    if order:
-        order_inbounds = order.get('inbound_id', [])
-        if isinstance(order_inbounds, list):
-            current_inbounds = [ib for ib in order_inbounds if ib]
-        elif order_inbounds:
-            current_inbounds = [order_inbounds]
-    
-    # ✅ اولویت دوم: انتخاب کاربر
-    if not current_inbounds:
-        user_inbounds = get_user_inbound(uid)
-        if isinstance(user_inbounds, list):
-            current_inbounds = user_inbounds.copy()
-        elif user_inbounds:
-            current_inbounds = [user_inbounds]
-    
-    # ✅ فیلتر نامعتبرها
-    current_inbounds = await filter_valid_inbounds(current_inbounds)
-    
-    # ✅ اگه بعد از فیلتر خالی شد، پیش‌فرض بذار
-    if not current_inbounds:
-        default_ids = configs_pool.get('default_inbound_ids', [])
-        if default_ids:
-            current_inbounds = await filter_valid_inbounds(default_ids)
-    
+    current_inbounds, source = resolve_order_inbounds(order)
+    if source == 'none' and not order:
+        current_inbounds = normalize_inbound_ids(get_user_inbound(uid))
+
+    if source != 'admin_override':
+        current_inbounds = normalize_inbound_ids(await filter_valid_inbounds(current_inbounds))
+        if not current_inbounds and source not in ('category', 'order'):
+            default_ids = configs_pool.get('default_inbound_ids', [])
+            if default_ids:
+                current_inbounds = normalize_inbound_ids(await filter_valid_inbounds(default_ids))
+
     # ✅ حالا بریز توی TEMP
     temp_key = f"{uid}_{oid}"
-    TEMP_INBOUND_SELECTION[temp_key] = current_inbounds
+    TEMP_INBOUND_SELECTION[temp_key] = list(current_inbounds)
     
-    logger.info(f"📡 [select_user_inbound] filtered inbounds for user {uid} order #{oid}: {current_inbounds}")
+    logger.info(f"📡 [select_user_inbound] filtered inbounds (source={source}) for user {uid} order #{oid}: {current_inbounds}")
     
     await show_inbound_selection(callback.message, uid, oid, callback.from_user.id)
     
@@ -2325,9 +2334,11 @@ async def set_user_inbound_default(callback: CallbackQuery):
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     
-    default_ids = configs_pool.get('default_inbound_ids', [])
+    default_ids = normalize_inbound_ids(configs_pool.get('default_inbound_ids', []))
     if default_ids:
+        update_order(oid, inbound_id=list(default_ids), inbound_override=True)
         save_user_inbound_selection(uid, default_ids)
+        TEMP_INBOUND_SELECTION[f"{uid}_{oid}"] = list(default_ids)
         await callback.answer(
             t('default_inbounds_selected_10c39e7354', lang),
             show_alert=True
@@ -2412,8 +2423,10 @@ async def set_user_inbound(callback: CallbackQuery):
             return
         
         lang = get_user(callback.from_user.id).get('lang', 'fa')
-        default_ids = configs_pool.get('default_inbound_ids', [])
+        default_ids = normalize_inbound_ids(configs_pool.get('default_inbound_ids', []))
         if default_ids:
+            update_order(oid, inbound_id=list(default_ids), inbound_override=True)
+            TEMP_INBOUND_SELECTION[f"{uid}_{oid}"] = list(default_ids)
             save_user_inbound_selection(uid, default_ids)
             await callback.answer(
                 t('default_inbounds_selected_bbb80d74cc', lang),
@@ -2424,7 +2437,7 @@ async def set_user_inbound(callback: CallbackQuery):
                 t('no_default_inbounds_set_ae9b684ee5', lang),
                 show_alert=True
             )
-        await approve_receipt(callback)
+        await approve_receipt(callback, oid_override=oid)
         return
     
     try:
@@ -2436,19 +2449,21 @@ async def set_user_inbound(callback: CallbackQuery):
         return
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
+    update_order(oid, inbound_id=[inbound_id], inbound_override=True)
+    TEMP_INBOUND_SELECTION[f"{uid}_{oid}"] = [inbound_id]
     save_user_inbound_selection(uid, [inbound_id])
     
     await callback.answer(
         t('inbound_selected_2bd78065da', lang),
         show_alert=True
     )
-    await approve_receipt(callback)
+    await approve_receipt(callback, oid_override=oid)
     
     
 @router.callback_query(F.data.startswith("remove_user_inbound_"))
 @admin_only
 async def remove_user_inbound(callback: CallbackQuery):
-    """حذف یک اینباند از لیست کاربر"""
+    """حذف یک اینباند از لیست سفارش و کاربر"""
     
     parts = callback.data.split("_")
     try:
@@ -2460,24 +2475,15 @@ async def remove_user_inbound(callback: CallbackQuery):
         return
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
-    current_inbounds = get_user_inbound(uid)
-    if isinstance(current_inbounds, list):
-        current_list = current_inbounds.copy()
-    elif current_inbounds:
-        current_list = [current_inbounds]
-    else:
-        current_list = []
+    order = orders.get(str(oid))
+    current_list, _ = resolve_order_inbounds(order)
+    if not current_list and not order:
+        current_list = normalize_inbound_ids(get_user_inbound(uid))
     if inbound_id in current_list:
-        current_list.remove(inbound_id)
-        
-        if current_list:
-            save_user_inbound_selection(uid, current_list)
-        else:
-            default_ids = configs_pool.get('default_inbound_ids', [])
-            if default_ids:
-                save_user_inbound_selection(uid, default_ids)
-            else:
-                save_user_inbound_selection(uid, None)
+        current_list = [ib for ib in current_list if ib != inbound_id]
+        update_order(oid, inbound_id=list(current_list), inbound_override=True)
+        TEMP_INBOUND_SELECTION[f"{uid}_{oid}"] = list(current_list)
+        save_user_inbound_selection(uid, current_list if current_list else None)
         
         await callback.answer(
             t('inbound_removed_050fe3370e', lang),
@@ -2488,7 +2494,7 @@ async def remove_user_inbound(callback: CallbackQuery):
             t('inbound_not_in_list_314a8d3d74', lang),
             show_alert=True
         )
-    await approve_receipt(callback)
+    await approve_receipt(callback, oid_override=oid)
     
     
 @router.callback_query(F.data.startswith("select_multiple_inbounds_"))
@@ -2512,25 +2518,21 @@ async def select_multiple_inbounds(callback: CallbackQuery):
         await callback.answer(t('i18n_no_active_inbounds', lang), show_alert=True)
         return
     
-    # ✅ اینباندهای فعلی
-    current_inbounds = get_user_inbound(uid)
-    if isinstance(current_inbounds, list):
-        current_list = current_inbounds.copy()
-    elif current_inbounds:
-        current_list = [current_inbounds]
-    else:
-        current_list = []
-    
-    # ✅ فیلتر نامعتبرها
-    current_list = await filter_valid_inbounds(current_list)
+    # ✅ اینباندهای فعلی سفارش/کاربر
+    order = orders.get(str(oid))
+    current_list, src = resolve_order_inbounds(order)
+    if not current_list and not order:
+        current_list = normalize_inbound_ids(get_user_inbound(uid))
+    if src != 'admin_override':
+        current_list = normalize_inbound_ids(await filter_valid_inbounds(current_list))
     
     inbound_names = {}
     for ib in active_inbounds:
-        inbound_id = ib.get('id')
-        remark = ib.get('remark', f'ID:{inbound_id}')
+        ib_id_val = int(ib.get('id'))
+        remark = ib.get('remark', f'ID:{ib_id_val}')
         protocol = ib.get('protocol', '').upper()
         port = ib.get('port', '')
-        inbound_names[inbound_id] = f"{remark} - {protocol}:{port}"
+        inbound_names[ib_id_val] = f"{remark} - {protocol}:{port}"
     
     current_names = [inbound_names.get(ib_id, f"ID: {ib_id}") for ib_id in current_list]
     
@@ -2538,15 +2540,15 @@ async def select_multiple_inbounds(callback: CallbackQuery):
     
     buttons = []
     for inbound in active_inbounds:
-        inbound_id = inbound.get('id')
-        ib_name = inbound_names.get(inbound_id, f"ID: {inbound_id}")
+        ib_id_val = int(inbound.get('id'))
+        ib_name = inbound_names.get(ib_id_val, f"ID: {ib_id_val}")
         
-        is_selected = inbound_id in current_list
+        is_selected = ib_id_val in current_list
         label = f"{'✅' if is_selected else '⬜'} {ib_name}"
         
         buttons.append([InlineKeyboardButton(
             text=label[:55],
-            callback_data=f"toggle_user_inbound_{uid}_{inbound_id}_{oid}",
+            callback_data=f"toggle_user_inbound_{uid}_{ib_id_val}_{oid}",
             style="primary" if is_selected else None
         )])
     
@@ -2593,24 +2595,23 @@ async def toggle_user_inbound(callback: CallbackQuery):
     except (ValueError, IndexError):
         await callback.answer(t('i18n_process_error', get_user(callback.from_user.id).get('lang', 'fa')), show_alert=True)
         return
-    current_inbounds = get_user_inbound(uid)
-    if isinstance(current_inbounds, list):
-        current_list = current_inbounds.copy()
-    elif current_inbounds:
-        current_list = [current_inbounds]
-    else:
-        current_list = []
+    order = orders.get(str(oid))
+    current_list, _ = resolve_order_inbounds(order)
+    if not current_list and not order:
+        current_list = normalize_inbound_ids(get_user_inbound(uid))
     if inbound_id in current_list:
-        current_list.remove(inbound_id)
+        current_list = [ib for ib in current_list if ib != inbound_id]
         await callback.answer(t('i18n_cancelled_one', get_user(callback.from_user.id).get('lang', 'fa')))
     else:
         current_list.append(inbound_id)
         await callback.answer("✅ انتخاب شد" if get_user(callback.from_user.id).get('lang', 'fa') == "fa" else "✅ Selected")
+    update_order(oid, inbound_id=list(current_list), inbound_override=True)
+    TEMP_INBOUND_SELECTION[f"{uid}_{oid}"] = list(current_list)
     if current_list:
         save_user_inbound_selection(uid, current_list)
     else:
         save_user_inbound_selection(uid, None)
-    await show_inbound_selection(callback.message, uid, oid, callback.from_user.id)
+    await show_inbound_selection(callback.message, uid, oid, callback.from_user.id, update_existing=True)
     
     
       
@@ -2628,31 +2629,30 @@ async def show_inbound_selection(message: types.Message, uid: int, oid: int, adm
         return
     
     # ✅ لیست اعتبارسنجی اینباندهای فعال
-    valid_ids = {ib.get('id') for ib in active_inbounds}
+    valid_ids = {int(ib.get('id')) for ib in active_inbounds if ib.get('id') is not None}
     
     temp_key = f"{uid}_{oid}"
     if temp_key in TEMP_INBOUND_SELECTION:
-        current_list = TEMP_INBOUND_SELECTION[temp_key]
+        current_list = normalize_inbound_ids(TEMP_INBOUND_SELECTION[temp_key])
+        TEMP_INBOUND_SELECTION[temp_key] = list(current_list)
     else:
-        current_inbounds = get_user_inbound(uid)
-        if isinstance(current_inbounds, list):
-            current_list = current_inbounds.copy()
-        elif current_inbounds:
-            current_list = [current_inbounds]
-        else:
-            current_list = []
-        TEMP_INBOUND_SELECTION[temp_key] = current_list.copy()
+        order = orders.get(str(oid))
+        resolved_inbounds, _ = resolve_order_inbounds(order)
+        if not resolved_inbounds and not order:
+            resolved_inbounds = normalize_inbound_ids(get_user_inbound(uid))
+        current_list = list(resolved_inbounds)
+        TEMP_INBOUND_SELECTION[temp_key] = list(current_list)
     
     # ✅ فیلتر اینباندهای نامعتبر
     invalid_ids = [ib for ib in current_list if ib not in valid_ids]
     if invalid_ids:
         logger.warning(f"⚠️ [show_inbound_selection] Invalid inbounds removed: {invalid_ids}")
         current_list = [ib for ib in current_list if ib in valid_ids]
-        TEMP_INBOUND_SELECTION[temp_key] = current_list
+        TEMP_INBOUND_SELECTION[temp_key] = list(current_list)
     
     inbound_names = {}
     for ib in active_inbounds:
-        inbound_id = ib.get('id')
+        inbound_id = int(ib.get('id'))
         remark = ib.get('remark', f'ID:{inbound_id}')
         protocol = ib.get('protocol', '').upper()
         port = ib.get('port', '')
@@ -2662,7 +2662,7 @@ async def show_inbound_selection(message: types.Message, uid: int, oid: int, adm
     
     buttons = []
     for inbound in active_inbounds:
-        inbound_id = inbound.get('id')
+        inbound_id = int(inbound.get('id'))
         ib_name = inbound_names.get(inbound_id, f"ID: {inbound_id}")
         
         is_selected = inbound_id in current_list
@@ -2710,7 +2710,9 @@ async def show_inbound_selection(message: types.Message, uid: int, oid: int, adm
     keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
     
     try:
-        if update_existing:
+        if getattr(message, "photo", None) or not getattr(message, "text", None):
+            await message.answer(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+        elif update_existing:
             try:
                 await message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
             except Exception as e:
@@ -2743,9 +2745,9 @@ async def toggle_inbound(callback: CallbackQuery, callback_data: Optional[OrderI
     """تغییر وضعیت یک اینباند (به‌روزرسانی محلی)"""
     
     if callback_data:
-        uid = callback_data.uid
-        inbound_id = callback_data.inbound_id
-        oid = callback_data.oid
+        uid = int(callback_data.uid)
+        inbound_id = int(callback_data.inbound_id)
+        oid = int(callback_data.oid)
     else:
         parts = callback.data.split("_")
         try:
@@ -2757,17 +2759,15 @@ async def toggle_inbound(callback: CallbackQuery, callback_data: Optional[OrderI
             return
     temp_key = f"{uid}_{oid}"
     if temp_key not in TEMP_INBOUND_SELECTION:
-        current_inbounds = get_user_inbound(uid)
-        if isinstance(current_inbounds, list):
-            TEMP_INBOUND_SELECTION[temp_key] = current_inbounds.copy()
-        elif current_inbounds:
-            TEMP_INBOUND_SELECTION[temp_key] = [current_inbounds]
-        else:
-            TEMP_INBOUND_SELECTION[temp_key] = []
+        order = orders.get(str(oid))
+        resolved_inbounds, _ = resolve_order_inbounds(order)
+        if not resolved_inbounds and not order:
+            resolved_inbounds = normalize_inbound_ids(get_user_inbound(uid))
+        TEMP_INBOUND_SELECTION[temp_key] = list(resolved_inbounds)
     
-    current_list = TEMP_INBOUND_SELECTION[temp_key]
+    current_list = normalize_inbound_ids(TEMP_INBOUND_SELECTION[temp_key])
     if inbound_id in current_list:
-        current_list.remove(inbound_id)
+        current_list = [ib for ib in current_list if ib != inbound_id]
         await callback.answer("❌ لغو شد", show_alert=False)
     else:
         current_list.append(inbound_id)
@@ -2784,8 +2784,8 @@ async def default_inbounds(callback: CallbackQuery, callback_data: Optional[Orde
     """انتخاب اینباندهای پیش‌فرض"""
     
     if callback_data:
-        uid = callback_data.uid
-        oid = callback_data.oid
+        uid = int(callback_data.uid)
+        oid = int(callback_data.oid)
     else:
         parts = callback.data.split("_")
         try:
@@ -2795,10 +2795,10 @@ async def default_inbounds(callback: CallbackQuery, callback_data: Optional[Orde
             await callback.answer(t('i18n_process_error', get_user(callback.from_user.id).get('lang', 'fa')), show_alert=True)
             return
     
-    default_ids = configs_pool.get('default_inbound_ids', [])
+    default_ids = normalize_inbound_ids(configs_pool.get('default_inbound_ids', []))
     if default_ids:
         temp_key = f"{uid}_{oid}"
-        TEMP_INBOUND_SELECTION[temp_key] = default_ids.copy()
+        TEMP_INBOUND_SELECTION[temp_key] = list(default_ids)
         await callback.answer(f"✅ {len(default_ids)} اینباند پیش‌فرض انتخاب شد", show_alert=True)
     else:
         await callback.answer("❌ هیچ اینباند پیش‌فرضی تنظیم نشده است", show_alert=True)
@@ -3015,7 +3015,12 @@ async def save_inbounds(callback: CallbackQuery, callback_data: Optional[OrderIn
             return
     
     temp_key = f"{uid}_{oid}"
-    current_list = TEMP_INBOUND_SELECTION.get(temp_key, [])
+    if temp_key in TEMP_INBOUND_SELECTION:
+        current_list = normalize_inbound_ids(TEMP_INBOUND_SELECTION[temp_key])
+    else:
+        current_list, _ = resolve_order_inbounds(orders.get(str(oid)))
+
+    update_order(oid, inbound_id=current_list, inbound_override=True)
     if current_list:
         save_user_inbound_selection(uid, current_list)
     else:
@@ -3106,6 +3111,8 @@ async def clear_user_inbounds(callback: CallbackQuery):
         return
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
+    TEMP_INBOUND_SELECTION[f"{uid}_{oid}"] = []
+    update_order(oid, inbound_id=[], inbound_override=True)
     save_user_inbound_selection(uid, None)
     
     await callback.answer(
@@ -3131,14 +3138,14 @@ async def save_user_inbounds(callback: CallbackQuery):
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     
-    current_inbounds = get_user_inbound(uid)
-    count = len(current_inbounds) if isinstance(current_inbounds, list) else (1 if current_inbounds else 0)
+    current_inbounds, _ = resolve_order_inbounds(orders.get(str(oid)))
+    count = len(current_inbounds)
     
     await callback.answer(
         t('inbounds_saved_ebb4cebe43', lang, fa_parts=lambda: (f'{count}',), en_parts=lambda: (f'{count}',)),
         show_alert=True
     )
-    await approve_receipt(callback)
+    await approve_receipt(callback, oid_override=oid)
 
 @router.callback_query(F.data.startswith("change_package_inbound_"))
 @admin_only
@@ -3235,7 +3242,8 @@ async def set_package_inbound(callback: CallbackQuery):
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     
     if inbound_value == 'default':
-        update_order(oid, inbound_id=None)
+        default_ids = normalize_inbound_ids(configs_pool.get('default_inbound_ids', []))
+        update_order(oid, inbound_id=default_ids if default_ids else None, inbound_override=bool(default_ids))
         await callback.answer(
             t('default_inbound_set_for_orde_a6f6cc13ac', lang, fa_parts=lambda: (f'{oid}',), en_parts=lambda: (f'{oid}',)),
             show_alert=True
@@ -3243,7 +3251,7 @@ async def set_package_inbound(callback: CallbackQuery):
     else:
         try:
             inbound_id = int(inbound_value)
-            update_order(oid, inbound_id=inbound_id)
+            update_order(oid, inbound_id=[inbound_id], inbound_override=True)
             await callback.answer(
                 t('inbound_set_for_order_f71086db79', lang, fa_parts=lambda: (f'{inbound_id}', f'{oid}'), en_parts=lambda: (f'{inbound_id}', f'{oid}')),
                 show_alert=True
@@ -3251,7 +3259,7 @@ async def set_package_inbound(callback: CallbackQuery):
         except ValueError:
             await callback.answer("❌ اینباند نامعتبر!", show_alert=True)
             return
-    await approve_receipt(callback)
+    await approve_receipt(callback, oid_override=oid)
     
     
 

@@ -54,6 +54,8 @@ from services.panel_api import (
     get_user_inbound,
     filter_valid_inbounds,
     get_client_inbounds,
+    normalize_inbound_ids,
+    resolve_order_inbounds,
 )
 from strings import t
 from utils.guards import admin_only
@@ -323,37 +325,10 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
     logger.info(f"💳 [confirm_approve_package] payment method: {payment_method} → {payment_type} ({payment_label})")
     
     # ============================================================
-    # ✅ جمع‌آوری selected_inbounds از اولویت‌های مختلف
+    # ✅ جمع‌آوری selected_inbounds با اولویت‌بندی صحیح (ویرایش ادمین → سفارش → دسته → والد → کاربر → پیش‌فرض)
     # ============================================================
-    selected_inbounds = get_user_inbound(uid)
-    
-    if not selected_inbounds:
-        selected_inbounds = order.get('inbound_id', [])
-        logger.info(f"📡 [confirm_approve_package] Inbounds from order: {selected_inbounds}")
-    else:
-        logger.info(f"📡 [confirm_approve_package] Selected inbounds from user_inbound_selection: {selected_inbounds}")
-    
-    if not selected_inbounds:
-        category_id = order.get('category_id')
-        if category_id:
-            for cat in READY_PACKAGES.get('categories', []):
-                if cat.get('id') == category_id:
-                    cat_inbound_ids = cat.get('inbound_ids', [])
-                    if cat_inbound_ids:
-                        selected_inbounds = cat_inbound_ids if isinstance(cat_inbound_ids, list) else [cat_inbound_ids]
-                    else:
-                        cat_inbound = cat.get('inbound_id')
-                        if cat_inbound:
-                            selected_inbounds = cat_inbound if isinstance(cat_inbound, list) else [cat_inbound]
-                    break
-    
-    if not selected_inbounds:
-        default_ids = configs_pool.get('default_inbound_ids', [])
-        if default_ids:
-            selected_inbounds = default_ids
-    
-    if not isinstance(selected_inbounds, list):
-        selected_inbounds = [selected_inbounds] if selected_inbounds else []
+    selected_inbounds, _inb_src = resolve_order_inbounds(order)
+    logger.info(f"📡 [confirm_approve_package] Resolved inbounds (source={_inb_src}): {selected_inbounds}")
 
     from services.wg_panel_service import is_wg_panel_order
     _pkg_parent = orders.get(str(order.get('parent_order_id'))) if order.get('parent_order_id') else None
@@ -361,13 +336,26 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
     if is_wg_order:
         selected_inbounds = []
     else:
+        if _inb_src == 'admin_override' and not selected_inbounds:
+            await callback.answer(
+                "❌ هیچ اینباندی برای این سفارش انتخاب نشده است! لطفاً ابتدا از «انتخاب اینباند» اینباندها را انتخاب کنید.",
+                show_alert=True
+            )
+            return
+
         # ✅ ✅ ✅ فیلتر اینباندهای نامعتبر
         selected_inbounds = await filter_valid_inbounds(selected_inbounds)
-        
+
         if not selected_inbounds:
+            if _inb_src in ('admin_override', 'category', 'order'):
+                await callback.answer(
+                    "❌ اینباندهای تعریف‌شده برای این سفارش/دسته روی پنل فعال نیستند! لطفاً از «انتخاب اینباند» بررسی کنید.",
+                    show_alert=True
+                )
+                return
             default_ids = configs_pool.get('default_inbound_ids', [])
             selected_inbounds = await filter_valid_inbounds(default_ids)
-            
+
             if not selected_inbounds:
                 await callback.answer(
                     "❌ هیچ اینباند معتبری یافت نشد! لطفاً ابتدا اینباندها را بررسی کنید.",
@@ -780,22 +768,25 @@ async def select_inbound_for_order(callback: CallbackQuery):
     uid = order['user_id']
     
     if inbound_value == "default":
-        default_id = configs_pool.get('default_inbound_id')
-        if default_id:
-            save_user_inbound_selection(uid, default_id)
-            await callback.answer(f"✅ اینباند پیش‌فرض ({default_id}) برای کاربر انتخاب شد", show_alert=True)
+        default_id = configs_pool.get('default_inbound_id') or configs_pool.get('default_inbound_ids', [])
+        norm_default = normalize_inbound_ids(default_id)
+        if norm_default:
+            update_order(oid, inbound_id=norm_default, inbound_override=True)
+            save_user_inbound_selection(uid, norm_default)
+            await callback.answer(f"✅ اینباند پیش‌فرض ({norm_default}) برای کاربر انتخاب شد", show_alert=True)
         else:
             await callback.answer("❌ اینباند پیش‌فرض تنظیم نشده است", show_alert=True)
             return
     else:
         try:
             inbound_id = int(inbound_value)
-            save_user_inbound_selection(uid, inbound_id)
+            update_order(oid, inbound_id=[inbound_id], inbound_override=True)
+            save_user_inbound_selection(uid, [inbound_id])
             await callback.answer(f"✅ اینباند {inbound_id} برای کاربر انتخاب شد", show_alert=True)
         except ValueError:
             await callback.answer("❌ اینباند نامعتبر", show_alert=True)
             return
-    await approve_receipt(callback)
+    await approve_receipt(callback, oid_override=oid)
 @router.callback_query(F.data.startswith("confirm_approve_"))
 @admin_only
 async def confirm_approve_with_inbound(callback: CallbackQuery):
@@ -847,31 +838,36 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
     user_name = html.escape(raw_name)   # برای پیام HTML
     lang = user_info.get('lang', 'fa')
     
-    await send_sticker(uid, 'order_approved', '✅')
-    
     logger.info(f"📝 final approval of order #{oid} - user: {uid} - {vol}GB/{days}days - amount: {price:,}tomans - renewal: {is_extend}")
     
     # ============================================================
-    # ✅ فیلتر اینباندها (قبل از هر کاری)
+    # ✅ فیلتر اینباندها (با اولویت سفارش/دسته/ویرایش ادمین قبل از کاربر و پیش‌فرض)
     # ============================================================
-    inbound_id = get_user_inbound(uid)
-    
-    if isinstance(inbound_id, list):
-        inbound_id = [ib for ib in inbound_id if ib]
-    elif inbound_id:
-        inbound_id = [inbound_id]
-    else:
-        inbound_id = []
-    
+    inbound_id, _inb_src = resolve_order_inbounds(order)
+    logger.info(f"📡 [confirm_approve_with_inbound] Resolved inbounds (source={_inb_src}): {inbound_id}")
+
     from services.wg_panel_service import is_wg_panel_order
     _inb_parent = orders.get(str(order.get('parent_order_id'))) if order.get('parent_order_id') else None
     is_wg_order = is_wg_panel_order(order) or is_wg_panel_order(_inb_parent)
     if is_wg_order:
         inbound_id = []
     else:
+        if _inb_src == 'admin_override' and not inbound_id:
+            await callback.answer(
+                "❌ هیچ اینباندی برای این سفارش انتخاب نشده است! لطفاً ابتدا از «انتخاب اینباند» اینباندها را انتخاب کنید.",
+                show_alert=True
+            )
+            return
+
         inbound_id = await filter_valid_inbounds(inbound_id)
         
         if not inbound_id:
+            if _inb_src in ('admin_override', 'category', 'order'):
+                await callback.answer(
+                    "❌ اینباندهای تعریف‌شده برای این سفارش/دسته روی پنل فعال نیستند! لطفاً از «انتخاب اینباند» بررسی کنید.",
+                    show_alert=True
+                )
+                return
             default_ids = configs_pool.get('default_inbound_ids', [])
             inbound_id = await filter_valid_inbounds(default_ids)
             
@@ -881,6 +877,8 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
                     show_alert=True
                 )
                 return
+
+    await send_sticker(uid, 'order_approved', '✅')
     
     logger.info(f"📡 [confirm_approve_with_inbound] final inbounds: {inbound_id}")
     
@@ -1364,13 +1362,18 @@ async def _approve_direct_impl(callback: CallbackQuery, order_id: int):
                 logger.error(f"❌ [approve_direct] WG peer create failed for #{order_id}: {wg_err}")
                 sub_link = None
         else:
-            sub_link = await xui_create_client_with_inbound(email, volume, days, user_name, user_id)
+            direct_inbounds, _ = resolve_order_inbounds(order)
+            sub_link = await xui_create_client_with_inbound(
+                email, volume, days, user_name, user_id,
+                direct_inbounds or None,
+                ip_limit=order.get('ip_limit', 0),
+            )
         
         if sub_link:
             if is_wg_direct:
                 update_order(order_id, payment_method='card')
             else:
-                update_order(order_id, config_link=sub_link, email=email, payment_method='card')
+                update_order(order_id, config_link=sub_link, email=email, payment_method='card', inbound_id=direct_inbounds or order.get('inbound_id'))
             lang = get_user(user_id).get('lang', 'fa')
             
             await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
@@ -2419,11 +2422,21 @@ async def _fulfill_vpn_order_impl(
         email = f"user{user_id}_{timestamp}"
 
     sub_link = order.get("config_link") or order.get("sub_link")
+    resolved_inbounds = None
     if not sub_link:
-        sub_link = await create_client_in_panel(user_id, email, volume, days, user_name)
+        resolved_inbounds, _ = resolve_order_inbounds(order)
+        resolved_inbounds = await filter_valid_inbounds(resolved_inbounds) if resolved_inbounds else []
+        sub_link = await xui_create_client_with_inbound(
+            email, volume, days, user_name, user_id,
+            resolved_inbounds or None,
+            ip_limit=order.get("ip_limit", 0),
+        )
 
     if sub_link:
-        update_order(order_id, config_link=sub_link, sub_link=sub_link, email=email)
+        update_fields = {"config_link": sub_link, "sub_link": sub_link, "email": email}
+        if resolved_inbounds:
+            update_fields["inbound_id"] = resolved_inbounds
+        update_order(order_id, **update_fields)
         await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
         try:
             await bot.send_message(

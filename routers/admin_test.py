@@ -2175,29 +2175,63 @@ async def admin_test_stats(callback: CallbackQuery):
         
 
 
-def save_user_inbound_selection(user_id: int, inbound: Union[int, List[int]]):
-    """ذخیره انتخاب اینباند کاربر (تک یا لیست)"""
-    USER_INBOUND_SELECTION[str(user_id)] = inbound
+def save_user_inbound_selection(user_id: int, inbound: Optional[Union[int, List[int]]]):
+    """ذخیره انتخاب اینباند کاربر (تک یا لیست) روی دیکشنری مشترک بدون تغییر رفرنس."""
+    key = str(user_id)
+    if inbound is None:
+        USER_INBOUND_SELECTION.pop(key, None)
+        stored_value = None
+    elif isinstance(inbound, list):
+        normalized = []
+        for item in inbound:
+            try:
+                val = int(item)
+                if val > 0 and val not in normalized:
+                    normalized.append(val)
+            except (TypeError, ValueError):
+                continue
+        if normalized:
+            USER_INBOUND_SELECTION[key] = normalized
+            stored_value = normalized
+        else:
+            USER_INBOUND_SELECTION.pop(key, None)
+            stored_value = None
+    else:
+        try:
+            val = int(inbound)
+        except (TypeError, ValueError):
+            val = 0
+        if val > 0:
+            USER_INBOUND_SELECTION[key] = val
+            stored_value = val
+        else:
+            USER_INBOUND_SELECTION.pop(key, None)
+            stored_value = None
     try:
         inbound_file = os.path.join(DATA_DIR, "user_inbounds.json")
         with open(inbound_file, 'w', encoding='utf-8') as f:
             json.dump(USER_INBOUND_SELECTION, f, ensure_ascii=False, indent=2)
-        logger.info(f"✅ selected inbound for user {user_id} saved: {inbound}")
+        logger.info(f"✅ selected inbound for user {user_id} saved: {stored_value}")
     except Exception as e:
         logger.error(f"❌ Error saving inbound selection: {e}")
 
 def load_user_inbound_selections():
-    """بارگذاری انتخاب‌های اینباند کاربران"""
-    global USER_INBOUND_SELECTION
+    """بارگذاری انتخاب‌های اینباند کاربران بدون گسستن رفرنس دیکشنری مشترک."""
     try:
         inbound_file = os.path.join(DATA_DIR, "user_inbounds.json")
         if os.path.exists(inbound_file):
             with open(inbound_file, 'r', encoding='utf-8') as f:
-                USER_INBOUND_SELECTION = json.load(f)
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                USER_INBOUND_SELECTION.clear()
+                for uid_key, val in loaded.items():
+                    if val is None or val == []:
+                        continue
+                    USER_INBOUND_SELECTION[str(uid_key)] = val
             logger.info(f"✅ User inbound selections loaded: {len(USER_INBOUND_SELECTION)} user")
     except Exception as e:
         logger.error(f"Error loading inbound selections: {e}")
-        USER_INBOUND_SELECTION = {}
+        USER_INBOUND_SELECTION.clear()
 
 
 
