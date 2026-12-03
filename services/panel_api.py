@@ -68,6 +68,7 @@ COOKIE_TIME: float = 0.0
 
 SENAI_CSRF: Optional[str] = None
 CSRF_TIME: float = 0.0
+_CSRF_SUPPORTED: Optional[bool] = None  # None=unknown, True=panel uses CSRF, False=legacy panel without CSRF
 
 INBOUND_CACHE: Dict[str, Any] = {
     "data": [],
@@ -168,10 +169,45 @@ async def ensure_sub_base_url() -> str:
     return get_sub_base_url()
 
 
+def _panel_url_base() -> str:
+    """دریافت آدرس پایه پنل سنایی بدون اسلش انتهایی."""
+    return str(SENAI_PANEL_URL or "").strip().rstrip("/")
+
+
+def _get_api_token() -> str:
+    """دریافت توکن اختیاری API برای پنل‌های 3X-UI v3.x/3.12 در صورت تنظیم."""
+    try:
+        import config as _app_config
+        return str(getattr(_app_config, "SENAI_API_TOKEN", "") or "").strip()
+    except Exception:
+        return ""
+
+
 def _get_base_url() -> URL:
-    """دریافت Base URL بدون path"""
-    panel_url = URL(SENAI_PANEL_URL)
-    return URL(f"{panel_url.scheme}://{panel_url.host}:{panel_url.port}")
+    """دریافت Origin دقیق پنل (بدون حذف/افزودن پورت پیش‌فرض 80/443 در Origin)."""
+    panel_base = _panel_url_base()
+    panel_url = URL(panel_base)
+    try:
+        return panel_url.origin()
+    except Exception:
+        port_part = f":{panel_url.port}" if panel_url.port else ""
+        return URL(f"{panel_url.scheme}://{panel_url.host}{port_part}")
+
+
+def _extract_csrf_from_text(body: str) -> Optional[str]:
+    """استخراج توکن CSRF از تگ meta یا اسکریپت HTML در نسخه‌های مختلف 3X-UI."""
+    if not body:
+        return None
+    patterns = (
+        r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']csrf-token["\']',
+        r'(?:csrf[_-]?token|X-CSRF-Token)["\']?\s*[:=]\s*["\']([^"\']+)["\']',
+    )
+    for pattern in patterns:
+        match = re.search(pattern, body, re.I)
+        if match and match.group(1).strip():
+            return match.group(1).strip()
+    return None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -229,7 +265,7 @@ async def close_http_session():
     """بستن سشن هنگام خاموش شدن بات"""
     global HTTP_SESSION, CONNECTOR
     global SENAI_COOKIE, COOKIE_TIME
-    global SENAI_CSRF, CSRF_TIME
+    global SENAI_CSRF, CSRF_TIME, _CSRF_SUPPORTED
     global INBOUND_CACHE
     global PANEL_SUB_PATH, PANEL_SUB_URI, PANEL_COMPUTED_SUB_BASE_URL
 
@@ -244,6 +280,7 @@ async def close_http_session():
 
     SENAI_CSRF = None
     CSRF_TIME = 0.0
+    _CSRF_SUPPORTED = None
 
     PANEL_SUB_PATH = None
     PANEL_SUB_URI = None
@@ -256,7 +293,22 @@ async def close_http_session():
     }
 
 
-def _get_cookie_from_session() -> Optional[str]:
+def _clear_auth_cookies(session) -> None:
+    """پاکسازی امن کوکی‌های نشست سنایی پیش یا پس از لاگین ناموفق."""
+    if session is None or getattr(session, "cookie_jar", None) is None:
+        return
+    try:
+        session.cookie_jar.clear(lambda cookie: cookie.key in ("3x-ui", "session"))
+    except TypeError:
+        try:
+            session.cookie_jar.clear()
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def _get_cookie_from_session(allow_any_cookie: bool = False) -> Optional[str]:
     """استخراج کوکی از CookieJar خود Session - منبع اصلی"""
     if HTTP_SESSION is None or HTTP_SESSION.closed:
         return None
@@ -269,21 +321,30 @@ def _get_cookie_from_session() -> Optional[str]:
         if cookie and cookie.value:
             return cookie.value
 
+    if allow_any_cookie:
+        for cookie in jar.values():
+            if getattr(cookie, "value", None):
+                return cookie.value
+
     return None
 
+
 def _build_panel_headers(extra_headers: Optional[Dict[str, str]] = None, include_csrf: bool = False) -> Dict[str, str]:
-    """ساخت هدرهای استاندارد با پشتیبانی از Origin/Referer برای عبور از CSRF در سنایی 3.12"""
-    base_url = str(_get_base_url()).rstrip("/")
-    panel_url = (SENAI_PANEL_URL or base_url).rstrip("/")
+    """ساخت هدرهای استاندارد سازگار با سنایی 3.12 و نسخه‌های قبلی (Origin/Referer/CSRF/Bearer)"""
+    origin_str = str(_get_base_url()).rstrip("/")
+    panel_url = _panel_url_base() or origin_str
 
     headers: Dict[str, str] = {
         "Accept": "application/json, text/plain, */*",
         "X-Requested-With": "XMLHttpRequest",
-        "Origin": base_url,
+        "Origin": origin_str,
         "Referer": f"{panel_url}/",
     }
 
-    if include_csrf and SENAI_CSRF:
+    api_token = _get_api_token()
+    if api_token:
+        headers["Authorization"] = f"Bearer {api_token}"
+    elif include_csrf and SENAI_CSRF:
         headers["X-CSRF-Token"] = SENAI_CSRF
 
     if extra_headers:
@@ -291,102 +352,199 @@ def _build_panel_headers(extra_headers: Optional[Dict[str, str]] = None, include
 
     return headers
 
-async def _do_login() -> Optional[str]:
-    """عملیات واقعی لاگین (داخل Lock صدا زده شود)"""
-    global SENAI_COOKIE, COOKIE_TIME, SENAI_CSRF, CSRF_TIME
 
+def _is_login_response_success(status: int, headers: Any, resp_text: str) -> bool:
+    if status == 302:
+        location = urlparse(headers.get("Location", "")).path.rstrip("/")
+        return bool(location) and not location.endswith("/login")
+    if status == 200:
+        try:
+            parsed = json.loads(resp_text)
+            if isinstance(parsed, dict):
+                return bool(parsed.get("success"))
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            pass
+        return bool(re.search(r'"success"\s*:\s*true', resp_text, re.I))
+    return False
+
+
+def _should_retry_legacy_form_login(status: int, resp_text: str) -> bool:
+    """تشخیص خطای عدم پذیرش JSON در نسخه‌های قدیمی‌تر بدون تحریک لیمیتر پسورد اشتباه در 3.12."""
+    if status in (400, 415, 422):
+        return True
+    if status == 200:
+        lower = (resp_text or "").lower()
+        auth_fail_markers = (
+            "incorrect", "invalid username", "invalid password", "wrong",
+            "password", "rate", "limit", "too many", "blocked", "2fa", "totp",
+        )
+        if any(marker in lower for marker in auth_fail_markers):
+            return False
+        if "json" in lower or "form" in lower or "bind" in lower or "eof" in lower:
+            return True
+    return False
+
+
+async def _fetch_csrf_from_login_page(session, panel_url: str, base_headers: Dict[str, str]) -> Optional[str]:
+    global SENAI_CSRF, CSRF_TIME, _CSRF_SUPPORTED
     try:
-        session = await _ensure_session()
-        session.cookie_jar.clear(lambda cookie: cookie.key in ("3x-ui", "session"))
-        SENAI_COOKIE = None
-        COOKIE_TIME = 0.0
-        SENAI_CSRF = None
-        CSRF_TIME = 0.0
-        base_headers = _build_panel_headers(include_csrf=False)
-
-        # 1. دریافت توکن CSRF و کوکی‌های اولیه
         async with session.get(
-            f"{SENAI_PANEL_URL}/csrf-token",
-            headers=base_headers,
-            timeout=LOGIN_TIMEOUT,
-        ) as resp:
-            if resp.status == 200:
-                try:
-                    data = await resp.json(content_type=None)
-                    if data.get("success") and data.get("obj"):
-                        SENAI_CSRF = str(data.get("obj"))
-                        CSRF_TIME = time.time()
-                except Exception:
-                    pass
-
-        # در صورت نیاز، یک GET هم به صفحه لاگین بزنید تا کوکی‌های سشن/CSRF در jar ثبت شوند
-        async with session.get(
-            f"{SENAI_PANEL_URL}/login",
+            f"{panel_url}/login",
             headers=base_headers,
             allow_redirects=True,
             timeout=LOGIN_TIMEOUT,
         ) as login_page_resp:
-            if not SENAI_CSRF:
-                text = await login_page_resp.text()
-                match = re.search(r'(?:csrf[_-]?token|X-CSRF-Token)["\']?\s*[:=]\s*["\']([^"\']+)["\']', text, re.I)
-                if match:
-                    SENAI_CSRF = match.group(1)
+            hdr_token = (
+                login_page_resp.headers.get("X-CSRF-Token")
+                or login_page_resp.headers.get("x-csrf-token")
+            )
+            if hdr_token and hdr_token.strip():
+                SENAI_CSRF = hdr_token.strip()
+                CSRF_TIME = time.time()
+                _CSRF_SUPPORTED = True
+                return SENAI_CSRF
+            text = await login_page_resp.text()
+            extracted = _extract_csrf_from_text(text)
+            if extracted:
+                SENAI_CSRF = extracted
+                CSRF_TIME = time.time()
+                _CSRF_SUPPORTED = True
+                return SENAI_CSRF
+    except Exception:
+        pass
+    return None
+
+
+async def _do_login() -> Optional[str]:
+    """عملیات واقعی لاگین سازگار با سنایی 3.12 (JSON + نشست تازه + CSRF جدید) و نسخه‌های قبلی."""
+    global SENAI_COOKIE, COOKIE_TIME, SENAI_CSRF, CSRF_TIME, _CSRF_SUPPORTED
+
+    api_token = _get_api_token()
+    if api_token:
+        SENAI_COOKIE = "api_token"
+        COOKIE_TIME = time.time()
+        return SENAI_COOKIE
+
+    panel_url = _panel_url_base()
+    if not panel_url:
+        logger.error("SENAI_PANEL_URL is empty; login aborted")
+        return None
+
+    username = str(SENAI_PANEL_USERNAME or "")
+    if len(username.encode("utf-8")) > 256:
+        logger.error("SENAI_PANEL_USERNAME exceeds 256-byte limit enforced by Sanaei 3.12+")
+
+    try:
+        session = await _ensure_session()
+        _clear_auth_cookies(session)
+        SENAI_COOKIE = None
+        COOKIE_TIME = 0.0
+        SENAI_CSRF = None
+        CSRF_TIME = 0.0
+        _CSRF_SUPPORTED = None
+        base_headers = _build_panel_headers(include_csrf=False)
+
+        # 1. دریافت توکن CSRF و کوکی‌های پیش‌لاگین (در نسخه‌های قدیمی بدون CSRF بدون خطا رد می‌شود)
+        try:
+            async with session.get(
+                f"{panel_url}/csrf-token",
+                headers=base_headers,
+                timeout=LOGIN_TIMEOUT,
+            ) as resp:
+                hdr_token = resp.headers.get("X-CSRF-Token") or resp.headers.get("x-csrf-token")
+                if hdr_token and hdr_token.strip():
+                    SENAI_CSRF = hdr_token.strip()
                     CSRF_TIME = time.time()
-
-        login_headers = _build_panel_headers(
-            extra_headers={
-                "Content-Type": "application/json",
-                "Referer": f"{SENAI_PANEL_URL}/login",
-            },
-            include_csrf=True,
-        )
-
-        # 2. ارسال درخواست لاگین با همان Session و CookieJar
-        async with session.post(
-            f"{SENAI_PANEL_URL}/login",
-            json={
-                "username": SENAI_PANEL_USERNAME,
-                "password": SENAI_PANEL_PASSWORD,
-            },
-            headers=login_headers,
-            allow_redirects=False,
-            timeout=LOGIN_TIMEOUT,
-        ) as resp:
-            resp_text = await resp.text()
-            location = urlparse(resp.headers.get("Location", "")).path.rstrip("/")
-            login_succeeded = resp.status == 302 and bool(location) and not location.endswith("/login")
-            if resp.status == 200:
-                try:
-                    login_succeeded = bool(json.loads(resp_text).get("success"))
-                except (json.JSONDecodeError, AttributeError):
-                    login_succeeded = False
-
-            if login_succeeded:
-                cookie = _get_cookie_from_session()
-                if not cookie:
-                    for name in ("3x-ui", "session"):
-                        response_cookie = resp.cookies.get(name)
-                        if response_cookie and response_cookie.value:
-                            cookie = response_cookie.value
-                            break
-
-                if cookie:
-                    SENAI_COOKIE = cookie
-                    COOKIE_TIME = time.time()
-                    SENAI_CSRF = None
-                    CSRF_TIME = 0.0
+                    _CSRF_SUPPORTED = True
+                elif resp.status == 200:
                     try:
-                        await xui_get_csrf_token(session)
-                    except Exception as e:
-                        logger.warning(f"Could not refresh CSRF token after login: {e}")
-                    logger.debug("Login successful")
-                    return SENAI_COOKIE
+                        data = await resp.json(content_type=None)
+                        tok = (
+                            data.get("obj") or data.get("token") or data.get("csrfToken")
+                            if isinstance(data, dict) and data.get("success")
+                            else None
+                        )
+                        if tok:
+                            SENAI_CSRF = str(tok).strip()
+                            CSRF_TIME = time.time()
+                            _CSRF_SUPPORTED = True
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
-                logger.error(f"Cookie not found after login (status={resp.status}, body={resp_text[:200]})")
+        if not SENAI_CSRF or not _get_cookie_from_session(allow_any_cookie=True):
+            await _fetch_csrf_from_login_page(session, panel_url, base_headers)
+
+        creds = {"username": username, "password": SENAI_PANEL_PASSWORD}
+
+        # 2. ارسال درخواست لاگین با JSON (استاندارد 3.12) و فال‌بک کنترل‌شده به فرم/CSRF
+        async def _post_login_full(use_json: bool):
+            login_headers = _build_panel_headers(
+                extra_headers={
+                    "Content-Type": "application/json" if use_json else "application/x-www-form-urlencoded",
+                    "Referer": f"{panel_url}/login",
+                },
+                include_csrf=True,
+            )
+            post_kwargs: Dict[str, Any] = {
+                "headers": login_headers,
+                "allow_redirects": False,
+                "timeout": LOGIN_TIMEOUT,
+            }
+            if use_json:
+                post_kwargs["json"] = creds
             else:
-                logger.error(f"Login failed with status={resp.status}, body={resp_text[:200]}")
+                post_kwargs["data"] = creds
+            async with session.post(f"{panel_url}/login", **post_kwargs) as resp:
+                return resp.status, resp.headers, await resp.text(), resp.cookies
 
-            return None
+        status, resp_headers, resp_text, resp_cookies = await _post_login_full(use_json=True)
+        if status == 403:
+            # رفرش توکن CSRF پیش از لاگین در صورت تغییر/انقضا و تلاش مجدد یکباره
+            SENAI_CSRF = None
+            CSRF_TIME = 0.0
+            await _fetch_csrf_from_login_page(session, panel_url, base_headers)
+            status, resp_headers, resp_text, resp_cookies = await _post_login_full(use_json=True)
+
+        login_succeeded = _is_login_response_success(status, resp_headers, resp_text)
+        if not login_succeeded and _should_retry_legacy_form_login(status, resp_text):
+            logger.debug("Retrying login with legacy application/x-www-form-urlencoded payload")
+            status, resp_headers, resp_text, resp_cookies = await _post_login_full(use_json=False)
+            login_succeeded = _is_login_response_success(status, resp_headers, resp_text)
+
+        if login_succeeded:
+            cookie = _get_cookie_from_session(allow_any_cookie=True)
+            if not cookie:
+                for name in ("3x-ui", "session"):
+                    response_cookie = resp_cookies.get(name) if resp_cookies else None
+                    if response_cookie and getattr(response_cookie, "value", None):
+                        cookie = response_cookie.value
+                        break
+            if not cookie and resp_cookies:
+                for rc in resp_cookies.values():
+                    if getattr(rc, "value", None):
+                        cookie = rc.value
+                        break
+            if not cookie:
+                cookie = "session_active"
+
+            SENAI_COOKIE = cookie
+            COOKIE_TIME = time.time()
+            # در سنایی 3.12 بعد از لاگین نشست جدید ساخته شده و CSRF قبلی نامعتبر می‌شود
+            SENAI_CSRF = None
+            CSRF_TIME = 0.0
+            _CSRF_SUPPORTED = None
+            try:
+                await xui_get_csrf_token(session, force_refresh=True)
+            except Exception as e:
+                logger.warning(f"Could not refresh CSRF token after login: {e}")
+            logger.debug("Login successful")
+            return SENAI_COOKIE
+
+        logger.error(f"Login failed with status={status}, body={resp_text[:200]}")
+        _clear_auth_cookies(session)
+        return None
 
     except Exception as e:
         logger.error(f"Error logging in: {e}", exc_info=True)
@@ -394,82 +552,151 @@ async def _do_login() -> Optional[str]:
 
 
 async def xui_login() -> Optional[str]:
-    """ورود به پنل 3X-UI"""
+    """ورود به پنل 3X-UI (بدون پذیرش کوکی پیش‌لاگین نامعتبر)."""
     global SENAI_COOKIE, COOKIE_TIME
 
     if not SENAI_PANEL_ENABLED:
         return None
 
+    api_token = _get_api_token()
+    if api_token:
+        SENAI_COOKIE = "api_token"
+        COOKIE_TIME = time.time()
+        return SENAI_COOKIE
+
     current_time = time.time()
-    cookie = _get_cookie_from_session()
-    if cookie:
-        SENAI_COOKIE = cookie
-        COOKIE_TIME = current_time
-        return cookie
     if SENAI_COOKIE and (current_time - COOKIE_TIME) < COOKIE_TTL:
+        jar_cookie = _get_cookie_from_session()
+        if jar_cookie:
+            SENAI_COOKIE = jar_cookie
         return SENAI_COOKIE
 
     async with LOGIN_LOCK:
         current_time = time.time()
         if SENAI_COOKIE and (current_time - COOKIE_TIME) < COOKIE_TTL:
+            jar_cookie = _get_cookie_from_session()
+            if jar_cookie:
+                SENAI_COOKIE = jar_cookie
             return SENAI_COOKIE
-
-        cookie = _get_cookie_from_session()
-        if cookie:
-            SENAI_COOKIE = cookie
-            COOKIE_TIME = current_time
-            return cookie
 
         return await _do_login()
 
 
-async def xui_get_csrf_token(session=None) -> Optional[str]:
-    """دریافت CSRF token با TTL"""
-    global SENAI_CSRF, CSRF_TIME
+async def xui_get_csrf_token(session=None, force_refresh: bool = False) -> Optional[str]:
+    """دریافت CSRF token با TTL و پشتیبانی از نسخه‌های قدیمی فاقد CSRF."""
+    global SENAI_CSRF, CSRF_TIME, _CSRF_SUPPORTED
+
+    if _get_api_token():
+        return None
 
     current_time = time.time()
+    if not force_refresh:
+        if SENAI_CSRF and (current_time - CSRF_TIME) < CSRF_TTL:
+            return SENAI_CSRF
+        if _CSRF_SUPPORTED is False:
+            return None
 
-    if SENAI_CSRF and (current_time - CSRF_TIME) < CSRF_TTL:
-        return SENAI_CSRF
+    panel_url = _panel_url_base()
+    if not panel_url:
+        return None
 
     target_session = session or await _ensure_session()
     headers = _build_panel_headers(include_csrf=False)
 
-    async with target_session.get(
-        f"{SENAI_PANEL_URL}/csrf-token",
-        headers=headers,
-        timeout=API_TIMEOUT,
-    ) as resp:
-        if resp.status == 200:
-            data = await resp.json(content_type=None)
-            if data.get("success") and data.get("obj"):
-                SENAI_CSRF = str(data.get("obj"))
+    try:
+        async with target_session.get(
+            f"{panel_url}/csrf-token",
+            headers=headers,
+            timeout=API_TIMEOUT,
+        ) as resp:
+            hdr_token = resp.headers.get("X-CSRF-Token") or resp.headers.get("x-csrf-token")
+            if hdr_token and hdr_token.strip():
+                SENAI_CSRF = hdr_token.strip()
                 CSRF_TIME = time.time()
-                logger.debug(f"CSRF token: {SENAI_CSRF[:20]}...")
+                _CSRF_SUPPORTED = True
+                logger.debug(f"CSRF token (header): {SENAI_CSRF[:20]}...")
+                return SENAI_CSRF
 
-    return SENAI_CSRF
+            if resp.status == 200:
+                try:
+                    data = await resp.json(content_type=None)
+                except Exception:
+                    data = None
+                tok = (
+                    data.get("obj") or data.get("token") or data.get("csrfToken")
+                    if isinstance(data, dict) and data.get("success")
+                    else None
+                )
+                if tok:
+                    SENAI_CSRF = str(tok).strip()
+                    CSRF_TIME = time.time()
+                    _CSRF_SUPPORTED = True
+                    logger.debug(f"CSRF token: {SENAI_CSRF[:20]}...")
+                    return SENAI_CSRF
+                if isinstance(data, dict) and data.get("success") is False:
+                    _CSRF_SUPPORTED = False
+                    SENAI_CSRF = None
+                    CSRF_TIME = 0.0
+                    return None
+            elif resp.status in (404, 405, 501):
+                # Fallback به متاتگ صفحه اصلی برای نسخه‌های میانی 3.x که /csrf-token ندارند
+                if SENAI_COOKIE:
+                    try:
+                        async with target_session.get(
+                            f"{panel_url}/",
+                            headers=headers,
+                            allow_redirects=False,
+                            timeout=API_TIMEOUT,
+                        ) as idx_resp:
+                            idx_hdr = idx_resp.headers.get("X-CSRF-Token") or idx_resp.headers.get("x-csrf-token")
+                            if idx_hdr and idx_hdr.strip():
+                                SENAI_CSRF = idx_hdr.strip()
+                                CSRF_TIME = time.time()
+                                _CSRF_SUPPORTED = True
+                                return SENAI_CSRF
+                            if idx_resp.status == 200:
+                                extracted = _extract_csrf_from_text(await idx_resp.text())
+                                if extracted:
+                                    SENAI_CSRF = extracted
+                                    CSRF_TIME = time.time()
+                                    _CSRF_SUPPORTED = True
+                                    return SENAI_CSRF
+                    except Exception:
+                        pass
+                _CSRF_SUPPORTED = False
+                SENAI_CSRF = None
+                CSRF_TIME = 0.0
+                return None
+    except Exception as e:
+        logger.debug(f"Could not fetch CSRF token: {e}")
+
+    return SENAI_CSRF if not force_refresh else None
 
 
-async def _api_request(method: str, path: str, **kwargs) -> Optional[dict]:
-    """درخواست API با refresh نشست و CSRF در پاسخ‌های 401 و 403"""
-    global SENAI_COOKIE, COOKIE_TIME, SENAI_CSRF, CSRF_TIME
+async def _api_request_detailed(method: str, path: str, **kwargs) -> Tuple[Optional[int], Optional[dict], bool]:
+    """درخواست API مشترک با رفرش خودکار نشست (401) و CSRF (403) و سازگاری کامل با نسخه‌های قبل و 3.12."""
+    global SENAI_COOKIE, COOKIE_TIME, SENAI_CSRF, CSRF_TIME, _CSRF_SUPPORTED
 
     await _ensure_session()
-    await xui_login()
-    if not SENAI_COOKIE:
-        return None
+    api_token = _get_api_token()
+    if not api_token:
+        await xui_login()
+        if not SENAI_COOKIE:
+            return None, None, True
 
     extra_headers = kwargs.pop("headers", {})
     request_timeout = kwargs.pop("timeout", API_TIMEOUT)
-    needs_csrf = method.upper() != "GET"
-    if needs_csrf and not await xui_get_csrf_token(HTTP_SESSION):
-        logger.error("API request aborted: CSRF token unavailable")
-        return None
+    needs_csrf = (method.upper() != "GET") and not api_token
+    if needs_csrf and _CSRF_SUPPORTED is not False:
+        await xui_get_csrf_token(HTTP_SESSION)
 
-    url = f"{SENAI_PANEL_URL}{path}"
+    panel_url = _panel_url_base()
+    clean_path = path if path.startswith("/") else f"/{path}"
+    url = f"{panel_url}{clean_path}"
 
     async def send_request():
         headers = _build_panel_headers(extra_headers=extra_headers, include_csrf=needs_csrf)
+        used_cookie = SENAI_COOKIE
         async with HTTP_SESSION.request(
             method,
             url,
@@ -477,54 +704,86 @@ async def _api_request(method: str, path: str, **kwargs) -> Optional[dict]:
             timeout=request_timeout,
             **kwargs,
         ) as resp:
-            return resp.status, await resp.text()
+            return resp.status, await resp.text(), used_cookie
+
+    async def _relogin_after_auth_failure(used_cookie: Optional[str]) -> bool:
+        global SENAI_COOKIE, COOKIE_TIME, SENAI_CSRF, CSRF_TIME, _CSRF_SUPPORTED
+        async with LOGIN_LOCK:
+            if (
+                SENAI_COOKIE
+                and used_cookie
+                and SENAI_COOKIE != used_cookie
+                and (time.time() - COOKIE_TIME) < COOKIE_TTL
+            ):
+                logger.debug("Concurrent login already refreshed session")
+            else:
+                SENAI_COOKIE = None
+                COOKIE_TIME = 0.0
+                SENAI_CSRF = None
+                CSRF_TIME = 0.0
+                _CSRF_SUPPORTED = None
+                await _do_login()
+        if not SENAI_COOKIE:
+            return False
+        if needs_csrf and _CSRF_SUPPORTED is not False:
+            await xui_get_csrf_token(HTTP_SESSION, force_refresh=True)
+        return True
 
     try:
-        status, response_text = await send_request()
-        if status == 401:
+        status, response_text, used_cookie = await send_request()
+        if status == 401 and not api_token:
             logger.warning("401 - logging in again...")
-            async with LOGIN_LOCK:
-                cookie_check = _get_cookie_from_session()
-                if cookie_check and cookie_check != SENAI_COOKIE:
-                    SENAI_COOKIE = cookie_check
-                    COOKIE_TIME = time.time()
-                    SENAI_CSRF = None
-                    CSRF_TIME = 0.0
-                    logger.debug("Concurrent login detected")
-                else:
-                    SENAI_COOKIE = None
-                    COOKIE_TIME = 0.0
-                    SENAI_CSRF = None
-                    CSRF_TIME = 0.0
-                    await _do_login()
+            if not await _relogin_after_auth_failure(used_cookie):
+                return 401, None, False
+            status, response_text, used_cookie = await send_request()
 
-            if not SENAI_COOKIE:
-                return None
-            if needs_csrf and not await xui_get_csrf_token(HTTP_SESSION):
-                return None
-            status, response_text = await send_request()
-
-        if status == 403 and needs_csrf:
+        if status == 403 and not api_token:
             logger.warning("403 - refreshing CSRF token and retrying once")
             SENAI_CSRF = None
             CSRF_TIME = 0.0
-            if not await xui_get_csrf_token(HTTP_SESSION):
-                return None
-            status, response_text = await send_request()
+            _CSRF_SUPPORTED = None
+            await xui_get_csrf_token(HTTP_SESSION, force_refresh=True)
+            status, response_text, used_cookie = await send_request()
+            if status == 403:
+                logger.warning("403 persisted after CSRF refresh - re-authenticating session")
+                if await _relogin_after_auth_failure(used_cookie):
+                    status, response_text, used_cookie = await send_request()
+
+        parsed_json: Optional[dict] = None
+        if response_text:
+            try:
+                loaded = json.loads(response_text)
+                if isinstance(loaded, dict):
+                    parsed_json = loaded
+            except json.JSONDecodeError:
+                parsed_json = None
 
         if status != 200:
-            logger.error(f"API request failed with status={status}, body={response_text[:200]}")
-            return None
+            if status == 404:
+                logger.debug(f"API returned 404 for {clean_path}: {response_text[:200]}")
+            else:
+                logger.error(f"API request failed ({clean_path}) with status={status}, body={response_text[:200]}")
+            return status, parsed_json, False
 
-        try:
-            return json.loads(response_text)
-        except json.JSONDecodeError:
-            logger.error(f"Invalid JSON response from API: {response_text[:200]}")
-            return None
+        if parsed_json is None:
+            logger.error(f"Invalid JSON response from API ({clean_path}): {response_text[:200]}")
+            return status, None, False
+        return status, parsed_json, False
 
+    except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+        logger.warning(f"API network/timeout error ({clean_path}): {e}")
+        return None, None, True
     except Exception as e:
-        logger.error(f"API request error: {e}")
+        logger.error(f"API request error ({clean_path}): {e}")
+        return None, None, True
+
+
+async def _api_request(method: str, path: str, **kwargs) -> Optional[dict]:
+    """درخواست API با refresh نشست و CSRF در پاسخ‌های 401 و 403"""
+    status, data, is_net_err = await _api_request_detailed(method, path, **kwargs)
+    if is_net_err or status != 200:
         return None
+    return data
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -537,8 +796,6 @@ async def xui_sync_sub_settings() -> bool:
     if not SENAI_PANEL_ENABLED:
         return False
     try:
-        await xui_get_csrf_token()
-
         result = await _api_request("POST", "/panel/setting/all")
         if not result or not result.get("success"):
             result = await _api_request("POST", "/panel/api/setting/all")
@@ -1091,93 +1348,59 @@ async def xui_create_client_with_inbound(
 # ═══════════════════════════════════════════════════════════════════════════
 
 async def xui_get_client_info(email: str) -> Optional[dict]:
-    """دریافت اطلاعات کلاینت از پنل 3X-UI با مدیریت خطا"""
-    cookie = await xui_login()
-    if not cookie:
-        return None
-
-    try:
-        await _ensure_session()
-        csrf = await xui_get_csrf_token(HTTP_SESSION)
-        headers = {"X-CSRF-Token": csrf} if csrf else {}
-
-        async with HTTP_SESSION.get(
-            f"{SENAI_PANEL_URL}/panel/api/clients/get/{email}",
-            cookies={"3x-ui": cookie},
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as response:
-            if response.status == 200:
-                data = await response.json()
-                if data.get("success"):
-                    obj = data.get("obj", {})
-                    client = obj.get("client", obj)
-
-                    logger.debug('Client retrieved from panel (%s)', type(client).__name__)
-
-                    if not isinstance(client, dict):
-                        logger.warning(f"⚠️ Client for {email} is not a dictionary: {type(client)}")
-                        return None
-
-                    expiry = client.get('expiryTime', 0)
-                    if expiry > 0:
-                        try:
-                            expiry_date = datetime.fromtimestamp(expiry / 1000)
-                            logger.debug(f"📅 Expiration date: {expiry_date.strftime('%Y-%m-%d %H:%M:%S')}")
-                        except Exception:
-                            pass
-
-                    return client
-                else:
-                    logger.info(f"ℹ️ Client {email} not found in panel (success: false)")
-                    return None
-            elif response.status == 404:
-                logger.info(f"ℹ️ Client {email} not found in panel (404)")
-                return None
-            else:
-                logger.warning(f"⚠️ Error retrieving client {email}: Status {response.status}")
-                if response.status >= 500:
-                    logger.warning(f"⚠️ Server error {response.status} - client {email} may exist")
-                    return {}
-                return None
-    except asyncio.TimeoutError:
-        logger.warning(f"⏰ Timeout retrieving client {email}")
+    """دریافت اطلاعات کلاینت از پنل 3X-UI با مدیریت خطا و پشتیبانی کامل از 3.12 و نسخه‌های قبل"""
+    encoded_email = quote(str(email or ""), safe='')
+    status, data, is_net_err = await _api_request_detailed(
+        "GET",
+        f"/panel/api/clients/get/{encoded_email}",
+        timeout=aiohttp.ClientTimeout(total=10),
+    )
+    if is_net_err or (status is not None and status >= 500):
+        logger.warning(f"⚠️ Transient error retrieving client {email} (status={status}) - preserving order")
         return {}
-    except aiohttp.ClientError as e:
-        logger.warning(f"🌐 Network error retrieving client {email}: {e}")
-        return {}
-    except Exception as e:
-        logger.error(f"❌ Error retrieving client information {email}: {e}")
+    if status == 404:
+        logger.info(f"ℹ️ Client {email} not found in panel (404)")
         return None
+    if not data:
+        logger.warning(f"⚠️ Error retrieving client {email}: Status {status}")
+        return None
+    if data.get("success"):
+        obj = data.get("obj", {})
+        client = obj.get("client", obj) if isinstance(obj, dict) else obj
+
+        logger.debug('Client retrieved from panel (%s)', type(client).__name__)
+
+        if not isinstance(client, dict):
+            logger.warning(f"⚠️ Client for {email} is not a dictionary: {type(client)}")
+            return None
+
+        expiry = client.get('expiryTime', 0)
+        if isinstance(expiry, (int, float)) and expiry > 0:
+            try:
+                expiry_date = datetime.fromtimestamp(expiry / 1000)
+                logger.debug(f"📅 Expiration date: {expiry_date.strftime('%Y-%m-%d %H:%M:%S')}")
+            except Exception:
+                pass
+
+        return client
+
+    logger.info(f"ℹ️ Client {email} not found in panel (success: false)")
+    return None
 
 
 async def xui_delete_client(email: str) -> bool:
-    """حذف کلاینت از پنل 3X-UI"""
-    cookie = await xui_login()
-    if not cookie:
-        return False
-
-    try:
-        await _ensure_session()
-        csrf = await xui_get_csrf_token(HTTP_SESSION)
-        headers = {"X-CSRF-Token": csrf} if csrf else {}
-
-        async with HTTP_SESSION.post(
-            f"{SENAI_PANEL_URL}/panel/api/clients/del/{email}",
-            cookies={"3x-ui": cookie},
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as response:
-            if response.status == 200:
-                data = await response.json()
-                if data.get("success"):
-                    logger.info(f"✅ Client {email} deleted from the panel")
-                    return True
-            logger.error(f"❌ Error deleting client {email}: {response.status}")
-            return False
-    except Exception as e:
-        logger.error(f"❌ Error deleting client {email}: {e}")
-        return False
+    """حذف کلاینت از پنل 3X-UI از طریق درخواست مشترک"""
+    encoded_email = quote(str(email or ""), safe='')
+    data = await _api_request(
+        "POST",
+        f"/panel/api/clients/del/{encoded_email}",
+        timeout=aiohttp.ClientTimeout(total=10),
+    )
+    if data and data.get("success"):
+        logger.info(f"✅ Client {email} deleted from the panel")
+        return True
+    logger.error(f"❌ Error deleting client {email}: {(data or {}).get('msg', 'request failed')}")
+    return False
 
 
 def extract_email_from_sub_link(sub_link: str) -> Optional[str]:
@@ -1288,54 +1511,32 @@ async def find_email_by_sub_id(sub_id: str, use_cache: bool = True) -> Optional[
 
 async def xui_get_client_traffic(email: str) -> Optional[dict]:
     """دریافت آمار مصرف ترافیک کلاینت از پنل"""
-    cookie = await xui_login()
-    if not cookie:
-        logger.warning("Traffic API skipped for client %s: panel login failed.", email)
+    encoded_email = quote(str(email or ""), safe='')
+    status, data, is_net_err = await _api_request_detailed(
+        "GET",
+        f"/panel/api/clients/traffic/{encoded_email}",
+        timeout=aiohttp.ClientTimeout(total=10),
+    )
+    if is_net_err:
+        logger.warning("Traffic API failed for client %s: network/auth error.", email)
         return None
-
-    try:
-        await _ensure_session()
-        csrf = await xui_get_csrf_token(HTTP_SESSION)
-        headers = {"X-CSRF-Token": csrf} if csrf else {}
-        async with HTTP_SESSION.get(
-            f"{SENAI_PANEL_URL}/panel/api/clients/traffic/{email}",
-            cookies={"3x-ui": cookie},
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as response:
-            body = await response.text()
-            content_type = response.headers.get("Content-Type", "unknown")
-            if response.status != 200:
-                logger.warning(
-                    "Traffic API returned HTTP %s for client %s (content-type=%s, body=%r).",
-                    response.status, email, content_type, body[:500],
-                )
-                return None
-            try:
-                data = json.loads(body)
-            except json.JSONDecodeError as exc:
-                logger.warning(
-                    "Traffic API returned invalid JSON for client %s (content-type=%s): %s; body=%r",
-                    email, content_type, exc, body[:500],
-                )
-                return None
-            if not isinstance(data, dict):
-                logger.warning("Traffic API returned %s instead of an object for client %s.", type(data).__name__, email)
-                return None
-            if not data.get("success"):
-                logger.warning(
-                    "Traffic API reported failure for client %s (msg=%r, body=%r).",
-                    email, data.get("msg") or data.get("message"), body[:500],
-                )
-                return None
-            traffic = data.get("obj")
-            if not isinstance(traffic, dict):
-                logger.warning("Traffic API response has no usable obj for client %s (obj_type=%s).", email, type(traffic).__name__)
-                return None
-            return traffic
-    except Exception as exc:
-        logger.warning("Error retrieving traffic for client %s: %s", email, exc, exc_info=True)
+    if status != 200:
+        logger.warning("Traffic API returned HTTP %s for client %s.", status, email)
         return None
+    if not isinstance(data, dict):
+        logger.warning("Traffic API returned invalid JSON/type for client %s (%s).", email, type(data).__name__)
+        return None
+    if not data.get("success"):
+        logger.warning(
+            "Traffic API reported failure for client %s (msg=%r).",
+            email, data.get("msg") or data.get("message"),
+        )
+        return None
+    traffic = data.get("obj")
+    if not isinstance(traffic, dict):
+        logger.warning("Traffic API response has no usable obj for client %s (obj_type=%s).", email, type(traffic).__name__)
+        return None
+    return traffic
 
 
 async def get_client_inbounds(email: str) -> list:
@@ -1379,46 +1580,19 @@ async def xui_detach_inbounds(email: str, inbound_ids: list) -> bool:
         return True
 
     try:
-        cookie = await xui_login()
-        if not cookie:
-            logger.error('❌ Error logging in to the panel')
-            return False
-
-        await _ensure_session()
-        csrf = await xui_get_csrf_token(HTTP_SESSION)
-        headers = {"X-CSRF-Token": csrf} if csrf else {}
-
-        detach_url = f"{SENAI_PANEL_URL}/panel/api/clients/{email}/detach"
-        detach_data = {"inboundIds": inbound_ids}
-
+        encoded_email = quote(str(email or ""), safe='')
         logger.info('📤 Detach request sent for %s inbounds', len(inbound_ids))
-
-        async with HTTP_SESSION.post(
-            detach_url,
-            cookies={"3x-ui": cookie},
-            headers=headers,
-            json=detach_data,
+        data = await _api_request(
+            "POST",
+            f"/panel/api/clients/{encoded_email}/detach",
+            json={"inboundIds": inbound_ids},
             timeout=aiohttp.ClientTimeout(total=15),
-        ) as response:
-            response_text = await response.text()
-            logger.info(f"📥 Detach response: Status {response.status}")
-
-            if response.status == 200:
-                try:
-                    data = json.loads(response_text)
-                    if data.get("success"):
-                        logger.info(f"✅ Inbounds {inbound_ids} successfully detached from client {email} removed")
-                        return True
-                    else:
-                        logger.error(f"❌ detach failed: {data.get('msg', 'Unknown error')}")
-                        return False
-                except json.JSONDecodeError:
-                    logger.error(f"❌ Error decoding JSON: {response_text[:200]}")
-                    return False
-            else:
-                logger.error(f"❌ detach failed: Status {response.status}")
-                return False
-
+        )
+        if data and data.get("success"):
+            logger.info(f"✅ Inbounds {inbound_ids} successfully detached from client {email} removed")
+            return True
+        logger.error(f"❌ detach failed: {(data or {}).get('msg', 'request failed')}")
+        return False
     except Exception as e:
         logger.error(f"❌ Error detaching inbounds from client {email}: {e}")
         return False
@@ -1431,47 +1605,19 @@ async def xui_attach_inbounds(email: str, inbound_ids: list) -> bool:
         return True
 
     try:
-        cookie = await xui_login()
-        if not cookie:
-            logger.error('❌ Error logging in to the panel')
-            return False
-
-        await _ensure_session()
-        csrf = await xui_get_csrf_token(HTTP_SESSION)
-        headers = {"X-CSRF-Token": csrf} if csrf else {}
-
-        attach_url = f"{SENAI_PANEL_URL}/panel/api/clients/{email}/attach"
-        attach_data = {"inboundIds": inbound_ids}
-
+        encoded_email = quote(str(email or ""), safe='')
         logger.info('📤 Attach request sent for %s inbounds', len(inbound_ids))
-
-        async with HTTP_SESSION.post(
-            attach_url,
-            cookies={"3x-ui": cookie},
-            headers=headers,
-            json=attach_data,
+        data = await _api_request(
+            "POST",
+            f"/panel/api/clients/{encoded_email}/attach",
+            json={"inboundIds": inbound_ids},
             timeout=aiohttp.ClientTimeout(total=15),
-        ) as response:
-            response_text = await response.text()
-            logger.info(f"📥 Attach response: Status {response.status}")
-
-            if response.status == 200:
-                try:
-                    data = json.loads(response_text)
-                    if data.get("success"):
-                        logger.info(f"✅ Inbounds {inbound_ids} successfully attached to client {email} added")
-                        return True
-                    else:
-                        error_msg = data.get('msg', 'Unknown error')
-                        logger.error(f"❌ attach failed: {error_msg}")
-                        return False
-                except json.JSONDecodeError:
-                    logger.error(f"❌ Error decoding JSON: {response_text[:200]}")
-                    return False
-            else:
-                logger.error(f"❌ attach failed: Status {response.status}")
-                return False
-
+        )
+        if data and data.get("success"):
+            logger.info(f"✅ Inbounds {inbound_ids} successfully attached to client {email} added")
+            return True
+        logger.error(f"❌ attach failed: {(data or {}).get('msg', 'request failed')}")
+        return False
     except Exception as e:
         logger.error(f"❌ Error attaching inbounds to client {email}: {e}")
         return False
@@ -1484,36 +1630,17 @@ async def xui_reset_client_traffic(email: str, inbounds: list = None) -> bool:
 
     success = False
     try:
-        cookie = await xui_login()
-        if not cookie:
-            logger.error(f"❌ Error logging in to the panel to reset traffic {email}")
-            return False
-
-        await _ensure_session()
-        csrf = await xui_get_csrf_token(HTTP_SESSION)
-        headers = {"X-CSRF-Token": csrf} if csrf else {}
         encoded_email = quote(str(email), safe='')
 
         # 1. تلاش از طریق API مستقیم کلاینت
-        try:
-            url = f"{SENAI_PANEL_URL}/panel/api/clients/resetTraffic/{encoded_email}"
-            async with HTTP_SESSION.post(
-                url,
-                cookies={"3x-ui": cookie},
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                resp_text = await resp.text()
-                if resp.status == 200:
-                    try:
-                        data = json.loads(resp_text)
-                        if data.get("success"):
-                            logger.info(f"✅ Client traffic {email} reset via the clients/resetTraffic endpoint")
-                            success = True
-                    except Exception:
-                        pass
-        except Exception as e:
-            logger.debug(f"ℹ️ clients/resetTraffic: {e}")
+        data = await _api_request(
+            "POST",
+            f"/panel/api/clients/resetTraffic/{encoded_email}",
+            timeout=aiohttp.ClientTimeout(total=10),
+        )
+        if data and data.get("success"):
+            logger.info(f"✅ Client traffic {email} reset via the clients/resetTraffic endpoint")
+            success = True
 
         # 2. ریست روی تک تک اینباندها
         target_inbounds = list(inbounds) if inbounds else []
@@ -1527,47 +1654,25 @@ async def xui_reset_client_traffic(email: str, inbounds: list = None) -> bool:
             for inb_id in target_inbounds:
                 if not inb_id:
                     continue
-                try:
-                    inb_url = f"{SENAI_PANEL_URL}/panel/api/inbounds/{inb_id}/resetClientTraffic/{encoded_email}"
-                    async with HTTP_SESSION.post(
-                        inb_url,
-                        cookies={"3x-ui": cookie},
-                        headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=10),
-                    ) as resp:
-                        resp_text = await resp.text()
-                        if resp.status == 200:
-                            try:
-                                data = json.loads(resp_text)
-                                if data.get("success"):
-                                    logger.info(f"✅ Client traffic {email} in inbound {inb_id} reset")
-                                    success = True
-                            except Exception:
-                                pass
-                except Exception as e:
-                    logger.warning(f"⚠️ Error resetting traffic for inbound {inb_id} client {email}: {e}")
+                inb_data = await _api_request(
+                    "POST",
+                    f"/panel/api/inbounds/{inb_id}/resetClientTraffic/{encoded_email}",
+                    timeout=aiohttp.ClientTimeout(total=10),
+                )
+                if inb_data and inb_data.get("success"):
+                    logger.info(f"✅ Client traffic {email} in inbound {inb_id} reset")
+                    success = True
 
         # 3. تلاش با اندپوینت عمومی inbounds/resetClientTraffic/{email}
         if not success:
-            try:
-                alt_url = f"{SENAI_PANEL_URL}/panel/api/inbounds/resetClientTraffic/{encoded_email}"
-                async with HTTP_SESSION.post(
-                    alt_url,
-                    cookies={"3x-ui": cookie},
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as resp:
-                    resp_text = await resp.text()
-                    if resp.status == 200:
-                        try:
-                            data = json.loads(resp_text)
-                            if data.get("success"):
-                                logger.info(f"✅ Client traffic {email} reset via the public inbounds endpoint")
-                                success = True
-                        except Exception:
-                            pass
-            except Exception as e:
-                logger.debug(f"ℹ️ alt inbounds/resetClientTraffic: {e}")
+            alt_data = await _api_request(
+                "POST",
+                f"/panel/api/inbounds/resetClientTraffic/{encoded_email}",
+                timeout=aiohttp.ClientTimeout(total=10),
+            )
+            if alt_data and alt_data.get("success"):
+                logger.info(f"✅ Client traffic {email} reset via the public inbounds endpoint")
+                success = True
 
         return success
     except Exception as e:
@@ -1605,16 +1710,17 @@ async def test_panel_connection() -> dict:
 
         start = time.time()
         await _ensure_session()
+        panel_url = _panel_url_base() or SENAI_PANEL_URL
         try:
             async with HTTP_SESSION.get(
-                SENAI_PANEL_URL,
+                panel_url,
                 timeout=aiohttp.ClientTimeout(total=5),
             ) as response:
                 result['http_ping'] = int((time.time() - start) * 1000)
                 result['http_status'] = response.status
         except asyncio.TimeoutError:
             result['http_ping'] = None
-            logger.warning(f"⏰ HTTP timeout to {SENAI_PANEL_URL}")
+            logger.warning(f"⏰ HTTP timeout to {panel_url}")
         except Exception as e:
             result['http_ping'] = None
             logger.warning(f"⚠️ HTTP error: {e}")
@@ -1635,61 +1741,45 @@ async def test_panel_connection() -> dict:
 
 async def get_panel_status() -> Optional[dict]:
     """دریافت وضعیت سرور پنل (CPU, RAM, Disk, Uptime)"""
-    cookie = await xui_login()
-    if not cookie:
-        return None
-
     try:
-        await _ensure_session()
-        csrf = await xui_get_csrf_token(HTTP_SESSION)
-        headers = {"X-CSRF-Token": csrf} if csrf else {}
-        async with HTTP_SESSION.get(
-            f"{SENAI_PANEL_URL}/panel/api/server/status",
-            cookies={"3x-ui": cookie},
-            headers=headers,
+        data = await _api_request(
+            "GET",
+            "/panel/api/server/status",
             timeout=aiohttp.ClientTimeout(total=10),
-        ) as response:
-            if response.status == 200:
-                data = await response.json()
-                if data.get("success"):
-                    obj = data.get("obj", {})
-                    mem = obj.get("mem", {})
-                    mem_total = mem.get("total", 0)
-                    mem_current = mem.get("current", 0)
-                    mem_percent = mem.get("percent", 0)
-                    if mem_total == 0:
-                        try:
-                            async with HTTP_SESSION.get(
-                                f"{SENAI_PANEL_URL}/panel/api/server/meminfo",
-                                cookies={"3x-ui": cookie},
-                                headers=headers,
-                                timeout=aiohttp.ClientTimeout(total=5),
-                            ) as mem_response:
-                                if mem_response.status == 200:
-                                    mem_data = await mem_response.json()
-                                    if mem_data.get("success"):
-                                        mem_obj = mem_data.get("obj", {})
-                                        mem_total = mem_obj.get("total", 0)
-                                        mem_current = mem_obj.get("current", 0)
-                                        mem_percent = mem_obj.get("percent", 0)
-                        except Exception:
-                            pass
-                    net_io = obj.get("netIO", {})
+        )
+        if data and data.get("success"):
+            obj = data.get("obj") or {}
+            mem = obj.get("mem") or {}
+            mem_total = mem.get("total", 0)
+            mem_current = mem.get("current", 0)
+            mem_percent = mem.get("percent", 0)
+            if mem_total == 0:
+                mem_data = await _api_request(
+                    "GET",
+                    "/panel/api/server/meminfo",
+                    timeout=aiohttp.ClientTimeout(total=5),
+                )
+                if mem_data and mem_data.get("success"):
+                    mem_obj = mem_data.get("obj") or {}
+                    mem_total = mem_obj.get("total", 0)
+                    mem_current = mem_obj.get("current", 0)
+                    mem_percent = mem_obj.get("percent", 0)
+            net_io = obj.get("netIO") or {}
 
-                    return {
-                        "cpu": obj.get("cpu", 0),
-                        "mem": {
-                            "total": mem_total,
-                            "current": mem_current,
-                            "percent": mem_percent,
-                        },
-                        "disk": obj.get("disk", {}),
-                        "net": obj.get("net", {}),
-                        "uptime": obj.get("uptime", 0),
-                        "net_up": net_io.get("up", 0),
-                        "net_down": net_io.get("down", 0),
-                    }
-            return None
+            return {
+                "cpu": obj.get("cpu", 0),
+                "mem": {
+                    "total": mem_total,
+                    "current": mem_current,
+                    "percent": mem_percent,
+                },
+                "disk": obj.get("disk", {}),
+                "net": obj.get("net", {}),
+                "uptime": obj.get("uptime", 0),
+                "net_up": net_io.get("up", 0),
+                "net_down": net_io.get("down", 0),
+            }
+        return None
     except Exception as e:
         logger.error(f"❌ Error retrieving panel status: {e}")
         return None
@@ -1697,28 +1787,18 @@ async def get_panel_status() -> Optional[dict]:
 
 async def xui_get_client_links(email: str) -> Optional[list]:
     """دریافت لینک‌های کانفیگ از پنل"""
-    cookie = await xui_login()
-    if not cookie:
-        return None
-
     try:
-        await _ensure_session()
-        csrf = await xui_get_csrf_token(HTTP_SESSION)
-        headers = {"X-CSRF-Token": csrf} if csrf else {}
-
-        async with HTTP_SESSION.get(
-            f"{SENAI_PANEL_URL}/panel/api/clients/links/{email}",
-            cookies={"3x-ui": cookie},
-            headers=headers,
+        safe_email = quote(str(email or ""), safe="")
+        data = await _api_request(
+            "GET",
+            f"/panel/api/clients/links/{safe_email}",
             timeout=aiohttp.ClientTimeout(total=10),
-        ) as response:
-            if response.status == 200:
-                data = await response.json()
-                if data.get("success"):
-                    links = data.get("obj", [])
-                    logger.debug('Panel links retrieved (%s items)', len(links) if isinstance(links, list) else 0)
-                    return links
-            return None
+        )
+        if data and data.get("success"):
+            links = data.get("obj", [])
+            logger.debug('Panel links retrieved (%s items)', len(links) if isinstance(links, list) else 0)
+            return links
+        return None
     except Exception as e:
         logger.error(f"❌ Error retrieving links: {e}")
         return None
