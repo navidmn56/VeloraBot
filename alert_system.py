@@ -13,6 +13,11 @@ from database import TEHRAN_TZ, now_tehran, now_tehran_iso
 
 logger = logging.getLogger(__name__)
 
+_RENEWAL_EXPIRY_TOLERANCE_MS = 60_000
+_WG_RENEWAL_MINUTE_TOLERANCE = 5
+_WG_LEGACY_EXPIRY_TOLERANCE_MS = 15 * 60_000
+_WG_VOLUME_TOLERANCE_BYTES = 1024 * 1024
+
 RLM = "\u200F"
 PERSIAN_DIGITS = str.maketrans('0123456789', '۰۱۲۳۴۵۶۷۸۹')
 
@@ -558,6 +563,46 @@ class AlertSystem:
     def _service_cache_key(self, email: str) -> str:
         return f"email:{email.strip().lower()}"
 
+    def _build_renewal_evaluation(self, previous: dict, current: dict) -> tuple[bool, bool]:
+        """تشخیص دقیق افزایش حجم یا تمدید واقعی زمان (بدون اسپم در وایرگارد و اولین اتصال)."""
+        previous_total = int(previous.get('totalGB', 0) or 0)
+        current_total = int(current.get('totalGB', 0) or 0)
+        previous_expiry = int(previous.get('expiryTime', 0) or 0)
+        current_expiry = int(current.get('expiryTime', 0) or 0)
+
+        is_wg = (
+            'wg_remaining_minutes' in current
+            or 'wg_remaining_minutes' in previous
+            or 'wg_expiry_blocked' in current
+        )
+
+        if is_wg:
+            volume_increased = previous_total > 0 and (
+                current_total == 0 or current_total > previous_total + _WG_VOLUME_TOLERANCE_BYTES
+            )
+            curr_rem = int(current.get('wg_remaining_minutes') or 0)
+            wg_blocked = bool(current.get('wg_expiry_blocked'))
+            if wg_blocked or curr_rem <= 0:
+                expiry_extended = False
+            elif 'wg_remaining_minutes' in previous and 'wg_remaining_minutes' in current:
+                prev_rem = int(previous.get('wg_remaining_minutes') or 0)
+                expiry_extended = curr_rem > prev_rem + _WG_RENEWAL_MINUTE_TOLERANCE
+            else:
+                expiry_extended = (
+                    previous_expiry > 0
+                    and current_expiry > previous_expiry + _WG_LEGACY_EXPIRY_TOLERANCE_MS
+                )
+            return volume_increased, expiry_extended
+
+        volume_increased = previous_total > 0 and (
+            current_total == 0 or current_total > previous_total
+        )
+        expiry_extended = (
+            previous_expiry > 0
+            and current_expiry > previous_expiry + _RENEWAL_EXPIRY_TOLERANCE_MS
+        )
+        return volume_increased, expiry_extended
+
     async def _record_service_renewal(
         self, order: dict, email: str, previous: dict, current: dict,
         allow_non_increase: bool = False, require_bot_owned: bool = True
@@ -571,20 +616,26 @@ class AlertSystem:
         current_total = current.get('totalGB', 0)
         current_expiry = current.get('expiryTime', 0)
 
-        if (
-            cached.get('last_renewal')
-            and cached.get('totalGB') == current_total
-            and cached.get('expiryTime') == current_expiry
-        ):
-            return False
+        is_wg_record = (
+            'wg_remaining_minutes' in current
+            or 'wg_remaining_minutes' in cached
+            or 'wg_expiry_blocked' in current
+        )
+        if cached.get('last_renewal'):
+            if is_wg_record and 'wg_remaining_minutes' in current and 'wg_remaining_minutes' in cached:
+                same_vol = abs(int(cached.get('totalGB') or 0) - int(current_total or 0)) <= _WG_VOLUME_TOLERANCE_BYTES
+                curr_rem = int(current.get('wg_remaining_minutes') or 0)
+                cached_rem = int(cached.get('wg_remaining_minutes') or 0)
+                same_or_smaller_time = curr_rem <= cached_rem + _WG_RENEWAL_MINUTE_TOLERANCE
+                if same_vol and same_or_smaller_time and not allow_non_increase:
+                    return False
+            elif cached.get('totalGB') == current_total and cached.get('expiryTime') == current_expiry:
+                return False
 
         changes = []
         previous_total = previous.get('totalGB', 0)
         previous_expiry = previous.get('expiryTime', 0)
-        volume_increased = previous_total > 0 and (
-            current_total == 0 or current_total > previous_total
-        )
-        expiry_extended = current_expiry > previous_expiry
+        volume_increased, expiry_extended = self._build_renewal_evaluation(previous, current)
         if not allow_non_increase and not (volume_increased or expiry_extended):
             return False
 
@@ -593,9 +644,18 @@ class AlertSystem:
                 f"📦 Volume: {self._format_bytes(previous_total)} → "
                 f"{self._format_bytes(current_total)}"
             )
-        if current_expiry != previous_expiry:
+        if is_wg_record and 'wg_remaining_minutes' in current:
+            curr_rem = int(current.get('wg_remaining_minutes') or 0)
+            prev_rem = previous.get('wg_remaining_minutes')
+            if prev_rem is not None and curr_rem != int(prev_rem):
+                changes.append(f"⏱ Time: {int(prev_rem)}m → {curr_rem}m")
+            elif current_expiry > 0 and current_expiry != previous_expiry:
+                prev_label = self._format_timestamp(previous_expiry) if previous_expiry > 0 else "First Use"
+                changes.append(f"⏱ Expiry: {prev_label} → {self._format_timestamp(current_expiry)}")
+        elif current_expiry != previous_expiry:
+            prev_label = self._format_timestamp(previous_expiry) if previous_expiry > 0 else "First Use"
             changes.append(
-                f"⏱ Expiry: {self._format_timestamp(previous_expiry)} → "
+                f"⏱ Expiry: {prev_label} → "
                 f"{self._format_timestamp(current_expiry)}"
             )
 
@@ -626,13 +686,18 @@ class AlertSystem:
             and not key.startswith(f"exp_{order_id}_")
         }
         now = now_tehran_iso()
-        self.service_info_cache[cache_key] = {
+        cache_entry = {
             'totalGB': current_total,
             'expiryTime': current_expiry,
             'email': email,
             'last_updated': now,
             'last_renewal': now
         }
+        if 'wg_remaining_minutes' in current:
+            cache_entry['wg_remaining_minutes'] = int(current.get('wg_remaining_minutes') or 0)
+        if 'wg_expiry_blocked' in current:
+            cache_entry['wg_expiry_blocked'] = bool(current.get('wg_expiry_blocked'))
+        self.service_info_cache[cache_key] = cache_entry
         self._cache_dirty = True
         if not self._in_batch_check:
             await self._save_cache_async()
@@ -653,10 +718,15 @@ class AlertSystem:
             return
 
         cache_key = self._service_cache_key(email)
-        current = {
+        current: Dict[str, Any] = {
             'totalGB': client_info.get('totalGB', 0),
             'expiryTime': client_info.get('expiryTime', 0)
         }
+        if 'wg_remaining_minutes' in client_info:
+            current['wg_remaining_minutes'] = int(client_info.get('wg_remaining_minutes') or 0)
+        if 'wg_expiry_blocked' in client_info:
+            current['wg_expiry_blocked'] = bool(client_info.get('wg_expiry_blocked'))
+
         previous = self.service_info_cache.get(cache_key)
 
         if not previous:
@@ -671,12 +741,7 @@ class AlertSystem:
                 await self._save_cache_async()
             return
 
-        previous_total = previous.get('totalGB', 0)
-        previous_expiry = previous.get('expiryTime', 0)
-        is_volume_increased = previous_total > 0 and (
-            current['totalGB'] == 0 or current['totalGB'] > previous_total
-        )
-        is_expiry_extended = current['expiryTime'] > previous_expiry
+        is_volume_increased, is_expiry_extended = self._build_renewal_evaluation(previous, current)
 
         if is_volume_increased or is_expiry_extended:
             await self._record_service_renewal(order, email, previous, current)
@@ -685,6 +750,8 @@ class AlertSystem:
                 previous.get('totalGB') != current['totalGB']
                 or previous.get('expiryTime') != current['expiryTime']
                 or previous.get('email') != email
+                or ('wg_remaining_minutes' in current and previous.get('wg_remaining_minutes') != current.get('wg_remaining_minutes'))
+                or ('wg_expiry_blocked' in current and previous.get('wg_expiry_blocked') != current.get('wg_expiry_blocked'))
             )
             previous.update(current)
             previous['email'] = email

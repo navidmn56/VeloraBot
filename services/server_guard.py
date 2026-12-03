@@ -58,17 +58,27 @@ BOT_RSS_ALERT_MB = 700.0
 DISK_FREE_MIN_GB = 1.0
 DISK_ALERT_PERCENT = 92.0
 
-TCP_CONNS_PER_IP_THRESHOLD = 120
-SYN_RECV_PER_IP_THRESHOLD = 25
-SYN_RECV_TOTAL_THRESHOLD = 60
+TCP_CONNS_PER_IP_THRESHOLD = 250
+SYN_RECV_PER_IP_THRESHOLD = 60
+SYN_RECV_TOTAL_THRESHOLD = 150
 
 WEBHOOK_REQ_PER_MIN_ALERT = 40
 WEBHOOK_AUTH_FAIL_ALERT = 10
-NGINX_REQ_90S_THRESHOLD = 150
+NGINX_REQ_90S_THRESHOLD = 300
 BOT_SPAM_BLOCK_ALERT = 15
 
 ALERT_COOLDOWN_SECONDS = 900.0   # 15 minutes per alert key
-HEALTHY_LOG_INTERVAL = 1800.0    # 30 minutes periodic check-in to Log Bot (no tag)
+HEALTHY_LOG_INTERVAL = 1800.0    # 30 minutes periodic local log interval
+
+# Resource spike & debounce gates for IP/TCP flood alerts (prevents false alarms under normal customer load)
+SPAM_CPU_ELEVATED_PERCENT = 70.0
+SPAM_CPU_SPIKE_DELTA = 35.0
+SPAM_CPU_MIN_WITH_DELTA = 55.0
+SPAM_LOAD_RATIO_THRESHOLD = 1.5
+SPAM_RAM_ELEVATED_PERCENT = 78.0
+SPAM_RAM_SPIKE_DELTA = 15.0
+SPAM_RAM_MIN_WITH_DELTA = 55.0
+SPAM_STREAK_REQUIRED = 2
 
 # Sliding windows for application-level flood detection (bounded)
 _HTTP_IP_HITS: Dict[str, List[float]] = defaultdict(list)
@@ -80,6 +90,9 @@ _ALERT_COOLDOWNS: Dict[str, float] = {}
 _ACTIVE_ISSUES: set[str] = set()
 _CPU_HIGH_STREAK = 0
 _PANEL_FAIL_STREAK = 0
+_CPU_BASELINE: Optional[float] = None
+_RAM_BASELINE: Optional[float] = None
+_FLOOD_STREAKS: Dict[str, int] = {}
 _LAST_HEALTHY_LOG_AT = 0.0
 _ADMIN_MENTION_CACHE: Tuple[int, str, float] = (0, "", 0.0)
 _NGINX_LOG_CANDIDATES = ("/var/log/nginx/access.log", "/var/log/caddy/access.log")
@@ -526,6 +539,45 @@ def _collect_app_floods() -> List[Dict[str, Any]]:
     return findings
 
 
+def _has_significant_resource_spike(metrics: Dict[str, Any]) -> Tuple[bool, float, float]:
+    """Return True only when BOTH CPU and RAM show substantial load or spike above baseline."""
+    cpu = float(metrics.get("cpu_percent") or 0.0)
+    load_ratio = float(metrics.get("load_ratio") or 0.0)
+    ram_pct = float(metrics.get("ram_percent") or 0.0)
+    swap_pct = float(metrics.get("swap_percent") or 0.0)
+    swap_total_mb = float(metrics.get("swap_total_mb") or 0.0)
+
+    cpu_delta = (cpu - _CPU_BASELINE) if _CPU_BASELINE is not None else 0.0
+    ram_delta = (ram_pct - _RAM_BASELINE) if _RAM_BASELINE is not None else 0.0
+
+    cpu_spiked = (
+        cpu >= SPAM_CPU_ELEVATED_PERCENT
+        or load_ratio >= SPAM_LOAD_RATIO_THRESHOLD
+        or (_CPU_BASELINE is not None and cpu_delta >= SPAM_CPU_SPIKE_DELTA and cpu >= SPAM_CPU_MIN_WITH_DELTA)
+    )
+    ram_spiked = (
+        ram_pct >= SPAM_RAM_ELEVATED_PERCENT
+        or (swap_total_mb > 10.0 and swap_pct >= 70.0)
+        or (_RAM_BASELINE is not None and ram_delta >= SPAM_RAM_SPIKE_DELTA and ram_pct >= SPAM_RAM_MIN_WITH_DELTA)
+    )
+    return (cpu_spiked and ram_spiked), cpu_delta, ram_delta
+
+
+def _update_resource_baseline(cpu: float, ram_pct: float, is_spiked: bool) -> None:
+    """Update rolling calm-state EWMA baselines for CPU and RAM."""
+    global _CPU_BASELINE, _RAM_BASELINE
+    if is_spiked or cpu >= 60.0 or ram_pct >= 80.0:
+        return
+    if _CPU_BASELINE is None:
+        _CPU_BASELINE = cpu
+    else:
+        _CPU_BASELINE = (0.2 * cpu) + (0.8 * _CPU_BASELINE)
+    if _RAM_BASELINE is None:
+        _RAM_BASELINE = ram_pct
+    else:
+        _RAM_BASELINE = (0.2 * ram_pct) + (0.8 * _RAM_BASELINE)
+
+
 async def run_server_guard_check(bot: Any = None, force_summary: bool = False) -> Dict[str, Any]:
     """Run one complete server + panel + IP flood inspection cycle."""
     global _CPU_HIGH_STREAK, _PANEL_FAIL_STREAK, _LAST_HEALTHY_LOG_AT
@@ -615,46 +667,71 @@ async def run_server_guard_check(bot: Any = None, force_summary: bool = False) -
         else:
             _PANEL_FAIL_STREAK = 0
 
-    # 5. TCP Connections / IP Flood on Server
+    # 5. TCP Connections / IP Flood on Server — only alert on real abuse that spikes CPU & RAM
     net = metrics["network"]
-    if net.get("total_syn", 0) >= SYN_RECV_TOTAL_THRESHOLD:
-        current_issue_keys.add("syn_flood")
-        issues.append((
-            "syn_flood",
-            "🛡️ Potential SYN Flood Alert on Server",
-            f"• <b>SYN_RECV Connections:</b> <code>{net['total_syn']}</code>\n"
-            f"• <b>Total Open Connections:</b> <code>{net['total_conns']}</code>",
-        ))
+    resource_spiked, cpu_delta, ram_delta = _has_significant_resource_spike(metrics)
+    impact_line = (
+        f"\n• <b>Resource Impact:</b> CPU <code>{cpu:.1f}%</code> ({cpu_delta:+.1f}%) | "
+        f"RAM <code>{ram_pct:.1f}%</code> ({ram_delta:+.1f}%)"
+    )
+    extreme_saturation = cpu >= 88.0 and ram_pct >= 85.0
+    candidate_flood_keys: set[str] = set()
+
+    if net.get("total_syn", 0) >= SYN_RECV_TOTAL_THRESHOLD and resource_spiked:
+        candidate_flood_keys.add("syn_flood")
+        _FLOOD_STREAKS["syn_flood"] = _FLOOD_STREAKS.get("syn_flood", 0) + 1
+        if extreme_saturation or _FLOOD_STREAKS["syn_flood"] >= SPAM_STREAK_REQUIRED:
+            current_issue_keys.add("syn_flood")
+            issues.append((
+                "syn_flood",
+                "🛡️ Potential SYN Flood Alert on Server",
+                f"• <b>SYN_RECV Connections:</b> <code>{net['total_syn']}</code>\n"
+                f"• <b>Total Open Connections:</b> <code>{net['total_conns']}</code>"
+                f"{impact_line}",
+            ))
 
     for entry in net.get("top_ips", []):
         ip = entry["ip"]
         cnt = entry["count"]
         syn = entry["syn"]
-        if cnt >= TCP_CONNS_PER_IP_THRESHOLD or syn >= SYN_RECV_PER_IP_THRESHOLD:
+        if (cnt >= TCP_CONNS_PER_IP_THRESHOLD or syn >= SYN_RECV_PER_IP_THRESHOLD) and resource_spiked:
             ikey = f"ip_conn:{ip}"
-            current_issue_keys.add(ikey)
-            ports_str = ", ".join(str(p) for p in entry.get("ports") or []) or "-"
-            issues.append((
-                ikey,
-                "🛡️ High TCP Connection / Spam Alert from Single IP",
-                f"• <b>Source IP:</b> <code>{html.escape(ip)}</code>\n"
-                f"• <b>Concurrent Connections:</b> <code>{cnt}</code> (SYN_RECV: <code>{syn}</code>)\n"
-                f"• <b>Target Ports:</b> <code>{ports_str}</code>",
-            ))
+            candidate_flood_keys.add(ikey)
+            _FLOOD_STREAKS[ikey] = _FLOOD_STREAKS.get(ikey, 0) + 1
+            if extreme_saturation or _FLOOD_STREAKS[ikey] >= SPAM_STREAK_REQUIRED:
+                current_issue_keys.add(ikey)
+                ports_str = ", ".join(str(p) for p in entry.get("ports") or []) or "-"
+                issues.append((
+                    ikey,
+                    "🛡️ High TCP Connection / Spam Alert from Single IP",
+                    f"• <b>Source IP:</b> <code>{html.escape(ip)}</code>\n"
+                    f"• <b>Concurrent Connections:</b> <code>{cnt}</code> (SYN_RECV: <code>{syn}</code>)\n"
+                    f"• <b>Target Ports:</b> <code>{ports_str}</code>"
+                    f"{impact_line}",
+                ))
 
-    # 6. Nginx high request rate per IP
+    # 6. Nginx high request rate per IP — gated behind resource spike + persistence
     nginx = metrics.get("nginx")
-    if nginx and nginx.get("hot_ips"):
+    if nginx and nginx.get("hot_ips") and resource_spiked:
         for h in nginx["hot_ips"]:
             ikey = f"nginx:{h['ip']}"
-            current_issue_keys.add(ikey)
-            issues.append((
-                ikey,
-                "🛡️ High HTTP Request Rate from Single IP (Nginx)",
-                f"• <b>IP:</b> <code>{html.escape(h['ip'])}</code>\n"
-                f"• <b>Requests (last 90s):</b> <code>{h['count']}</code>\n"
-                f"• <b>Top Path:</b> <code>{html.escape(h['top_path'])}</code>",
-            ))
+            candidate_flood_keys.add(ikey)
+            _FLOOD_STREAKS[ikey] = _FLOOD_STREAKS.get(ikey, 0) + 1
+            if extreme_saturation or _FLOOD_STREAKS[ikey] >= SPAM_STREAK_REQUIRED:
+                current_issue_keys.add(ikey)
+                issues.append((
+                    ikey,
+                    "🛡️ High HTTP Request Rate from Single IP (Nginx)",
+                    f"• <b>IP:</b> <code>{html.escape(h['ip'])}</code>\n"
+                    f"• <b>Requests (last 90s):</b> <code>{h['count']}</code>\n"
+                    f"• <b>Top Path:</b> <code>{html.escape(h['top_path'])}</code>"
+                    f"{impact_line}",
+                ))
+
+    for stale_key in [k for k in list(_FLOOD_STREAKS) if k not in candidate_flood_keys]:
+        _FLOOD_STREAKS.pop(stale_key, None)
+
+    _update_resource_baseline(cpu, ram_pct, resource_spiked)
 
     # 7. Application-level Webhook & Telegram Spam Floods
     for f in _collect_app_floods():
@@ -703,25 +780,18 @@ async def run_server_guard_check(bot: Any = None, force_summary: bool = False) -
             bot=bot,
         )
 
-    # Periodic healthy heartbeat to Log Bot WITHOUT @username mention
+    # Periodic local diagnostic heartbeat only (do NOT spam Admin/Log Bot with status reports)
     now = time.monotonic()
     if not issues and (force_summary or _LAST_HEALTHY_LOG_AT == 0.0 or (now - _LAST_HEALTHY_LOG_AT) >= HEALTHY_LOG_INTERVAL):
         _LAST_HEALTHY_LOG_AT = now
-        panel_str = (
-            f"🟢 OK ({panel_res['latency_ms']}ms)"
-            if panel_res.get("enabled") and panel_res.get("ok")
-            else ("🔴 OFF" if not panel_res.get("enabled") else f"🔴 {panel_res.get('error')}")
-        )
         panel_log_str = (
             f"OK({panel_res['latency_ms']}ms)"
             if panel_res.get("enabled") and panel_res.get("ok")
             else ("OFF" if not panel_res.get("enabled") else f"ERR({panel_res.get('error')})")
         )
-        top_ip_txt = ""
         top_ip_log = "none"
         if net.get("top_ips"):
             t0 = net["top_ips"][0]
-            top_ip_txt = f"\n• <b>Top External IP:</b> <code>{html.escape(t0['ip'])}</code> ({t0['count']} conns)"
             top_ip_log = f"{t0['ip']}({t0['count']})"
         logger.info(
             "ServerGuard status: CPU=%.1f%% RAM=%.1f%% BotRSS=%.1fMB DiskFree=%.1f/%.1fGB TCP=%d Panel=%s TopIP=%s",
@@ -733,17 +803,6 @@ async def run_server_guard_check(bot: Any = None, force_summary: bool = False) -
             net.get("total_conns", 0),
             panel_log_str,
             top_ip_log,
-        )
-        await _send_server_log(
-            title="🖥️ Periodic Server Status Report",
-            body_html=(
-                f"• <b>CPU:</b> <code>{cpu:.1f}%</code> | <b>RAM:</b> <code>{ram_pct:.1f}%</code> (Bot: <code>{bot_rss:.1f} MB</code>)\n"
-                f"• <b>Free Disk:</b> <code>{metrics['disk_free_gb']:.1f}/{metrics['disk_total_gb']:.1f} GB</code>\n"
-                f"• <b>TCP Conns:</b> <code>{net.get('total_conns', 0)}</code> | <b>Panel:</b> {html.escape(str(panel_str))}"
-                f"{top_ip_txt}"
-            ),
-            is_important=False,
-            bot=bot,
         )
 
     return {"metrics": metrics, "panel": panel_res, "issues_count": len(issues)}

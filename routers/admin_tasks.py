@@ -714,8 +714,7 @@ async def task_mgr_server_check(callback: CallbackQuery):
                 f"🌐 <b>TCP Conns:</b> <code>{net.get('total_conns', 0)}</code> | <b>SYN_RECV:</b> <code>{net.get('total_syn', 0)}</code>\n"
                 f"⚠️ <b>Active Issues:</b> <code>{issues_cnt}</code>\n\n"
                 f"🔍 <b>Top External IPs:</b>\n{top_ips_block}\n"
-                f"{nginx_block}\n"
-                "📋 English report sent to Log Bot (admin @username is tagged only on critical issues)."
+                f"{nginx_block}"
             )
         else:
             RLM = "\u200F"
@@ -730,8 +729,7 @@ async def task_mgr_server_check(callback: CallbackQuery):
                 f"🌐 <b>اتصالات TCP:</b> <code>{net.get('total_conns', 0)}</code> | <b>SYN_RECV:</b> <code>{net.get('total_syn', 0)}</code>\n"
                 f"⚠️ <b>مشکلات فعال:</b> <code>{issues_cnt}</code>\n\n"
                 f"🔍 <b>پرمصرف‌ترین IPهای خارجی:</b>\n{top_ips_block}\n"
-                f"{nginx_block}\n"
-                "📋 این گزارش به بات لاگ ارسال شد (تگ \u200E@username\u200F ادمین فقط در مشکلات واقعی انجام می‌شود)."
+                f"{nginx_block}"
             )
     except Exception as e:
         logger.error(f"Error in manual server guard check: {e}", exc_info=True)

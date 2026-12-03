@@ -192,17 +192,19 @@ def wg_peer_to_xui_models(peer_info: Optional[dict]) -> Tuple[Optional[dict], Op
     expiry_blocked = bool(peer_info.get("expiry_blocked", False))
     monitor_blocked = bool(peer_info.get("monitor_blocked", False))
 
-    now_dt = datetime.now()
+    # Floor to minute boundary so synthetic expiry timestamps don't jitter every second across polls
+    now_dt = datetime.now().replace(second=0, microsecond=0)
     has_expiry = bool(peer_info.get("expiry_time") or peer_info.get("expiry_date"))
     if expiry_blocked:
-        expiry_ms = int((now_dt - timedelta(minutes=1)).timestamp() * 1000)
+        # Use a fixed yesterday midnight epoch so expired peers never creep forward on each check
+        expiry_ms = int((now_dt - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
     elif not first_usage_started and remaining_minutes > 0:
         # Negative ms matches Sanaei convention for "X days after first connection"
         expiry_ms = -int(remaining_minutes * 60 * 1000)
     elif remaining_minutes > 0:
         expiry_ms = int((now_dt + timedelta(minutes=remaining_minutes)).timestamp() * 1000)
     elif has_expiry:
-        expiry_ms = int((now_dt - timedelta(minutes=1)).timestamp() * 1000)
+        expiry_ms = int((now_dt - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
     else:
         expiry_ms = 0
 
