@@ -1756,6 +1756,7 @@ async def xui_detach_inbounds(email: str, inbound_ids: list) -> bool:
             timeout=aiohttp.ClientTimeout(total=15),
         )
         if data and data.get("success"):
+            invalidate_panel_caches(email=email)
             logger.info(f"✅ Inbounds {inbound_ids} successfully detached from client {email} removed")
             return True
         logger.error(f"❌ detach failed: {(data or {}).get('msg', 'request failed')}")
@@ -1781,6 +1782,7 @@ async def xui_attach_inbounds(email: str, inbound_ids: list) -> bool:
             timeout=aiohttp.ClientTimeout(total=15),
         )
         if data and data.get("success"):
+            invalidate_panel_caches(email=email)
             logger.info(f"✅ Inbounds {inbound_ids} successfully attached to client {email} added")
             return True
         logger.error(f"❌ attach failed: {(data or {}).get('msg', 'request failed')}")
@@ -2428,6 +2430,7 @@ async def xui_get_client_links(email: str) -> Optional[list]:
         data = await _api_request(
             "GET",
             f"/panel/api/clients/links/{safe_email}",
+            headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
             timeout=aiohttp.ClientTimeout(total=10),
         )
         if data and data.get("success"):
@@ -2468,10 +2471,12 @@ async def _panel_generate_wireguard_keypair() -> tuple:
     normalized = []
     for name in ("privateKey", "publicKey"):
         value = values.get(name)
-        if not isinstance(value, str) or not value:
+        if not isinstance(value, str) or not value.strip():
             raise RuntimeError(f"پنل {name} معتبر برای WireGuard برنگرداند")
+        cleaned = value.strip().replace("-", "+").replace("_", "/")
+        padded = cleaned + "=" * (-len(cleaned) % 4)
         try:
-            raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+            raw = base64.b64decode(padded, validate=True)
         except (ValueError, base64.binascii.Error) as e:
             raise RuntimeError(f"کلید {name} برگشتی از پنل Base64 معتبر نیست") from e
         if len(raw) != 32:
@@ -2607,8 +2612,12 @@ _PROXY_URI_PREFIXES = (
     "hysteria2://",
     "hy2://",
     "tuic://",
+    "wireguard://",
+    "vpn://",
     "tg://proxy",
+    "tg://socks",
     "https://t.me/proxy",
+    "https://t.me/socks",
 )
 
 
@@ -2627,7 +2636,7 @@ def _extract_proxy_uri_links(links: Optional[list]) -> List[str]:
 
 
 def _decode_link_payloads(link: Any) -> str:
-    """استخراج فرم‌های قابل بررسی از لینک (از جمله Base64 در vmess:// و ss://) برای بررسی دقیق تغییر کلید."""
+    """استخراج فرم‌های قابل بررسی از لینک (از جمله Base64 در vmess://، ss:// و vpn://) برای بررسی دقیق تغییر کلید."""
     if not isinstance(link, str):
         return ""
     raw = link.strip()
@@ -2643,15 +2652,33 @@ def _decode_link_payloads(link: Any) -> str:
                 parts.append(decoded)
         except Exception:
             pass
-    elif lower.startswith("ss://") and "@" in raw:
-        userinfo = raw[5:].split("@", 1)[0].strip()
-        if ":" not in userinfo:
+    elif lower.startswith("ss://"):
+        body = raw[5:].split("#", 1)[0].strip()
+        encoded_cred = body.split("@", 1)[0].strip() if "@" in body else body
+        if ":" not in encoded_cred:
             try:
-                decoded = base64.urlsafe_b64decode(userinfo + "=" * (-len(userinfo) % 4)).decode("utf-8", errors="ignore")
+                decoded = base64.urlsafe_b64decode(encoded_cred + "=" * (-len(encoded_cred) % 4)).decode("utf-8", errors="ignore")
                 if decoded:
                     parts.append(decoded)
             except Exception:
                 pass
+    elif lower.startswith("vpn://"):
+        b64_part = raw[6:].split("#", 1)[0].strip()
+        try:
+            raw_bytes = base64.urlsafe_b64decode(b64_part + "=" * (-len(b64_part) % 4))
+            decoded_text = raw_bytes.decode("utf-8", errors="ignore")
+            if decoded_text:
+                parts.append(decoded_text)
+            if len(raw_bytes) > 4:
+                import zlib
+                try:
+                    unzipped = zlib.decompress(raw_bytes[4:]).decode("utf-8", errors="ignore")
+                    if unzipped:
+                        parts.append(unzipped)
+                except Exception:
+                    pass
+        except Exception:
+            pass
     return "\n".join(parts)
 
 
@@ -2665,6 +2692,143 @@ def _link_list_contains_secret(links: Optional[list], secret: Optional[str]) -> 
     return False
 
 
+def _classify_link_scheme(link: Any) -> str:
+    """دسته‌بندی ایمن نوع لینک بدون افشای محتوای محرمانه در لاگ."""
+    if not isinstance(link, str):
+        return "non_str"
+    cleaned = link.strip()
+    lower = cleaned.lower()
+    for prefix in _PROXY_URI_PREFIXES:
+        if lower.startswith(prefix):
+            return prefix.rstrip(":/?")
+    if "[interface]" in lower or lower.startswith(("privatekey =", "address =", "publickey =")):
+        return "wireguard_conf"
+    if "://" in cleaned:
+        return lower.split("://", 1)[0]
+    return "text_line"
+
+
+def _secret_active_in_link(link: Any, old_secret: str, new_secret: Optional[str]) -> bool:
+    """تشخیص وجود کلید قدیمی در لینک و جلوگیری از خطای کاذب برای رشته‌های کوتاه داخل remark."""
+    payload = _decode_link_payloads(link)
+    if not old_secret or old_secret not in payload:
+        return False
+    if len(old_secret) >= 8 or not new_secret or new_secret == old_secret:
+        return True
+    if new_secret not in payload:
+        return True
+    if isinstance(link, str) and "#" in link:
+        core_part = link.split("#", 1)[0]
+        return old_secret in _decode_link_payloads(core_part)
+    return True
+
+
+def _inspect_links_for_rotation(
+    links: Optional[list],
+    secret_specs: List[Tuple[str, str, Optional[str]]],
+    old_secret_uris: List[str],
+) -> Tuple[List[str], List[str], List[str]]:
+    """بررسی یکپارچه کلیدهای قدیمی و URIهای قبلی در فهرست لینک‌ها و استخراج دلایل نام‌گذاری‌شده."""
+    if not isinstance(links, list):
+        return [], [], []
+    stale_kinds: List[str] = []
+    stale_schemes: List[str] = []
+    for kind, old_secret, new_secret in secret_specs:
+        if not old_secret:
+            continue
+        for item in links:
+            if _secret_active_in_link(item, old_secret, new_secret):
+                if kind not in stale_kinds:
+                    stale_kinds.append(kind)
+                scheme = _classify_link_scheme(item)
+                if scheme not in stale_schemes:
+                    stale_schemes.append(scheme)
+    new_uris = _extract_proxy_uri_links(links)
+    stale_uri_schemes: List[str] = []
+    if old_secret_uris and new_uris:
+        matched_uris = set(old_secret_uris).intersection(new_uris)
+        for uri in matched_uris:
+            scheme = _classify_link_scheme(uri)
+            if scheme not in stale_uri_schemes:
+                stale_uri_schemes.append(scheme)
+    return stale_kinds, stale_schemes, stale_uri_schemes
+
+
+async def _poll_client_links(
+    email: str,
+    is_settled_fn,
+    delays: Tuple[float, ...] = (0.0, 0.5, 0.8, 1.0, 1.5),
+) -> Optional[list]:
+    """دریافت لینک‌های کلاینت با زمان‌بندی تدریجی تا اتمام ریلود Xray و پاک‌شدن کش پنل."""
+    latest: Optional[list] = None
+    for idx, wait_seconds in enumerate(delays):
+        if idx > 0 and wait_seconds > 0:
+            await asyncio.sleep(wait_seconds)
+        current = await xui_get_client_links(email)
+        if current is not None or latest is None:
+            latest = current
+        if is_settled_fn(latest):
+            return latest
+    return latest
+
+
+def _parse_subscription_payload(raw_text: str) -> List[str]:
+    """استخراج لینک‌ها از پاسخ خام یا Base64 لینک اشتراک."""
+    cleaned = str(raw_text or "").strip()
+    if not cleaned:
+        return []
+    candidates: List[str] = [cleaned]
+    if "://" not in cleaned and "\n" not in cleaned and "[" not in cleaned:
+        try:
+            b64 = cleaned.replace("-", "+").replace("_", "/")
+            decoded = base64.b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8", errors="ignore")
+            if decoded.strip():
+                candidates.insert(0, decoded.strip())
+        except Exception:
+            pass
+    for block in candidates:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if lines:
+            return lines
+    return []
+
+
+async def _fetch_fresh_subscription_links(
+    new_sub_id: str,
+    new_subscription_link: str,
+) -> List[str]:
+    """خواندن مستقیم لینک‌ها از مسیرهای کلیدخورده با subId جدید هنگام تاخیر کش endpoint ایمیل."""
+    if new_sub_id:
+        try:
+            sub_resp = await _api_request(
+                "GET",
+                f"/panel/api/clients/subLinks/{quote(new_sub_id, safe='')}",
+                timeout=aiohttp.ClientTimeout(total=10),
+            )
+            if _panel_success(sub_resp) and isinstance(sub_resp.get("obj"), list):
+                items = [str(item).strip() for item in sub_resp["obj"] if isinstance(item, str) and item.strip()]
+                if items:
+                    return items
+        except Exception as sub_api_err:
+            logger.debug("subLinks lookup unavailable for %s: %s", new_sub_id, sub_api_err)
+
+    if new_subscription_link:
+        try:
+            session = await _ensure_session()
+            async with session.get(
+                new_subscription_link,
+                timeout=aiohttp.ClientTimeout(total=8),
+                headers={"User-Agent": "v2rayNG/1.8.5", "Cache-Control": "no-cache"},
+            ) as resp:
+                if resp.status == 200:
+                    parsed = _parse_subscription_payload(await resp.text())
+                    if parsed:
+                        return parsed
+        except Exception as sub_http_err:
+            logger.debug("Direct sub URL lookup unavailable for new subId: %s", sub_http_err)
+    return []
+
+
 async def _fetch_links_with_retry(
     email: str,
     require_nonempty: bool = False,
@@ -2672,14 +2836,12 @@ async def _fetch_links_with_retry(
     delay: float = 0.4,
 ) -> Optional[list]:
     """دریافت لینک‌های کلاینت با تلاش مجدد کوتاه برای جلوگیری از تداخل با ریلود لحظه‌ای Xray در 3X-UI."""
-    links: Optional[list] = None
-    for attempt in range(max(1, retries)):
-        links = await xui_get_client_links(email)
-        if links or not require_nonempty:
-            return links
-        if attempt < retries - 1:
-            await asyncio.sleep(delay)
-    return links
+    delays = (0.0,) + tuple(delay for _ in range(max(0, retries - 1)))
+    return await _poll_client_links(
+        email,
+        is_settled_fn=lambda links: bool(links) or not require_nonempty,
+        delays=delays,
+    )
 
 
 async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int) -> tuple:
@@ -2844,7 +3006,7 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
 
     old_links = await xui_get_client_links(email)
     url_protocols = protocols.intersection(
-        {"vless", "vmess", "trojan", "shadowsocks", "mtproto"}
+        {"vless", "vmess", "trojan", "shadowsocks", "mtproto", "hysteria", "tuic"}
     )
     if url_protocols and not old_links:
         raise RuntimeError("لینک‌های فعلی از پنل قابل دریافت نیستند؛ عملیات متوقف شد")
@@ -2869,28 +3031,7 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
         new_mtproto_secret = (
             f"ee{secrets.token_hex(16)}{mtproto_domain.encode('utf-8').hex()}"
         )
-
-    old_secrets_to_clear: List[str] = []
-    if old_uuid and protocols.intersection({"vless", "vmess", "tuic"}):
-        old_secrets_to_clear.append(old_uuid)
-    if old_password and protocols.intersection({"trojan", "shadowsocks", "tuic"}):
-        old_secrets_to_clear.append(old_password)
-    if old_auth and "hysteria" in protocols:
-        old_secrets_to_clear.append(old_auth)
-    if old_mtproto_secret and "mtproto" in protocols:
-        old_secrets_to_clear.append(old_mtproto_secret)
-    if old_private_key and protocols.intersection({"wireguard", "amneziawg"}):
-        old_secrets_to_clear.append(old_private_key)
-
-    old_secrets_seen_in_links = [
-        secret for secret in old_secrets_to_clear
-        if _link_list_contains_secret(old_links, secret)
-    ]
-    old_uris = _extract_proxy_uri_links(old_links)
-    old_secret_uris = [
-        uri for uri in old_uris
-        if any(_link_list_contains_secret([uri], secret) for secret in old_secrets_to_clear)
-    ]
+        new_payload["secret"] = new_mtproto_secret
 
     if old_uuid or any(protocol in protocols for protocol in ("vless", "vmess", "tuic")):
         new_payload["id"] = await _panel_generate_uuid()
@@ -2911,6 +3052,31 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
             await _panel_generate_wireguard_keypair()
         )
         new_payload["allowedIPsByInbound"] = wireguard_ips
+
+    secret_specs: List[Tuple[str, str, Optional[str]]] = []
+    if old_uuid and protocols.intersection({"vless", "vmess", "tuic"}):
+        secret_specs.append(("uuid", old_uuid, new_payload.get("id")))
+    if old_password and protocols.intersection({"trojan", "shadowsocks", "tuic"}):
+        secret_specs.append(("password", old_password, new_payload.get("password")))
+    if old_auth and "hysteria" in protocols:
+        secret_specs.append(("auth", old_auth, new_payload.get("auth")))
+    if old_mtproto_secret and "mtproto" in protocols:
+        secret_specs.append(("mtproto_secret", old_mtproto_secret, new_mtproto_secret))
+    if old_private_key and protocols.intersection({"wireguard", "amneziawg"}):
+        secret_specs.append(("wireguard_private_key", old_private_key, new_payload.get("privateKey")))
+
+    old_secrets_to_clear = [old_val for _, old_val, _ in secret_specs]
+    active_secret_specs = [
+        (kind, old_val, new_val)
+        for kind, old_val, new_val in secret_specs
+        if _link_list_contains_secret(old_links, old_val)
+    ]
+    old_secrets_seen_in_links = [old_val for _, old_val, _ in active_secret_specs]
+    old_uris = _extract_proxy_uri_links(old_links)
+    old_secret_uris = [
+        uri for uri in old_uris
+        if any(_link_list_contains_secret([uri], secret) for secret in old_secrets_to_clear)
+    ]
 
     attempted_ids = []
     old_order_values = {
@@ -2960,6 +3126,7 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
         fresh_inbounds = await _api_request("GET", "/panel/api/inbounds/list")
         if not _panel_success(fresh_inbounds) or not isinstance(fresh_inbounds.get("obj"), list):
             raise RuntimeError("تأیید نهایی تنظیمات اینباند از پنل ممکن نشد")
+        stale_wg_peer_inbounds: List[int] = []
         for inbound in fresh_inbounds["obj"]:
             if inbound.get("id") not in target_ids:
                 continue
@@ -2976,38 +3143,26 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
                 raise RuntimeError(f"UUID جدید در اینباند {inbound.get('id')} تأیید نشد")
             if protocol in ("trojan", "shadowsocks", "tuic") and client.get("password") != new_payload["password"]:
                 raise RuntimeError(f"رمز جدید در اینباند {inbound.get('id')} تأیید نشد")
-            if protocol in ("wireguard", "amneziawg") and (
-                client.get("privateKey") != new_payload["privateKey"]
-                or client.get("publicKey") != new_payload["publicKey"]
-            ):
-                raise RuntimeError(f"کلید جدید در اینباند {inbound.get('id')} تأیید نشد")
+            if protocol == "hysteria" and client.get("auth") != new_payload["auth"]:
+                raise RuntimeError(f"کلید auth جدید در اینباند {inbound.get('id')} تأیید نشد")
+            if protocol in ("wireguard", "amneziawg"):
+                if (
+                    client.get("privateKey") != new_payload["privateKey"]
+                    or client.get("publicKey") != new_payload["publicKey"]
+                ):
+                    raise RuntimeError(f"کلید جدید در اینباند {inbound.get('id')} تأیید نشد")
+                wg_peers = settings.get("peers")
+                if isinstance(wg_peers, list) and any(
+                    isinstance(peer, dict)
+                    and (
+                        (old_private_key and peer.get("privateKey") == old_private_key)
+                        or (old_payload.get("publicKey") and peer.get("publicKey") == old_payload.get("publicKey"))
+                    )
+                    for peer in wg_peers
+                ):
+                    stale_wg_peer_inbounds.append(inbound.get("id"))
             if protocol == "mtproto" and client.get("secret") != new_mtproto_secret:
                 raise RuntimeError(f"MTProto secret جدید در اینباند {inbound.get('id')} تأیید نشد")
-
-        new_links = await _fetch_links_with_retry(email, require_nonempty=bool(url_protocols))
-        if url_protocols and not new_links:
-            raise RuntimeError("لینک‌های جدید از پنل دریافت نشدند")
-        new_uris = _extract_proxy_uri_links(new_links)
-        has_stale_secret = any(
-            _link_list_contains_secret(new_links, secret)
-            for secret in old_secrets_seen_in_links
-        )
-        has_stale_uri = bool(
-            old_secret_uris and new_uris and set(old_secret_uris).intersection(new_uris)
-        )
-        if has_stale_secret or has_stale_uri:
-            await asyncio.sleep(0.4)
-            new_links = await xui_get_client_links(email) or new_links
-            new_uris = _extract_proxy_uri_links(new_links)
-            has_stale_secret = any(
-                _link_list_contains_secret(new_links, secret)
-                for secret in old_secrets_seen_in_links
-            )
-            has_stale_uri = bool(
-                old_secret_uris and new_uris and set(old_secret_uris).intersection(new_uris)
-            )
-        if has_stale_secret or has_stale_uri:
-            raise RuntimeError("بعضی لینک‌های قبلی هنوز فعال هستند")
 
         new_subscription_link = build_sub_link_from_client(email, verified_client)
         if (
@@ -3015,6 +3170,77 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
             or _subscription_id_from_link(new_subscription_link) != new_sub_id
         ):
             raise RuntimeError("لینک اشتراک جدید از subId تأییدشده ساخته نشد")
+
+        def _forward_links_settled(candidate_links: Optional[list]) -> bool:
+            if url_protocols and not candidate_links:
+                return False
+            stale_k, _, stale_u = _inspect_links_for_rotation(
+                candidate_links, active_secret_specs, old_secret_uris
+            )
+            return not stale_k and not stale_u
+
+        new_links = await _poll_client_links(email, _forward_links_settled)
+        stale_kinds, stale_schemes, stale_uri_schemes = _inspect_links_for_rotation(
+            new_links, active_secret_specs, old_secret_uris
+        )
+        if (url_protocols and not new_links) or stale_kinds or stale_uri_schemes:
+            # Verify against the brand-new subId endpoints in case email-keyed /clients/links is cached.
+            sub_links = await _fetch_fresh_subscription_links(new_sub_id, new_subscription_link)
+            sub_stale_kinds, sub_stale_schemes, sub_stale_uri_schemes = _inspect_links_for_rotation(
+                sub_links, active_secret_specs, old_secret_uris
+            )
+            specs_to_confirm = [
+                spec for spec in active_secret_specs
+                if (url_protocols and not new_links) or spec[0] in stale_kinds
+            ]
+            if not specs_to_confirm:
+                specs_to_confirm = active_secret_specs
+            missing_confirm_kinds = [
+                kind for kind, _, new_val in specs_to_confirm
+                if not new_val or not _link_list_contains_secret(sub_links, new_val)
+            ]
+            if (
+                sub_links
+                and not sub_stale_kinds
+                and not sub_stale_uri_schemes
+                and not missing_confirm_kinds
+            ):
+                logger.warning(
+                    "Panel /clients/links/%s returned stale links after DB update "
+                    "(stale_kinds=%s, stale_schemes=%s, stale_uri_schemes=%s); "
+                    "fresh subId (%s) links verified rotated (%s links)",
+                    email,
+                    stale_kinds,
+                    stale_schemes,
+                    stale_uri_schemes,
+                    new_sub_id,
+                    len(sub_links),
+                )
+                new_links = sub_links
+            else:
+                logger.error(
+                    "Link rotation link-check failed for order #%s (%s): protocols=%s target_ids=%s "
+                    "old_links_count=%s new_links_count=%s stale_kinds=%s stale_schemes=%s "
+                    "stale_uri_schemes=%s stale_wg_peer_inbounds=%s sub_links_count=%s "
+                    "sub_stale_kinds=%s sub_stale_schemes=%s sub_missing_confirm=%s",
+                    order_id,
+                    email,
+                    sorted(protocols),
+                    sorted(target_ids),
+                    len(old_links or []),
+                    len(new_links or []),
+                    stale_kinds,
+                    stale_schemes,
+                    stale_uri_schemes,
+                    stale_wg_peer_inbounds,
+                    len(sub_links),
+                    sub_stale_kinds,
+                    sub_stale_schemes,
+                    missing_confirm_kinds,
+                )
+                if url_protocols and not new_links:
+                    raise RuntimeError("لینک‌های جدید از پنل دریافت نشدند")
+                raise RuntimeError("بعضی لینک‌های قبلی هنوز فعال هستند")
 
         for related_order in related_orders:
             related_order["config_link"] = new_subscription_link
@@ -3109,7 +3335,6 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
                         if any(restored.get(field) != expected.get(field) for field in credential_fields):
                             rollback_errors.append(inbound_id)
 
-                restored_links = await _fetch_links_with_retry(email, require_nonempty=bool(old_links))
                 if old_links:
                     new_secrets_generated = [
                         val for val in (
@@ -3121,15 +3346,24 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
                         )
                         if val
                     ]
-                    new_secret_leaked = any(
-                        _link_list_contains_secret(restored_links, secret)
-                        for secret in new_secrets_generated
+
+                    def _rollback_links_settled(candidate_links: Optional[list]) -> bool:
+                        if not candidate_links:
+                            return False
+                        leaked = any(
+                            _link_list_contains_secret(candidate_links, secret)
+                            for secret in new_secrets_generated
+                        )
+                        missing_old = any(
+                            not _link_list_contains_secret(candidate_links, secret)
+                            for secret in old_secrets_seen_in_links
+                        )
+                        return not leaked and not missing_old
+
+                    restored_links = await _poll_client_links(
+                        email, _rollback_links_settled, delays=(0.0, 0.5, 0.9, 1.2)
                     )
-                    missing_old_secret = any(
-                        not _link_list_contains_secret(restored_links, secret)
-                        for secret in old_secrets_seen_in_links
-                    )
-                    if not restored_links or new_secret_leaked or missing_old_secret:
+                    if not _rollback_links_settled(restored_links):
                         rollback_errors.append("subscription-links")
             except Exception as rollback_verification_error:
                 logger.error(
@@ -3151,10 +3385,7 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
             ) from operation_error
         raise RuntimeError(f"{operation_error}; تغییرات پنل بازگردانی شد") from operation_error
 
-    for cached_order_id in list(CONFIG_LINKS_CACHE):
-        cached_order = orders.get(str(cached_order_id), orders.get(cached_order_id))
-        if any(cached_order is item for item in related_orders):
-            CONFIG_LINKS_CACHE.pop(cached_order_id, None)
+    invalidate_client_links_cache(email=email)
     return new_subscription_link, new_links or []
 
 
@@ -3167,12 +3398,39 @@ _LAST_ONLINE_CACHE: Dict[str, Any] = {"data": None, "time": 0.0}
 _ONLINE_CACHE_TTL = 8.0
 
 
-def invalidate_panel_caches() -> None:
+def invalidate_client_links_cache(
+    email: Optional[str] = None,
+    user_id: Optional[int] = None,
+) -> None:
+    """Clear cached client subscription/config links matching email or user_id."""
+    if not email and user_id is None:
+        CONFIG_LINKS_CACHE.clear()
+        return
+    clean_email = str(email or "").strip()
+    for cached_order_id in list(CONFIG_LINKS_CACHE):
+        entry = CONFIG_LINKS_CACHE.get(cached_order_id) or {}
+        cached_email = str(entry.get("email") or "").strip()
+        cached_order = orders.get(str(cached_order_id), orders.get(cached_order_id))
+        order_email = str((cached_order or {}).get("email") or "").strip()
+        order_uid = (cached_order or {}).get("user_id")
+        if (
+            (clean_email and (cached_email == clean_email or order_email == clean_email))
+            or (user_id is not None and order_uid == user_id)
+        ):
+            CONFIG_LINKS_CACHE.pop(cached_order_id, None)
+
+
+def invalidate_panel_caches(
+    email: Optional[str] = None,
+    user_id: Optional[int] = None,
+) -> None:
     """Clear short-lived panel caches after mutating client/inbound state."""
     INBOUND_CACHE["loaded"] = False
     INBOUND_CACHE["time"] = 0.0
     _ONLINE_CLIENTS_CACHE["time"] = 0.0
     _LAST_ONLINE_CACHE["time"] = 0.0
+    if email or user_id is not None:
+        invalidate_client_links_cache(email=email, user_id=user_id)
 
 
 def _normalize_timestamp_ms(raw: Any) -> int:
@@ -3623,6 +3881,7 @@ __all__ = [
     "get_order_admin_ip_cap",
     "get_order_admin_hwid_cap",
     "match_order_category_by_inbounds",
+    "invalidate_client_links_cache",
     "invalidate_panel_caches",
     "reset_panel_rate_limits",
     # Client CRUD & Traffic

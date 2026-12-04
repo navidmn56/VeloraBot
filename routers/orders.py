@@ -100,6 +100,7 @@ from services.panel_api import (
     resolve_order_inbounds,
     find_email_by_sub_id,
     _subscription_id_from_link,
+    invalidate_client_links_cache,
 )
 from sms_payment_system import sms_payment_manager
 from strings import t
@@ -569,6 +570,8 @@ async def extend_service(
             'status': 'approved',
             'updated_at': now_tehran_iso(),
             'is_active_in_panel': True,
+            'user_paused': False,
+            'admin_disabled': False,
         }
         if new_ip_limit is not None:
             update_data['admin_ip_limit'] = new_ip_limit
@@ -589,6 +592,7 @@ async def extend_service(
             update_data['package_id'] = new_package_id
 
         update_order(order_id, **update_data)
+        invalidate_client_links_cache(email=email)
 
         if selected_inbounds:
             save_user_inbound_selection(user_id, selected_inbounds)

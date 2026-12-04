@@ -226,6 +226,7 @@ from services.panel_api import (
     ensure_sub_base_url,
     get_sub_base_url,
     xui_delete_client,
+    invalidate_client_links_cache,
 )
 
 
@@ -1557,6 +1558,8 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
             preserved_user_ip_limit = None
             preserved_admin_hwid_limit = None
             preserved_reset_usage = None
+            preserved_user_paused = False
+            preserved_admin_disabled = False if is_active else True
 
             if old_info:
                 preserved_category_id = old_info.get('category_id')
@@ -1571,6 +1574,11 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
                 preserved_user_ip_limit = old_info.get('user_ip_limit')
                 preserved_admin_hwid_limit = old_info.get('admin_hwid_limit')
                 preserved_reset_usage = old_info.get('reset_usage')
+                if not is_active:
+                    preserved_user_paused = bool(old_info.get('user_paused'))
+                    preserved_admin_disabled = bool(
+                        old_info.get('admin_disabled', not preserved_user_paused)
+                    )
 
             if preserved_category_id is None and inbound_ids:
                 try:
@@ -1620,6 +1628,8 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
                 **({'admin_hwid_limit': preserved_admin_hwid_limit} if preserved_admin_hwid_limit is not None else {}),
                 **({'reset_usage': preserved_reset_usage} if preserved_reset_usage is not None else {}),
                 'is_active_in_panel': is_active,
+                'user_paused': preserved_user_paused,
+                'admin_disabled': preserved_admin_disabled,
                 'is_test': is_test,
                 'volume_unit': 'GB',
                 # ✅ اینا رو اضافه کن - اطلاعات بسته آماده
@@ -1654,6 +1664,7 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
             stats['approved'] += wg_sync_res.get('active', 0)
             stats['deleted'] += wg_sync_res.get('deleted', 0)
             stats['total_checked'] += wg_sync_res.get('checked', 0)
+        invalidate_client_links_cache()
         await save_all_async()
         logger.info('✅ Database saved successfully')
         logger.info("=" * 60)
@@ -1914,6 +1925,11 @@ async def sync_user_configs(user_id: int) -> dict:
             except Exception as cat_err:
                 logger.debug(f"Auto category match skipped for user sync {email}: {cat_err}")
 
+        u_user_paused = False if is_active else bool(old_info.get('user_paused') if old_info else False)
+        u_admin_disabled = False if is_active else (
+            bool(old_info.get('admin_disabled', not u_user_paused)) if old_info else True
+        )
+
         orders[str(order_id)] = {
             'order_id': order_id,
             'user_id': user_id,
@@ -1949,6 +1965,8 @@ async def sync_user_configs(user_id: int) -> dict:
             **({'admin_hwid_limit': old_info['admin_hwid_limit']} if old_info and old_info.get('admin_hwid_limit') is not None else {}),
             **({'reset_usage': old_info['reset_usage']} if old_info and old_info.get('reset_usage') is not None else {}),
             'is_active_in_panel': is_active,
+            'user_paused': u_user_paused,
+            'admin_disabled': u_admin_disabled,
             'is_test': is_test,
             'volume_unit': 'GB',
             'category_id': u_cat_id,
@@ -1978,6 +1996,7 @@ async def sync_user_configs(user_id: int) -> dict:
     stats['approved'] += max(0, wg_checked - wg_deleted)
 
     # ─── 9. ذخیره ───
+    invalidate_client_links_cache(user_id=user_id)
     save_all()
     logger.info(f"✅ [sync_user_configs] user={user_id} stats={stats}")
     return stats

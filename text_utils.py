@@ -220,59 +220,79 @@ def format_jalali_datetime(
     return base
 
 
+def _format_data_size_gb(gb_val: float, lang: str = "fa") -> str:
+    """Format gigabyte float value cleanly into MB, GB, or TB."""
+    safe_gb = max(0.0, float(gb_val or 0.0))
+    if safe_gb >= 1024:
+        tb_val = safe_gb / 1024
+        val = f"{tb_val:.2f}".rstrip('0').rstrip('.')
+        return t("i18n_volume_tb_format", lang, fa_parts=lambda: (val,), en_parts=lambda: (val,))
+    if safe_gb >= 1:
+        val = f"{safe_gb:.1f}".rstrip('0').rstrip('.')
+        return t("i18n_volume_gig_format", lang, fa_parts=lambda: (val,), en_parts=lambda: (val,))
+    value = f"{safe_gb * 1024:.0f}"
+    return t("i18n_volume_mb_format", lang, fa_parts=lambda: (value,), en_parts=lambda: (value,))
+
+
 def format_online_status_line(
     online_status: Optional[Dict[str, Any]],
     lang: str = "fa",
+    is_enabled: Optional[bool] = None,
 ) -> str:
-    """Build inline connection status line only when online now or lastOnline > 0."""
-    if not isinstance(online_status, dict):
-        return ""
-
-    if online_status.get("is_online"):
-        if lang == "fa":
-            return "\n🟢 وضعیت: آنلاین"
-        return "\n🟢 Status: Online"
-
+    """Build inline connection status line including on/off state, online state, and lastOnline."""
     last_ms = 0
-    try:
-        last_ms = int(online_status.get("last_online_ms") or 0)
-    except (TypeError, ValueError):
-        last_ms = 0
-    if last_ms <= 0:
-        return ""
+    if isinstance(online_status, dict):
+        try:
+            last_ms = int(online_status.get("last_online_ms") or 0)
+        except (TypeError, ValueError):
+            last_ms = 0
 
-    dt = parse_tehran_datetime(last_ms)
-    if dt is None:
-        return ""
+    is_online = bool(isinstance(online_status, dict) and online_status.get("is_online"))
 
-    now_ref = datetime.now(TEHRAN_TZ) if TEHRAN_TZ is not None else datetime.now()
-    elapsed_sec = max(0, int((now_ref - dt).total_seconds()))
+    last_line = ""
+    if not is_online and last_ms > 0:
+        dt = parse_tehran_datetime(last_ms)
+        if dt is not None:
+            now_ref = datetime.now(TEHRAN_TZ) if TEHRAN_TZ is not None else datetime.now()
+            elapsed_sec = max(0, int((now_ref - dt).total_seconds()))
+            if lang == "fa":
+                if elapsed_sec < 90:
+                    when_str = "چند لحظه پیش"
+                elif elapsed_sec < 3600:
+                    mins = max(1, elapsed_sec // 60)
+                    when_str = f"{to_persian_digits(mins)} دقیقه پیش"
+                elif elapsed_sec < 86400:
+                    hours = max(1, elapsed_sec // 3600)
+                    when_str = f"{to_persian_digits(hours)} ساعت پیش"
+                else:
+                    jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
+                    when_str = to_persian_digits(
+                        f"{jd} {PERSIAN_MONTHS_FA[jm - 1]} ساعت {dt.hour:02d}:{dt.minute:02d}"
+                    )
+                last_line = f"\n🕒 آخرین اتصال: {when_str}"
+            else:
+                if elapsed_sec < 90:
+                    when_en = "Just now"
+                elif elapsed_sec < 3600:
+                    when_en = f"{max(1, elapsed_sec // 60)}m ago"
+                elif elapsed_sec < 86400:
+                    when_en = f"{max(1, elapsed_sec // 3600)}h ago"
+                else:
+                    when_en = f"{dt.day:02d} {GREGORIAN_MONTHS_EN[dt.month - 1]} {dt.hour:02d}:{dt.minute:02d}"
+                last_line = f"\n🕒 Last online: {when_en}"
 
-    if lang == "fa":
-        if elapsed_sec < 90:
-            when_str = "چند لحظه پیش"
-        elif elapsed_sec < 3600:
-            mins = max(1, elapsed_sec // 60)
-            when_str = f"{to_persian_digits(mins)} دقیقه پیش"
-        elif elapsed_sec < 86400:
-            hours = max(1, elapsed_sec // 3600)
-            when_str = f"{to_persian_digits(hours)} ساعت پیش"
-        else:
-            jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
-            when_str = to_persian_digits(
-                f"{jd} {PERSIAN_MONTHS_FA[jm - 1]} ساعت {dt.hour:02d}:{dt.minute:02d}"
-            )
-        return f"\n🕒 آخرین اتصال: {when_str}"
+    if is_enabled is False:
+        head = "\n🔴 وضعیت: خاموش" if lang == "fa" else "\n🔴 Status: Off"
+        return head + last_line
 
-    if elapsed_sec < 90:
-        when_en = "Just now"
-    elif elapsed_sec < 3600:
-        when_en = f"{max(1, elapsed_sec // 60)}m ago"
-    elif elapsed_sec < 86400:
-        when_en = f"{max(1, elapsed_sec // 3600)}h ago"
-    else:
-        when_en = f"{dt.day:02d} {GREGORIAN_MONTHS_EN[dt.month - 1]} {dt.hour:02d}:{dt.minute:02d}"
-    return f"\n🕒 Last online: {when_en}"
+    if is_online:
+        return "\n🟢 وضعیت: آنلاین" if lang == "fa" else "\n🟢 Status: Online"
+
+    if is_enabled is True:
+        head = "\n🟢 وضعیت: روشن" if lang == "fa" else "\n🟢 Status: On"
+        return head + last_line
+
+    return last_line
 
 
 def format_traffic_info(
@@ -327,29 +347,38 @@ def format_traffic_info(
         except Exception:
             pass
 
-    online_line = format_online_status_line(online_status, lang=lang)
+    is_enabled = bool(client.get("enable", True))
+    online_line = format_online_status_line(online_status, lang=lang, is_enabled=is_enabled)
+
+    traffic_src = traffic if isinstance(traffic, dict) else (client if ("up" in client or "down" in client or "total" in client) else None)
+    used_bytes = 0
+    if isinstance(traffic_src, dict):
+        up_b = traffic_src.get("up", 0) or 0
+        down_b = traffic_src.get("down", 0) or 0
+        used_bytes = up_b + down_b
+        if used_bytes <= 0 and (traffic_src.get("total", 0) or 0) > 0:
+            used_bytes = traffic_src.get("total", 0) or 0
+    used_gb = max(0.0, used_bytes / (1024 ** 3))
 
     if total_bytes == 0:
+        if traffic_src is not None:
+            used_str = _format_data_size_gb(used_gb, lang)
+            return t(
+                'i18n_unlimited_usage_summary',
+                lang,
+                fa_parts=lambda: (f'{download_emoji}', used_str, f'{time_emoji}', f'{time_left_text}'),
+                en_parts=lambda: (f'{download_emoji}', used_str, f'{time_emoji}', f'{time_left_text}'),
+            ) + online_line
         return t('expiry_cfd17e0b09', lang, fa_parts=lambda: (f'{time_emoji}', f'{time_left_text}'), en_parts=lambda: (f'{time_emoji}', f'{time_left_text}')) + online_line
 
     total_gb = total_bytes / (1024 ** 3)
-    up = traffic.get("up", 0) / (1024 ** 3) if traffic else 0
-    down = traffic.get("down", 0) / (1024 ** 3) if traffic else 0
-    used_gb = up + down
     percent = (used_gb / total_gb * 100) if total_gb > 0 else 0
     percent = min(percent, 100)
     percent_int = int(round(percent))
     bar = progress_bar(percent, length=10)
 
-    def fmt_size(gb_val):
-        if gb_val >= 1:
-            val = f"{gb_val:.1f}".rstrip('0').rstrip('.')
-            return t("i18n_volume_gig_format", lang, fa_parts=lambda: (val,), en_parts=lambda: (val,))
-        value = f"{gb_val * 1024:.0f}"
-        return t("i18n_volume_mb_format", lang, fa_parts=lambda: (value,), en_parts=lambda: (value,))
-
-    used_str = fmt_size(used_gb)
-    total_str = fmt_size(total_gb)
+    used_str = _format_data_size_gb(used_gb, lang)
+    total_str = _format_data_size_gb(total_gb, lang)
     percent_str = f"{percent_int}{t('i18n_percent_sign', lang)}"
     if lang == "fa":
         percent_str = to_persian_digits(percent_str)

@@ -2687,6 +2687,8 @@ async def admin_order_toggle_enable(callback: CallbackQuery):
         order_id,
         is_active_in_panel=new_enable,
         status=new_status,
+        admin_disabled=(not new_enable),
+        user_paused=False,
         updated_at=now_tehran_iso(),
     )
     msg = (
@@ -3611,6 +3613,8 @@ async def admin_order_extend_apply(callback: CallbackQuery):
             "days": final_days_disp,
             "status": "approved",
             "is_active_in_panel": True,
+            "user_paused": False,
+            "admin_disabled": False,
             "renewal_count": int(order.get("renewal_count") or 0) + 1,
             "last_renewed": now_tehran().isoformat(),
             "expiry_date": (now_tehran() + timedelta(days=final_days_disp)).isoformat(),

@@ -14,7 +14,7 @@ import sys
 from io import BytesIO
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 from aiogram import Router, F, Bot
@@ -141,6 +141,7 @@ from services.panel_api import (
     xui_delete_client_hwid,
     xui_clear_client_hwids,
     xui_update_client_fields,
+    invalidate_panel_caches,
     get_order_admin_ip_cap,
     get_order_admin_hwid_cap,
     get_order_client_email,
@@ -353,13 +354,129 @@ async def _fetch_proxy_from_subscription(sub_link: str) -> Optional[str]:
     return None
 
 
-async def _get_order_telegram_proxy(order_id: int) -> Optional[str]:
-    """یافتن لینک پروکسی تلگرام برای سفارش"""
+def _normalize_telegram_proxy_url(link: str) -> str:
+    clean = str(link or "").strip()
+    if clean.lower().startswith("t.me/"):
+        return f"https://{clean}"
+    return clean
+
+
+def _resolve_inbound_public_host(
+    inbound: dict,
+    fallback_hosts: Optional[List[str]] = None,
+) -> Optional[str]:
+    """استخراج هاست/آی‌پی عمومی اینباند با همان اولویت‌بندی shareAddrStrategy در 3X-UI."""
+    local_hosts = {"0.0.0.0", "::", "*", "127.0.0.1", "::1", "localhost"}
+    strategy = str(inbound.get("shareAddrStrategy", "node") or "node").lower()
+    custom_host = inbound.get("shareAddr")
+    node_host = inbound.get("nodeAddress")
+    listen_host = inbound.get("listen")
+    candidates: List[Any] = []
+    if strategy == "custom":
+        candidates.extend((custom_host, node_host, listen_host))
+    elif strategy == "listen":
+        candidates.extend((listen_host, node_host, custom_host))
+    else:
+        candidates.extend((node_host, listen_host, custom_host))
+    if fallback_hosts:
+        candidates.extend(fallback_hosts)
     try:
-        links, _ = await _get_cached_config_links(order_id)
+        panel_host = urlsplit(
+            app_config.SENAI_PANEL_URL
+            if "://" in str(app_config.SENAI_PANEL_URL or "")
+            else f"//{app_config.SENAI_PANEL_URL or ''}"
+        ).hostname
+        if panel_host:
+            candidates.append(panel_host)
+    except Exception:
+        pass
+    for candidate in candidates:
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        parsed = urlsplit(candidate.strip() if "://" in candidate else f"//{candidate.strip()}")
+        host = parsed.hostname
+        if not host or host.lower() in local_hosts:
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(host)
+            if ip_obj.is_loopback or ip_obj.is_unspecified or ip_obj.is_private:
+                continue
+        except ValueError:
+            pass
+        return host
+    return None
+
+
+async def _find_order_mtproto_proxy_from_inbounds(
+    order: dict,
+    email: str,
+    existing_links: Optional[List[str]] = None,
+    force_refresh: bool = False,
+) -> Optional[str]:
+    """فال‌بک استخراج پروکسی MTProto مستقیم از اینباندهای پنل وقتی در links/sub برنگردد."""
+    try:
+        inbounds = await xui_get_inbounds(force_refresh=force_refresh, include_disabled=False)
+    except Exception as e:
+        logger.debug(f"Failed fetching inbounds for MTProto proxy lookup: {e}")
+        return None
+    if not inbounds:
+        return None
+
+    fallback_hosts = _get_wireguard_fallback_hosts(order, existing_links or [])
+    for inbound in inbounds:
+        if not isinstance(inbound, dict) or not inbound.get("enable", True):
+            continue
+        if str(inbound.get("protocol", "")).lower() != "mtproto":
+            continue
+        try:
+            settings = _decode_inbound_settings(inbound)
+        except Exception:
+            continue
+        clients = settings.get("clients")
+        if not isinstance(clients, list):
+            clients = settings.get("users")
+        if not isinstance(clients, list):
+            continue
+        matched = next(
+            (
+                c for c in clients
+                if isinstance(c, dict)
+                and (c.get("email") == email or c.get("user") == email)
+                and c.get("enable", True)
+            ),
+            None,
+        )
+        if not matched:
+            continue
+        secret = str(matched.get("secret") or settings.get("secret") or "").strip()
+        try:
+            port = int(inbound.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        host = _resolve_inbound_public_host(inbound, fallback_hosts=fallback_hosts)
+        if secret and 1 <= port <= 65535 and host:
+            return f"https://t.me/proxy?server={quote(host, safe='')}&port={port}&secret={quote(secret, safe='')}"
+    return None
+
+
+async def _get_order_telegram_proxy(order_id: int, force_refresh: bool = False) -> Optional[str]:
+    """یافتن لینک پروکسی تلگرام برای سفارش (با بروزرسانی خودکار در صورت نبودن پروکسی در کش)."""
+    try:
+        if not force_refresh and order_id in CONFIG_LINKS_CACHE:
+            cached = CONFIG_LINKS_CACHE[order_id]
+            cached_links = cached.get('links') or []
+            for link in cached_links:
+                if _is_telegram_proxy(link):
+                    return _normalize_telegram_proxy_url(link)
+            # اگر در کش هیچ پروکسی نبود و بیش از ۱۰ ثانیه گذشته، از پنل مجدد بررسی شود
+            cached_ts = cached.get('timestamp')
+            if not isinstance(cached_ts, datetime) or (datetime.now() - cached_ts).total_seconds() >= 10:
+                force_refresh = True
+
+        links, _ = await _get_cached_config_links(order_id, force_refresh=force_refresh)
         for link in links:
             if _is_telegram_proxy(link):
-                return link
+                return _normalize_telegram_proxy_url(link)
     except Exception as e:
         logger.debug(f"Error checking Telegram proxy for order #{order_id}: {e}")
     return None
@@ -386,16 +503,15 @@ async def _get_cached_config_links(order_id: int, force_refresh: bool = False):
         if raw_links:
             for link in raw_links:
                 if isinstance(link, str) and (
-                    link.startswith('vless://') or
-                    link.startswith('vmess://') or
-                    link.startswith('trojan://') or
-                    link.startswith('ss://') or
+                    link.startswith(('vless://', 'vmess://', 'trojan://', 'ss://', 'hysteria://', 'hysteria2://', 'hy2://', 'tuic://')) or
                     _is_telegram_proxy(link)
                 ):
-                    links.append(link.strip())
+                    normalized = _normalize_telegram_proxy_url(link) if _is_telegram_proxy(link) else link.strip()
+                    if normalized not in links:
+                        links.append(normalized)
 
         wg_fallbacks = _get_wireguard_fallback_hosts(order, links)
-        for wireguard in await _get_order_wireguard_clients(order_id):
+        for wireguard in await _get_order_wireguard_clients(order_id, force_refresh=force_refresh):
             try:
                 links.append(
                     build_wireguard_config(
@@ -412,13 +528,26 @@ async def _get_cached_config_links(order_id: int, force_refresh: bool = False):
                     error,
                 )
 
-    # اگر پروکسی تلگرام در لینک‌های دریافتی نبود، بررسی ساب کاربر
+    # اگر پروکسی تلگرام در لینک‌های دریافتی نبود، بررسی ساب‌ها و در نهایت اینباندهای MTProto پنل
     if not any(_is_telegram_proxy(l) for l in links):
-        sub_link = order.get('sub_link') or order.get('config_link')
-        if sub_link and isinstance(sub_link, str) and sub_link.startswith('http'):
+        candidate_subs = []
+        for candidate in (order.get('sub_link'), order.get('config_link')):
+            if isinstance(candidate, str) and candidate.startswith(('http://', 'https://')) and candidate not in candidate_subs:
+                candidate_subs.append(candidate)
+        for sub_link in candidate_subs:
             proxy_from_sub = await _fetch_proxy_from_subscription(sub_link)
-            if proxy_from_sub and proxy_from_sub not in links:
-                links.append(proxy_from_sub)
+            if proxy_from_sub:
+                norm_proxy = _normalize_telegram_proxy_url(proxy_from_sub)
+                if norm_proxy not in links:
+                    links.append(norm_proxy)
+                break
+
+    if not any(_is_telegram_proxy(l) for l in links) and email and is_senai_panel_enabled():
+        inbound_proxy = await _find_order_mtproto_proxy_from_inbounds(
+            order, email, existing_links=links, force_refresh=force_refresh
+        )
+        if inbound_proxy and inbound_proxy not in links:
+            links.append(inbound_proxy)
 
     if not links and order.get('config_link'):
         links = [order['config_link']]
@@ -442,6 +571,7 @@ def get_config_view_keyboard(
     lang: str = "fa",
     wireguard_available: bool = False,
     telegram_proxy_url: Optional[str] = None,
+    show_advanced: bool = True,
 ) -> InlineKeyboardMarkup:
     """ساخت کیبورد نمایش کانفیگ با دکمه‌های پلتفرم"""
 
@@ -519,8 +649,8 @@ def get_config_view_keyboard(
             style="primary",
         )])
 
-    # ─── تنظیمات پیشرفته (زیر وایرگارد / پروکسی تلگرام با تم آبی) ───
-    if order and order.get("status") in ("approved", "inactive") and order.get("email"):
+    # ─── تنظیمات پیشرفته (زیر وایرگارد / پروکسی تلگرام با تم آبی؛ مخفی هنگام تحویل اولیه) ───
+    if show_advanced and order and order.get("status") in ("approved", "inactive") and order.get("email"):
         from services.wg_panel_service import is_wg_panel_order as _is_wg_kb
         if not _is_wg_kb(order):
             buttons.append([InlineKeyboardButton(
@@ -820,7 +950,8 @@ async def send_config_with_qr_option(
     days: int,
     price: int,
     config_link: str,
-    lang: str = "fa"
+    lang: str = "fa",
+    show_advanced: bool = False,
 ):
     """ارسال کانفیگ با QR Code"""
     bot = get_bot()
@@ -834,6 +965,11 @@ async def send_config_with_qr_option(
         'price': price,
         'config_link': config_link
     }
+    initial_orders = user_states[chat_id].setdefault('initial_delivery_orders', set())
+    if show_advanced:
+        initial_orders.discard(order_id)
+    else:
+        initial_orders.add(order_id)
 
     order = orders.get(str(order_id))
     from services.wg_panel_service import is_wg_panel_order, wg_deliver_config
@@ -885,6 +1021,7 @@ async def send_config_with_qr_option(
                     order_id, show_qr=True, lang=lang,
                     wireguard_available=wireguard_available,
                     telegram_proxy_url=telegram_proxy_url,
+                    show_advanced=show_advanced,
                 )
             )
         logger.info(f"QR Code for order #{order_id} to user {chat_id} sent")
@@ -899,6 +1036,7 @@ async def send_config_with_qr_option(
                     order_id, show_qr=False, lang=lang,
                     wireguard_available=wireguard_available,
                     telegram_proxy_url=telegram_proxy_url,
+                    show_advanced=show_advanced,
                 )
             )
 
@@ -908,6 +1046,7 @@ async def _render_single_config_text(
     order_id: int,
     order: dict,
     lang: str,
+    show_advanced: bool = True,
 ):
     """نمایش صفحه متنی کانفیگ با ویرایش پیام قبلی (بدون تولید خودکار عکس QR)."""
     user_id = callback.from_user.id
@@ -1019,6 +1158,7 @@ async def _render_single_config_text(
         lang=lang,
         wireguard_available=wireguard_available,
         telegram_proxy_url=telegram_proxy_url,
+        show_advanced=show_advanced,
     )
 
     try:
@@ -1066,6 +1206,7 @@ async def platform_back_to_config(callback: CallbackQuery):
         )
         return
 
+    is_initial_delivery = order_id in (user_states.get(callback.from_user.id, {}).get("initial_delivery_orders") or ())
     from services.wg_panel_service import is_wg_panel_order as _is_wg_back
     if show_qr and not _is_wg_back(order):
         try:
@@ -1080,9 +1221,10 @@ async def platform_back_to_config(callback: CallbackQuery):
             order.get("price", 0),
             order.get("config_link") or order.get("wg_config_text"),
             lang,
+            show_advanced=not is_initial_delivery,
         )
     else:
-        await _render_single_config_text(callback, order_id, order, lang)
+        await _render_single_config_text(callback, order_id, order, lang, show_advanced=not is_initial_delivery)
     await callback.answer()
 
 
@@ -1779,7 +1921,7 @@ async def my_configs(callback: CallbackQuery):
 
     lang = get_user(user_id).get('lang', 'fa')
     user_state = user_states.get(user_id, {})
-    for k in ("is_extend", "extend_order_id", "current_volume", "current_days"):
+    for k in ("is_extend", "extend_order_id", "current_volume", "current_days", "initial_delivery_orders"):
         user_state.pop(k, None)
 
     try:
@@ -2290,7 +2432,11 @@ async def view_single_config(callback: CallbackQuery):
         await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
         return
 
-    await _render_single_config_text(callback, order_id, order, lang)
+    initial_set = user_states.get(user_id, {}).get("initial_delivery_orders")
+    if isinstance(initial_set, set):
+        initial_set.discard(order_id)
+
+    await _render_single_config_text(callback, order_id, order, lang, show_advanced=True)
     await safe_answer(callback)
 
 
@@ -2337,6 +2483,34 @@ def _sync_order_admin_caps(order: dict, client_info: Optional[dict] = None) -> T
         order["admin_hwid_limit"] = admin_max_hwid
         schedule_save(1.0)
     return admin_max_ip, admin_max_hwid
+
+
+def _is_order_unlimited(order: Optional[dict], client_info: Optional[dict] = None) -> bool:
+    """Return True for unlimited-volume configs (`totalGB == 0` / `volume == 0`) regardless of origin."""
+    if _is_test_order(order):
+        return False
+    if isinstance(client_info, dict) and "totalGB" in client_info:
+        try:
+            return int(client_info.get("totalGB") or 0) <= 0
+        except (TypeError, ValueError):
+            pass
+    try:
+        return float((order or {}).get("volume") or 0) <= 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_order_multiuser(order: Optional[dict], client_info: Optional[dict] = None) -> bool:
+    """Return True when the plan was provisioned with a multi-user (>1 IP/HWID) cap."""
+    admin_max_ip, admin_max_hwid = _sync_order_admin_caps(order or {}, client_info)
+    if admin_max_ip > 1 or admin_max_hwid > 1:
+        return True
+    try:
+        if int((order or {}).get("ip_limit") or 0) > 1:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
 
 
 async def _validate_user_advanced_order(
@@ -2398,58 +2572,84 @@ async def _render_advanced_settings_menu(
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return
 
-    admin_max_ip, admin_max_hwid = _sync_order_admin_caps(order, client_info)
+    admin_max_ip, _ = _sync_order_admin_caps(order, client_info)
+    is_unlimited = _is_order_unlimited(order, client_info)
+    is_multiuser = _is_order_multiuser(order, client_info)
+    panel_enabled = bool(client_info.get("enable", True))
     current_ip = int(client_info.get("limitIp") or 0)
     current_hwid = int(client_info.get("limitHwid") or 0)
-    _, remaining_resets = _get_user_reset_quota(order)
 
     if lang == "fa":
-        if admin_max_ip > 0:
-            ip_str = f"{to_persian_digits(current_ip)} از {to_persian_digits(admin_max_ip)} کاربر"
+        status_str = "🟢 <b>روشن</b>" if panel_enabled else "🔴 <b>خاموش</b>"
+        if is_unlimited or is_multiuser:
+            text = (
+                f"⚙️ <b>تنظیمات پیشرفته سرویس #{to_persian_digits(order_id)}</b>\n\n"
+                f"🔌 وضعیت سرویس: {status_str}\n\n"
+                f"<i>بخش مورد نظر را انتخاب کن:</i>"
+            )
         else:
             ip_str = "♾️ نامحدود" if current_ip == 0 else f"{to_persian_digits(current_ip)} کاربر"
-        hwid_str = "خاموش" if current_hwid == 0 else f"{to_persian_digits(current_hwid)} دستگاه"
-        text = (
-            f"⚙️ <b>تنظیمات پیشرفته سرویس #{to_persian_digits(order_id)}</b>\n\n"
-            f"🌐 کاربر همزمان: <b>{ip_str}</b>\n"
-            f"📱 محدودیت دستگاه: <b>{hwid_str}</b>\n\n"
-            f"<i>بخش مورد نظر را انتخاب کن:</i>"
-        )
+            hwid_str = "خاموش" if current_hwid == 0 else f"{to_persian_digits(current_hwid)} دستگاه"
+            text = (
+                f"⚙️ <b>تنظیمات پیشرفته سرویس #{to_persian_digits(order_id)}</b>\n\n"
+                f"🔌 وضعیت سرویس: {status_str}\n"
+                f"🌐 کاربر همزمان: <b>{ip_str}</b>\n"
+                f"📱 محدودیت دستگاه: <b>{hwid_str}</b>\n\n"
+                f"<i>بخش مورد نظر را انتخاب کن:</i>"
+            )
     else:
-        if admin_max_ip > 0:
-            ip_str = f"{current_ip} of {admin_max_ip}"
+        status_str = "🟢 <b>On</b>" if panel_enabled else "🔴 <b>Off</b>"
+        if is_unlimited or is_multiuser:
+            text = (
+                f"⚙️ <b>Advanced Settings · #{order_id}</b>\n\n"
+                f"🔌 Service Status: {status_str}\n\n"
+                f"<i>Select an option below:</i>"
+            )
         else:
             ip_str = "♾️ Unlimited" if current_ip == 0 else f"{current_ip} user(s)"
-        hwid_str = "Off" if current_hwid == 0 else f"{current_hwid} device(s)"
-        text = (
-            f"⚙️ <b>Advanced Settings · #{order_id}</b>\n\n"
-            f"🌐 Concurrent Users: <b>{ip_str}</b>\n"
-            f"📱 Device Lock: <b>{hwid_str}</b>\n\n"
-            f"<i>Select an option below:</i>"
-        )
+            hwid_str = "Off" if current_hwid == 0 else f"{current_hwid} device(s)"
+            text = (
+                f"⚙️ <b>Advanced Settings · #{order_id}</b>\n\n"
+                f"🔌 Service Status: {status_str}\n"
+                f"🌐 Concurrent Users: <b>{ip_str}</b>\n"
+                f"📱 Device Lock: <b>{hwid_str}</b>\n\n"
+                f"<i>Select an option below:</i>"
+            )
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text=t('cfg_adv_ips_btn', lang),
+    rows: List[List[InlineKeyboardButton]] = []
+    if not is_unlimited:
+        ip_btn_key = 'cfg_adv_ips_btn' if (not is_multiuser and admin_max_ip == 0) else 'cfg_adv_ips_unlock_btn'
+        rows.append([InlineKeyboardButton(
+            text=t(ip_btn_key, lang),
             callback_data=f"cfg_adv_ips_{order_id}_{show_qr}",
             style="primary",
-        )],
-        [InlineKeyboardButton(
+        )])
+        rows.append([InlineKeyboardButton(
             text=t('cfg_adv_hwids_btn', lang),
             callback_data=f"cfg_adv_hwids_{order_id}_{show_qr}",
             style="primary",
-        )],
-        [InlineKeyboardButton(
-            text=t('cfg_adv_change_link_btn', lang),
-            callback_data=f"change_link_{order_id}_{show_qr}",
-            style="danger",
-        )],
-        [InlineKeyboardButton(
-            text=t('back_to_config_f15bf8e1cd', lang),
-            callback_data=f"platform_back_{order_id}_{show_qr}",
-        )],
-    ])
-    await safe_edit_or_send_text(callback, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        )])
+
+    rows.append([InlineKeyboardButton(
+        text=t('cfg_adv_toggle_off_btn' if panel_enabled else 'cfg_adv_toggle_on_btn', lang),
+        callback_data=f"cfg_adv_toggle_{order_id}_{show_qr}",
+        style="danger" if panel_enabled else "success",
+    )])
+    rows.append([InlineKeyboardButton(
+        text=t('cfg_adv_change_link_btn', lang),
+        callback_data=f"change_link_{order_id}_{show_qr}",
+        style="danger",
+    )])
+    rows.append([InlineKeyboardButton(
+        text=t('back_to_config_f15bf8e1cd', lang),
+        callback_data=f"platform_back_{order_id}_{show_qr}",
+    )])
+    await safe_edit_or_send_text(
+        callback,
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def _render_advanced_ips_screen(
@@ -2457,18 +2657,23 @@ async def _render_advanced_ips_screen(
     order_id: int,
     show_qr: int,
     lang: str,
-) -> None:
+) -> bool:
     validated = await _validate_user_advanced_order(callback, order_id, lang)
     if not validated:
-        return
+        return False
     order, email = validated
 
     client_info = await xui_get_client_info(email)
     if not client_info:
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
-        return
+        return False
+
+    if _is_order_unlimited(order, client_info):
+        await callback.answer(t('cfg_adv_not_allowed_unlimited', lang), show_alert=True)
+        return False
 
     admin_max_ip, _ = _sync_order_admin_caps(order, client_info)
+    is_multiuser = _is_order_multiuser(order, client_info)
     current_ip = int(client_info.get("limitIp") or 0)
     ips = await xui_get_client_ips(email)
     _, remaining_resets = _get_user_reset_quota(order)
@@ -2485,26 +2690,38 @@ async def _render_advanced_ips_screen(
         ips_block = "\n".join(lines)
 
     if lang == "fa":
-        cur_txt = "♾️ نامحدود" if current_ip == 0 else f"{to_persian_digits(current_ip)} کاربر"
-        cap_txt = f"۱ تا {to_persian_digits(admin_max_ip)}" if admin_max_ip > 0 else "آزاد (نامحدود)"
-        text = (
-            f"🌐 <b>تعداد کاربر و رفع قفل IP</b>\n\n"
-            f"• <b>فعلی:</b> {cur_txt} (مجاز: {cap_txt})\n"
-            f"• <b>فرصت رفع قفل امروز:</b> {to_persian_digits(remaining_resets)} از {to_persian_digits(DAILY_USER_RESET_LIMIT)}\n\n"
-            f"📡 <b>آی‌پی‌های متصل:</b>\n{ips_block}"
-        )
+        if is_multiuser:
+            text = (
+                f"🔓 <b>وضعیت و رفع قفل IP</b>\n\n"
+                f"• <b>فرصت رفع قفل امروز:</b> {to_persian_digits(remaining_resets)} از {to_persian_digits(DAILY_USER_RESET_LIMIT)}\n\n"
+                f"📡 <b>آی‌پی‌های متصل:</b>\n{ips_block}"
+            )
+        else:
+            cur_txt = "♾️ نامحدود" if current_ip == 0 else f"{to_persian_digits(current_ip)} کاربر"
+            text = (
+                f"🌐 <b>تعداد کاربر و رفع قفل IP</b>\n\n"
+                f"• <b>فعلی:</b> {cur_txt}\n"
+                f"• <b>فرصت رفع قفل امروز:</b> {to_persian_digits(remaining_resets)} از {to_persian_digits(DAILY_USER_RESET_LIMIT)}\n\n"
+                f"📡 <b>آی‌پی‌های متصل:</b>\n{ips_block}"
+            )
     else:
-        cur_txt = "♾️ Unlimited" if current_ip == 0 else f"{current_ip}"
-        cap_txt = f"1 – {admin_max_ip}" if admin_max_ip > 0 else "Unlimited"
-        text = (
-            f"🌐 <b>IP Limit & Unlock</b>\n\n"
-            f"• <b>Current:</b> {cur_txt} (Allowed: {cap_txt})\n"
-            f"• <b>Unlocks left today:</b> {remaining_resets} of {DAILY_USER_RESET_LIMIT}\n\n"
-            f"📡 <b>Connected IPs:</b>\n{ips_block}"
-        )
+        if is_multiuser:
+            text = (
+                f"🔓 <b>IP Status & Unlock</b>\n\n"
+                f"• <b>Unlocks left today:</b> {remaining_resets} of {DAILY_USER_RESET_LIMIT}\n\n"
+                f"📡 <b>Connected IPs:</b>\n{ips_block}"
+            )
+        else:
+            cur_txt = "♾️ Unlimited" if current_ip == 0 else f"{current_ip} user(s)"
+            text = (
+                f"🌐 <b>IP Limit & Unlock</b>\n\n"
+                f"• <b>Current:</b> {cur_txt}\n"
+                f"• <b>Unlocks left today:</b> {remaining_resets} of {DAILY_USER_RESET_LIMIT}\n\n"
+                f"📡 <b>Connected IPs:</b>\n{ips_block}"
+            )
 
     rows: List[List[InlineKeyboardButton]] = []
-    if admin_max_ip == 0:
+    if not is_multiuser and admin_max_ip == 0:
         choices = [0, 1, 2, 3, 4, 5, 10]
         choice_btns = [
             InlineKeyboardButton(
@@ -2516,33 +2733,6 @@ async def _render_advanced_ips_screen(
         ]
         for i in range(0, len(choice_btns), 4):
             rows.append(choice_btns[i:i + 4])
-    elif admin_max_ip == 1:
-        pass  # Locked strictly at 1 by admin
-    elif admin_max_ip <= 10:
-        choice_btns = [
-            InlineKeyboardButton(
-                text=f"{'✅ ' if val == current_ip else ''}{val}",
-                callback_data=f"cfg_ip_set_{order_id}_{val}_{show_qr}",
-                style="success" if val == current_ip else None,
-            )
-            for val in range(1, admin_max_ip + 1)
-        ]
-        for i in range(0, len(choice_btns), 4):
-            rows.append(choice_btns[i:i + 4])
-    else:
-        step_row = []
-        if current_ip > 1:
-            step_row.append(InlineKeyboardButton(
-                text="➖ ۱ کاربر" if lang == "fa" else "➖ 1 IP",
-                callback_data=f"cfg_ip_set_{order_id}_{current_ip - 1}_{show_qr}",
-            ))
-        if current_ip < admin_max_ip:
-            step_row.append(InlineKeyboardButton(
-                text="➕ ۱ کاربر" if lang == "fa" else "➕ 1 IP",
-                callback_data=f"cfg_ip_set_{order_id}_{current_ip + 1}_{show_qr}",
-            ))
-        if step_row:
-            rows.append(step_row)
 
     rows.append([InlineKeyboardButton(
         text="🔓 باز کردن قفل IP" if lang == "fa" else "🔓 Clear IP Lock",
@@ -2567,6 +2757,7 @@ async def _render_advanced_ips_screen(
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         parse_mode=ParseMode.HTML,
     )
+    return True
 
 
 async def _render_advanced_hwids_screen(
@@ -2574,18 +2765,23 @@ async def _render_advanced_hwids_screen(
     order_id: int,
     show_qr: int,
     lang: str,
-) -> None:
+) -> bool:
     validated = await _validate_user_advanced_order(callback, order_id, lang)
     if not validated:
-        return
+        return False
     order, email = validated
 
     client_info = await xui_get_client_info(email)
     if not client_info:
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
-        return
+        return False
+
+    if _is_order_unlimited(order, client_info):
+        await callback.answer(t('cfg_adv_not_allowed_unlimited', lang), show_alert=True)
+        return False
 
     admin_max_ip, admin_max_hwid = _sync_order_admin_caps(order, client_info)
+    is_multiuser = _is_order_multiuser(order, client_info)
     current_hwid_limit = int(client_info.get("limitHwid") or 0)
     hwids = await xui_get_client_hwids(email)
     _, remaining_resets = _get_user_reset_quota(order)
@@ -2596,7 +2792,7 @@ async def _render_advanced_hwids_screen(
             InlineKeyboardButton(text=t('cfg_adv_back_btn', lang), callback_data=f"cfg_adv_{order_id}_{show_qr}")
         ]])
         await safe_edit_or_send_text(callback, text, reply_markup=kb, parse_mode=ParseMode.HTML)
-        return
+        return True
 
     device_lines: List[str] = []
     for idx, dev in enumerate(hwids[:10], 1):
@@ -2624,26 +2820,39 @@ async def _render_advanced_hwids_screen(
         devices_block = "\n".join(device_lines)
 
     if lang == "fa":
-        lim_str = "خاموش" if current_hwid_limit == 0 else f"{to_persian_digits(current_hwid_limit)} دستگاه"
+        header_stat = (
+            f"• <b>دستگاه‌های ثبت‌شده:</b> {to_persian_digits(len(hwids))}"
+            if is_multiuser
+            else f"• <b>محدودیت:</b> {'خاموش' if current_hwid_limit == 0 else f'{to_persian_digits(current_hwid_limit)} دستگاه'} (ثبت‌شده: {to_persian_digits(len(hwids))})"
+        )
         text = (
-            f"📱 <b>مدیریت دستگاه‌ها (ID دیوایس)</b>\n\n"
-            f"• <b>محدودیت:</b> {lim_str} (ثبت‌شده: {to_persian_digits(len(hwids))})\n"
+            f"📱 <b>مدیریت دستگاه‌ها</b>\n\n"
+            f"{header_stat}\n"
             f"• <b>فرصت حذف امروز:</b> {to_persian_digits(remaining_resets)} از {to_persian_digits(DAILY_USER_RESET_LIMIT)}\n\n"
             f"{devices_block}\n\n"
-            f"<i>با حذف دستگاه، در آپدیت بعدی گوشی جدید ثبت می‌شود.</i>"
+            f"<i>💡 نکات مهم:\n"
+            f"• با حذف دستگاه فقط لاگ آن پاک می‌شود و اتصال فعلی قطع نمی‌شود (با آپدیت ساب دوباره ثبت می‌شود).\n"
+            f"• برای قطع سریع اتصال دستگاه‌های قبلی از «تغییر لینک اشتراک» استفاده کنید.\n"
+            f"• کلاینت‌های قدیمی ID دستگاه نمی‌فرستند و اینجا نمایش داده نمی‌شوند.</i>"
         )
     else:
-        lim_str = "Off" if current_hwid_limit == 0 else f"{current_hwid_limit}"
+        header_stat = (
+            f"• <b>Registered:</b> {len(hwids)}"
+            if is_multiuser
+            else f"• <b>Limit:</b> {'Off' if current_hwid_limit == 0 else f'{current_hwid_limit}'} (Registered: {len(hwids)})"
+        )
         text = (
-            f"📱 <b>Devices (Device ID / HWID)</b>\n\n"
-            f"• <b>Limit:</b> {lim_str} (Registered: {len(hwids)})\n"
+            f"📱 <b>Devices</b>\n\n"
+            f"{header_stat}\n"
             f"• <b>Removals left today:</b> {remaining_resets} of {DAILY_USER_RESET_LIMIT}\n\n"
             f"{devices_block}\n\n"
-            f"<i>Remove an old device so your new phone binds on next refresh.</i>"
+            f"<i>💡 Notes:\n"
+            f"• Removing a device only clears its log and does not disconnect active sessions (it re-registers on subscription update).\n"
+            f"• To disconnect previous devices immediately, use Rotate Subscription Link.\n"
+            f"• Older client apps do not send a Device ID and won't appear here.</i>"
         )
 
     rows: List[List[InlineKeyboardButton]] = []
-    # Delete individual device buttons
     del_btns = []
     for idx, dev in enumerate(hwids[:10], 1):
         row_id = dev.get("id")
@@ -2663,24 +2872,19 @@ async def _render_advanced_hwids_screen(
             style="danger",
         )])
 
-    # HWID count selector (respecting admin ceilings)
-    hwid_cap = admin_max_hwid if admin_max_hwid > 0 else (admin_max_ip if admin_max_ip > 0 else 5)
-    hwid_cap = min(hwid_cap, 10)
-    hwid_choices = (
-        list(range(1, hwid_cap + 1))
-        if admin_max_hwid > 0
-        else [0] + list(range(1, hwid_cap + 1))
-    )
-    lim_btns = [
-        InlineKeyboardButton(
-            text=("✅ " if val == current_hwid_limit else "") + ("خاموش" if val == 0 and lang == "fa" else ("Off" if val == 0 else (f"{val} دستگاه" if lang == "fa" else f"{val} dev"))),
-            callback_data=f"cfg_hwid_lim_{order_id}_{val}_{show_qr}",
-            style="success" if val == current_hwid_limit else None,
-        )
-        for val in hwid_choices
-    ]
-    for i in range(0, len(lim_btns), 4):
-        rows.append(lim_btns[i:i + 4])
+    if not is_multiuser and admin_max_hwid == 0:
+        hwid_cap = min(admin_max_ip if admin_max_ip > 0 else 5, 10)
+        hwid_choices = [0] + list(range(1, hwid_cap + 1))
+        lim_btns = [
+            InlineKeyboardButton(
+                text=("✅ " if val == current_hwid_limit else "") + ("خاموش" if val == 0 and lang == "fa" else ("Off" if val == 0 else (f"{val} دستگاه" if lang == "fa" else f"{val} dev"))),
+                callback_data=f"cfg_hwid_lim_{order_id}_{val}_{show_qr}",
+                style="success" if val == current_hwid_limit else None,
+            )
+            for val in hwid_choices
+        ]
+        for i in range(0, len(lim_btns), 4):
+            rows.append(lim_btns[i:i + 4])
 
     rows.append([
         InlineKeyboardButton(
@@ -2700,6 +2904,7 @@ async def _render_advanced_hwids_screen(
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         parse_mode=ParseMode.HTML,
     )
+    return True
 
 
 @router.callback_query(F.data.regexp(r"^cfg_adv_\d+_[012]$"))
@@ -2713,6 +2918,71 @@ async def cfg_advanced_settings_handler(callback: CallbackQuery):
     await safe_answer(callback)
 
 
+@router.callback_query(F.data.regexp(r"^cfg_adv_toggle_\d+_[012]$"))
+async def cfg_adv_toggle_handler(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id, show_qr = _parse_adv_oid_qr(callback, "cfg_adv_toggle_")
+    if order_id is None:
+        await callback.answer(t('i18n_order_process_error', lang), show_alert=True)
+        return
+
+    validated = await _validate_user_advanced_order(callback, order_id, lang)
+    if not validated:
+        return
+    order, email = validated
+
+    client_info = await xui_get_client_info(email)
+    if not client_info:
+        await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+        return
+
+    panel_enabled = bool(client_info.get("enable", True))
+    if panel_enabled:
+        ok, err = await xui_update_client_fields(email, {"enable": False})
+        if not ok:
+            await callback.answer(f"❌ {err}" if err else t('i18n_system_error', lang), show_alert=True)
+            return
+        order["user_paused"] = True
+        order["admin_disabled"] = False
+        order["is_active_in_panel"] = False
+        order["status"] = "inactive"
+        order["updated_at"] = now_tehran().isoformat()
+        schedule_save(1.0)
+        await callback.answer(t('cfg_adv_toggled_off', lang), show_alert=True)
+        await _render_advanced_settings_menu(callback, order_id, show_qr, lang)
+        return
+
+    if order.get("admin_disabled") or not order.get("user_paused"):
+        await callback.answer(t('cfg_adv_toggle_blocked', lang), show_alert=True)
+        return
+
+    traffic_data = await xui_get_client_traffic(email)
+    expiry_ms = int((traffic_data or {}).get("expiryTime") or client_info.get("expiryTime") or 0)
+    if expiry_ms > 0 and expiry_ms <= int(datetime.now().timestamp() * 1000):
+        await callback.answer(t('cfg_adv_toggle_expired', lang), show_alert=True)
+        return
+
+    total_bytes = int((traffic_data or {}).get("total") or client_info.get("totalGB") or 0)
+    if total_bytes > 0:
+        used_bytes = int((traffic_data or {}).get("up") or 0) + int((traffic_data or {}).get("down") or 0)
+        if used_bytes >= total_bytes:
+            await callback.answer(t('cfg_adv_toggle_quota_ended', lang), show_alert=True)
+            return
+
+    ok, err = await xui_update_client_fields(email, {"enable": True})
+    if not ok:
+        await callback.answer(f"❌ {err}" if err else t('i18n_system_error', lang), show_alert=True)
+        return
+    order["user_paused"] = False
+    order["admin_disabled"] = False
+    order["is_active_in_panel"] = True
+    order["status"] = "approved"
+    order["updated_at"] = now_tehran().isoformat()
+    schedule_save(1.0)
+    await callback.answer(t('cfg_adv_toggled_on', lang), show_alert=True)
+    await _render_advanced_settings_menu(callback, order_id, show_qr, lang)
+
+
 @router.callback_query(F.data.regexp(r"^cfg_adv_ips_\d+_[012]$"))
 async def cfg_advanced_ips_handler(callback: CallbackQuery):
     lang = get_user(callback.from_user.id).get("lang", "fa")
@@ -2720,8 +2990,8 @@ async def cfg_advanced_ips_handler(callback: CallbackQuery):
     if order_id is None:
         await callback.answer(t('i18n_order_process_error', lang), show_alert=True)
         return
-    await _render_advanced_ips_screen(callback, order_id, show_qr, lang)
-    await safe_answer(callback)
+    if await _render_advanced_ips_screen(callback, order_id, show_qr, lang):
+        await safe_answer(callback)
 
 
 @router.callback_query(F.data.regexp(r"^cfg_ip_set_\d+_\d+_[012]$"))
@@ -2745,14 +3015,10 @@ async def cfg_ip_limit_set_handler(callback: CallbackQuery):
         return
 
     admin_max_ip, _ = _sync_order_admin_caps(order, client_info)
-    if admin_max_ip > 0:
-        if chosen_val < 1 or chosen_val > admin_max_ip:
-            await callback.answer(
-                t('cfg_adv_ip_out_of_range', lang, fa_parts=lambda: (f"{admin_max_ip}",), en_parts=lambda: (f"{admin_max_ip}",)),
-                show_alert=True,
-            )
-            return
-    elif chosen_val < 0 or chosen_val > 10:
+    if _is_order_unlimited(order, client_info) or _is_order_multiuser(order, client_info) or admin_max_ip > 0:
+        await callback.answer(t('cfg_adv_not_allowed_unlimited', lang), show_alert=True)
+        return
+    if chosen_val < 0 or chosen_val > 10:
         await callback.answer(t('i18n_invalid_data_format', lang), show_alert=True)
         return
 
@@ -2785,6 +3051,11 @@ async def cfg_ip_clear_handler(callback: CallbackQuery):
         return
     order, email = validated
 
+    client_info = await xui_get_client_info(email)
+    if _is_order_unlimited(order, client_info):
+        await callback.answer(t('cfg_adv_not_allowed_unlimited', lang), show_alert=True)
+        return
+
     _, remaining = _get_user_reset_quota(order)
     if remaining <= 0:
         await callback.answer(
@@ -2813,8 +3084,8 @@ async def cfg_advanced_hwids_handler(callback: CallbackQuery):
     if order_id is None:
         await callback.answer(t('i18n_order_process_error', lang), show_alert=True)
         return
-    await _render_advanced_hwids_screen(callback, order_id, show_qr, lang)
-    await safe_answer(callback)
+    if await _render_advanced_hwids_screen(callback, order_id, show_qr, lang):
+        await safe_answer(callback)
 
 
 @router.callback_query(F.data.regexp(r"^cfg_hwid_del_\d+_[^_]+_[012]$"))
@@ -2832,6 +3103,11 @@ async def cfg_hwid_delete_handler(callback: CallbackQuery):
     if not validated:
         return
     order, email = validated
+
+    client_info = await xui_get_client_info(email)
+    if _is_order_unlimited(order, client_info):
+        await callback.answer(t('cfg_adv_not_allowed_unlimited', lang), show_alert=True)
+        return
 
     _, remaining = _get_user_reset_quota(order)
     if remaining <= 0:
@@ -2866,6 +3142,11 @@ async def cfg_hwid_clear_handler(callback: CallbackQuery):
     if not validated:
         return
     order, email = validated
+
+    client_info = await xui_get_client_info(email)
+    if _is_order_unlimited(order, client_info):
+        await callback.answer(t('cfg_adv_not_allowed_unlimited', lang), show_alert=True)
+        return
 
     _, remaining = _get_user_reset_quota(order)
     if remaining <= 0:
@@ -2909,15 +3190,12 @@ async def cfg_hwid_limit_set_handler(callback: CallbackQuery):
         return
 
     admin_max_ip, admin_max_hwid = _sync_order_admin_caps(order, client_info)
-    allowed_cap = min(admin_max_hwid if admin_max_hwid > 0 else (admin_max_ip if admin_max_ip > 0 else 5), 10)
-    if admin_max_hwid > 0:
-        if chosen_val < 1 or chosen_val > allowed_cap:
-            await callback.answer(
-                t('cfg_adv_ip_out_of_range', lang, fa_parts=lambda: (f"{allowed_cap}",), en_parts=lambda: (f"{allowed_cap}",)),
-                show_alert=True,
-            )
-            return
-    elif chosen_val < 0 or chosen_val > allowed_cap:
+    if _is_order_unlimited(order, client_info) or _is_order_multiuser(order, client_info) or admin_max_hwid > 0:
+        await callback.answer(t('cfg_adv_not_allowed_unlimited', lang), show_alert=True)
+        return
+
+    allowed_cap = min(admin_max_ip if admin_max_ip > 0 else 5, 10)
+    if chosen_val < 0 or chosen_val > allowed_cap:
         await callback.answer(t('i18n_invalid_data_format', lang), show_alert=True)
         return
 
