@@ -144,13 +144,19 @@ def _build_balance_receipt_text_fallback(order: dict, lang: str = "fa", mode: st
     bank_name = getattr(_main, 'BANK_NAME', '')
     bank_name_en = (getattr(_main, 'BANK_NAME_EN', '') or '').strip() or bank_name
     
-    card_num = ' '.join([bank_card_number[i:i+4] for i in range(0, 16, 4)])
+    clean_card = ''.join(filter(str.isdigit, str(bank_card_number or '')))
+    card_num = (
+        ' '.join(clean_card[i:i+4] for i in range(0, len(clean_card), 4))
+        if clean_card
+        else str(bank_card_number or '').strip()
+    )
+    support_rtl_safe = f"\u200E{support_display}"
     
     if mode == "reminder":
         return t('b_top_up_receipt_request_b_o_b50eff979a', lang, fa_parts=lambda: (f'{RLM}', f'{receipt_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{amount_display}', f'{RLM}', f'{note_emoji}', f'{RLM}', f'{order_id}', f'{RLM}', f'{receipt_emoji}'), en_parts=lambda: (f'{receipt_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{amount_display}', f'{note_emoji}', f'{order_id}', f'{receipt_emoji}'))
     
     # mode == "card"
-    return t('b_balance_top_up_payment_b_o_ade33a7207', lang, fa_parts=lambda: (f'{RLM}', f'{wallet_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{amount_display}', f'{RLM}', f'{card_emoji}', f'{RLM}', f'{card_num}', f'{RLM}', f'{user_emoji}', f'{bank_card_holder}', f'{RLM}', f'{star_emoji}', f'{bank_name}', f'{RLM}', f'{info_emoji}', f'{support_display}', f'{RLM}', f'{note_emoji}', f'{RLM}', f'{RLM}', f'{order_id}', f'{RLM}', f'{receipt_emoji}'), en_parts=lambda: (f'{wallet_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{amount_display}', f'{card_emoji}', f'{card_num}', f'{user_emoji}', f'{bank_card_holder_en}', f'{star_emoji}', f'{bank_name_en}', f'{info_emoji}', f'{support_display}', f'{note_emoji}', f'{order_id}', f'{receipt_emoji}'))
+    return t('b_balance_top_up_payment_b_o_ade33a7207', lang, fa_parts=lambda: (f'{RLM}', f'{wallet_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{amount_display}', f'{RLM}', f'{card_emoji}', f'{RLM}', f'{card_num}', f'{RLM}', f'{user_emoji}', f'{bank_card_holder}', f'{RLM}', f'{star_emoji}', f'{bank_name}', f'{RLM}', f'{info_emoji}', f'{support_rtl_safe}', f'{RLM}', f'{note_emoji}', f'{RLM}', f'{RLM}', f'{order_id}', f'{RLM}', f'{receipt_emoji}'), en_parts=lambda: (f'{wallet_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{amount_display}', f'{card_emoji}', f'{card_num}', f'{user_emoji}', f'{bank_card_holder_en}', f'{star_emoji}', f'{bank_name_en}', f'{info_emoji}', f'{support_display}', f'{note_emoji}', f'{order_id}', f'{receipt_emoji}'))
 
 
 def get_balance_quick_amounts() -> List[Dict[str, Any]]:

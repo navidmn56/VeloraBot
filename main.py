@@ -226,7 +226,7 @@ from services.background_tasks import (
 )
 
 from utils.guards import admin_only
-from utils.helpers import safe_answer, safe_html
+from utils.helpers import safe_answer, safe_edit_or_send_text, safe_html
 from utils.filters import IsAdmin
 from utils.rate_limiter import buy_rate_limiter, rate_limit
 from utils.payment_guard import payment_guard, PaymentInProgressError
@@ -779,12 +779,18 @@ def build_receipt_text(order: dict, lang: str = "fa", mode: str = "reminder") ->
     if mode == "waiting":
         return t('b_receipt_received_b_order_c_aa7c9110e7', lang, fa_parts=lambda: (f'{RLM}', f'{receipt_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{price_display}', f'{RLM}'), en_parts=lambda: (f'{receipt_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{price_display}'))
     if mode == "card":
-        card_num = ' '.join([BANK_CARD_NUMBER[i:i+4] for i in range(0, 16, 4)])
+        clean_card = ''.join(filter(str.isdigit, str(BANK_CARD_NUMBER or '')))
+        card_num = (
+            ' '.join(clean_card[i:i+4] for i in range(0, len(clean_card), 4))
+            if clean_card
+            else str(BANK_CARD_NUMBER or '').strip()
+        )
         category_display = category_name if category_name else (t('ready_package_272798b27e', lang))
         
         if lang == "fa":
+            support_rtl_safe = f"\u200E{support_display}"
             card_block = (
-                t('b_card_number_b_code_code_ho_829fbb7b75', lang, fa_parts=lambda: (f'{RLM}', f'{card_emoji}', f'{RLM}', f'{card_num}', f'{RLM}', f'{user_emoji}', f'{BANK_CARD_HOLDER}', f'{RLM}', f'{star_emoji}', f'{BANK_NAME}', f'{RLM}', f'{info_emoji}', f'{support_display}'))
+                t('b_card_number_b_code_code_ho_829fbb7b75', lang, fa_parts=lambda: (f'{RLM}', f'{card_emoji}', f'{RLM}', f'{card_num}', f'{RLM}', f'{user_emoji}', f'{BANK_CARD_HOLDER}', f'{RLM}', f'{star_emoji}', f'{BANK_NAME}', f'{RLM}', f'{info_emoji}', f'{support_rtl_safe}'))
             )
         else:
             holder_name = (BANK_CARD_HOLDER_EN or "").strip() or BANK_CARD_HOLDER
@@ -3061,6 +3067,7 @@ from services.panel_api import (
     xui_reset_client_traffic,
     test_panel_connection,
     get_panel_status,
+    resolve_panel_server_info,
     xui_get_client_links,
     _panel_success,
     _panel_generate_uuid,
@@ -4115,67 +4122,86 @@ def get_admin_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
     else:
         update_btn_text = "🆕 آپدیت ربات (نسخه جدید!)" if update_available else "🔍 بررسی آپدیت"
 
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
+    def _row(*buttons: InlineKeyboardButton) -> list[InlineKeyboardButton]:
+        # در فارسی ترتیب دکمه‌ها راست‌به‌چپ می‌شود تا خواندن از ستون راست طبیعی باشد
+        return list(reversed(buttons)) if lang == "fa" and len(buttons) > 1 else list(buttons)
+
+    rows = [
+        # ─── آپدیت سیستم ───
+        _row(
             InlineKeyboardButton(
                 text=update_btn_text,
                 callback_data="bot_update_menu",
                 style="success" if update_available else "primary",
             )
-        ],
-        [
+        ),
+
+        # ─── عملیات روزانه، کاربران و ارتباطات ───
+        _row(
             InlineKeyboardButton(text=t('orders_ecbbcfef7a', lang), callback_data="admin_orders"),
             InlineKeyboardButton(text=t('users_6c0a59394d', lang), callback_data="admin_users"),
-            InlineKeyboardButton(text=t('ready_package_82fdb1605c', lang), callback_data="admin_ready_packages")
-        ],
-        [
-            InlineKeyboardButton(text=t('task_manager_btn', lang), callback_data="admin_task_manager", style="primary"),
-        ],
-        [
-            InlineKeyboardButton(text=t('chats_02caa6561e', lang), callback_data="admin_chats"),
-            InlineKeyboardButton(text=t('configs_fc1a5d9c0e', lang), callback_data="admin_configs"),
-        ],
-        [
-            InlineKeyboardButton(text=t('coupon_management_3cfb4152e7', lang), callback_data="admin_coupons"),
-            InlineKeyboardButton(text=t('alert_settings_d80975e965', lang), callback_data="admin_alert_settings")
-        ],
-        [
             InlineKeyboardButton(text=t('stats_f28df125ad', lang), callback_data="admin_stats"),
-            InlineKeyboardButton(text=t('server_3960831b5b', lang), callback_data="admin_panel_status"),
-            InlineKeyboardButton(text=t('price_settings_36cefcfb5d', lang), callback_data="admin_price_settings")
-        ],
-        [
-            InlineKeyboardButton(text=t('sms_auto_pay_82c3524eb8', lang), callback_data="admin_sms_payment"),
-            InlineKeyboardButton(text=t('test_panel_91d16fd13f', lang), callback_data="panel_test"),
-            InlineKeyboardButton(text=t('blacklist_b56a9f18a4', lang), callback_data="admin_blacklist")
-        ],
-        [
-            InlineKeyboardButton(text="🤖 AI", callback_data="admin_ai_settings"),
+        ),
+        _row(
+            InlineKeyboardButton(text=t('chats_02caa6561e', lang), callback_data="admin_chats"),
             InlineKeyboardButton(text=t('broadcast_fec8ff7112', lang), callback_data="admin_broadcast"),
-            InlineKeyboardButton(text=t('sync_85826adfde', lang), callback_data="admin_sync_configs")
-        ],
-        [
+            InlineKeyboardButton(text="🤖 AI", callback_data="admin_ai_settings"),
+        ),
+        _row(
+            InlineKeyboardButton(text=t('force_join_8fb16d5dbf', lang), callback_data="admin_force_join"),
+            InlineKeyboardButton(text=t('blacklist_b56a9f18a4', lang), callback_data="admin_blacklist"),
+        ),
+
+        # ─── فروشگاه، بسته‌ها و مالی ───
+        _row(
             InlineKeyboardButton(text=t('shop_management_5571340840', lang), callback_data="admin_shop_settings"),
+            InlineKeyboardButton(text=t('sms_auto_pay_82c3524eb8', lang), callback_data="admin_sms_payment"),
+        ),
+        _row(
+            InlineKeyboardButton(text=t('ready_package_82fdb1605c', lang), callback_data="admin_ready_packages"),
             InlineKeyboardButton(text=t('test_service_0ac582d9a8', lang), callback_data="admin_test_service"),
-            InlineKeyboardButton(text=t('inbounds_418bed4d9d', lang), callback_data="admin_inbounds")
-        ],
-        [
+        ),
+        _row(
+            InlineKeyboardButton(text=t('price_settings_36cefcfb5d', lang), callback_data="admin_price_settings"),
+            InlineKeyboardButton(text=t('coupon_management_3cfb4152e7', lang), callback_data="admin_coupons"),
+        ),
+
+        # ─── پنل، کانفیگ و مانیتورینگ سرور ───
+        _row(
+            InlineKeyboardButton(text=t('configs_fc1a5d9c0e', lang), callback_data="admin_configs"),
+            InlineKeyboardButton(text=t('inbounds_418bed4d9d', lang), callback_data="admin_inbounds"),
+            InlineKeyboardButton(text=t('sync_85826adfde', lang), callback_data="admin_sync_configs"),
+        ),
+        _row(
+            InlineKeyboardButton(text=t('server_3960831b5b', lang), callback_data="admin_panel_status"),
+            InlineKeyboardButton(text=t('test_panel_91d16fd13f', lang), callback_data="panel_test"),
+            InlineKeyboardButton(text=t('alert_settings_d80975e965', lang), callback_data="admin_alert_settings"),
+        ),
+        _row(
+            InlineKeyboardButton(text=t('task_manager_btn', lang), callback_data="admin_task_manager", style="primary"),
+        ),
+
+        # ─── بکاپ، دیتابیس و نگهداری ───
+        _row(
             InlineKeyboardButton(text=t('backup_9feb2f5c96', lang), callback_data="backup_db"),
             InlineKeyboardButton(text=t('restore_backup_e1fc1d38f5', lang), callback_data="admin_restore_backup"),
-            InlineKeyboardButton(text=t('reset_db_b47c0e1750', lang), callback_data="admin_reset_db")
-        ],
-        [
-            InlineKeyboardButton(text=t('backup_manager_auto_btn', lang), callback_data="admin_manage_backups", style="primary"),
-            InlineKeyboardButton(text=t('emergency_backup_7cf7965fe8', lang), callback_data="admin_emergency_backup", style="danger")
-        ],
-
-
-        [
             InlineKeyboardButton(text=t('clear_logs_a318ab7b3a', lang), callback_data="admin_clear_logs"),
-            InlineKeyboardButton(text=t('force_join_8fb16d5dbf', lang), callback_data="admin_force_join"),
-            InlineKeyboardButton(text=t('main_menu_0cdd07a7cc', lang), callback_data="back_to_main", style="danger")
-        ]
-    ])
+        ),
+        _row(
+            InlineKeyboardButton(text=t('emergency_backup_7cf7965fe8', lang), callback_data="admin_emergency_backup", style="danger"),
+            InlineKeyboardButton(text=t('reset_db_b47c0e1750', lang), callback_data="admin_reset_db", style="danger"),
+        ),
+        _row(
+            InlineKeyboardButton(text=t('backup_manager_auto_btn', lang), callback_data="admin_manage_backups", style="primary"),
+        ),
+
+        # ─── بازگشت به منوی اصلی ───
+        _row(
+            InlineKeyboardButton(text=t('main_menu_0cdd07a7cc', lang), callback_data="back_to_main", style="danger"),
+        ),
+    ]
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
         
         
         
@@ -6491,7 +6517,7 @@ async def handle_admin_special_states(message: Message, user_state: dict):
 @dp.callback_query(F.data == "admin_panel")
 @admin_only(message='⛔ دسترسی محدود!', return_answer=False, on_denied=lambda callback: logger.warning(f"Unauthorized access to the admin panel by user {callback.from_user.id}"))
 async def admin_panel(callback: CallbackQuery):
-    version = "v1.8.0"
+    version = "v1.9.0"
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     logger.info('admin entered panel management')
@@ -8115,13 +8141,14 @@ async def admin_panel_status(callback: CallbackQuery):
     await callback.answer(t('i18n_fetching', lang))
     
     status = await get_panel_status()
+    kb_rows = []
     
     if status:
+        server_info = await resolve_panel_server_info(status)
         cpu = status.get('cpu', 0)
         mem = status.get('mem', {})
         disk = status.get('disk', {})
-        net = status.get('net', {})
-        uptime = status.get('uptime', 0)
+        uptime = int(status.get('uptime', 0) or 0)
         
         net_up = status.get('net_up', 0)
         net_down = status.get('net_down', 0)
@@ -8136,15 +8163,96 @@ async def admin_panel_status(callback: CallbackQuery):
         
         if disk_percent == 0 and disk_total_gb > 0 and disk_current_gb > 0:
             disk_percent = (disk_current_gb / disk_total_gb) * 100
-        
-        text = t('b_server_status_b_cpu_ram_gb_ea645f5326', lang, fa_parts=lambda: (f"{premium_emoji('cpu', '💻')}", f'{cpu:.1f}', f"{premium_emoji('ram', '🧠')}", f'{mem_current_gb:.2f}', f'{mem_total_gb:.2f}', f'{mem_percent:.1f}', f"{premium_emoji('disk', '💾')}", f'{disk_current_gb:.2f}', f'{disk_total_gb:.2f}', f'{disk_percent:.1f}', f"{premium_emoji('globe', '🌐')}", f"{premium_emoji('net_up', '⬆️')}", f'{net_up / 1024:.1f}', f"{premium_emoji('net_down', '⬇️')}", f'{net_down / 1024:.1f}', f"{premium_emoji('timer', '⏱')}", f'{uptime // 3600}', f'{uptime % 3600 // 60}'), en_parts=lambda: (f"{premium_emoji('cpu', '💻')}", f'{cpu:.1f}', f"{premium_emoji('ram', '🧠')}", f'{mem_current_gb:.2f}', f'{mem_total_gb:.2f}', f'{mem_percent:.1f}', f"{premium_emoji('disk', '💾')}", f'{disk_current_gb:.2f}', f'{disk_total_gb:.2f}', f'{disk_percent:.1f}', f"{premium_emoji('globe', '🌐')}", f"{premium_emoji('net_up', '⬆️')}", f'{net_up / 1024:.1f}', f"{premium_emoji('net_down', '⬇️')}", f'{net_down / 1024:.1f}', f"{premium_emoji('timer', '⏱')}", f'{uptime // 3600}', f'{uptime % 3600 // 60}'))
+
+        up_days = uptime // 86400
+        up_hours = (uptime % 86400) // 3600
+        up_mins = (uptime % 3600) // 60
+        if lang == "fa":
+            if up_days > 0:
+                uptime_display = f"{up_days} روز و {up_hours} ساعت و {up_mins} دقیقه"
+            else:
+                uptime_display = f"{up_hours} ساعت و {up_mins} دقیقه"
+        else:
+            if up_days > 0:
+                uptime_display = f"{up_days}d {up_hours}h {up_mins}m"
+            else:
+                uptime_display = f"{up_hours}h {up_mins}m"
+
+        ipv4 = server_info.get('ipv4')
+        ipv6 = server_info.get('ipv6')
+        server_name_safe = html.escape(str(server_info.get('server_name') or 'N/A'))
+        location_raw = server_info.get('location_fa') if lang == "fa" else server_info.get('location_en')
+        location_safe = html.escape(str(location_raw or ('🌍 نامشخص' if lang == "fa" else '🌍 Unknown')))
+
+        if ipv4:
+            v4_tag = f"<tg-spoiler>{html.escape(ipv4)}</tg-spoiler>"
+            ipv4_display = f"\u2066{v4_tag}\u2069" if lang == "fa" else v4_tag
+        else:
+            ipv4_display = "یافت نشد" if lang == "fa" else "Not available"
+
+        if ipv6:
+            v6_tag = f"<tg-spoiler>{html.escape(ipv6)}</tg-spoiler>"
+            ipv6_display = f"\u2066{v6_tag}\u2069" if lang == "fa" else v6_tag
+        else:
+            ipv6_display = "در دسترس نیست" if lang == "fa" else "Not available"
+
+        fmt_kwargs = {
+            "server_name": server_name_safe,
+            "location": location_safe,
+            "ipv4_display": ipv4_display,
+            "ipv6_display": ipv6_display,
+            "cpu_emoji": premium_emoji('cpu', '💻'),
+            "cpu": f"{cpu:.1f}",
+            "ram_emoji": premium_emoji('ram', '🧠'),
+            "ram_used": f"{mem_current_gb:.2f}",
+            "ram_total": f"{mem_total_gb:.2f}",
+            "ram_percent": f"{mem_percent:.1f}",
+            "disk_emoji": premium_emoji('disk', '💾'),
+            "disk_used": f"{disk_current_gb:.2f}",
+            "disk_total": f"{disk_total_gb:.2f}",
+            "disk_percent": f"{disk_percent:.1f}",
+            "globe_emoji": premium_emoji('globe', '📡'),
+            "up_emoji": premium_emoji('net_up', '⬆️'),
+            "net_up": f"{net_up / 1024:.1f}",
+            "down_emoji": premium_emoji('net_down', '⬇️'),
+            "net_down": f"{net_down / 1024:.1f}",
+            "timer_emoji": premium_emoji('timer', '⏱️'),
+            "uptime": uptime_display,
+        }
+        text = t(
+            'b_server_status_full',
+            lang,
+            fa_format_args=lambda: ((), fmt_kwargs),
+            en_format_args=lambda: ((), fmt_kwargs),
+        )
+
+        copy_row = []
+        if ipv4:
+            copy_row.append(InlineKeyboardButton(
+                text="📋 کپی IPv4" if lang == "fa" else "📋 Copy IPv4",
+                copy_text=CopyTextButton(text=ipv4),
+            ))
+        if ipv6:
+            copy_row.append(InlineKeyboardButton(
+                text="📋 کپی IPv6" if lang == "fa" else "📋 Copy IPv6",
+                copy_text=CopyTextButton(text=ipv6),
+            ))
+        if copy_row:
+            if lang == "fa" and len(copy_row) > 1:
+                copy_row.reverse()
+            kb_rows.append(copy_row)
     else:
         text = t('i18n_admin_server_status_error', lang)
-    
-    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=t('refresh_cda5094083', lang), callback_data="admin_panel_status")],
-        [InlineKeyboardButton(text=f"🔙 {t('back_d35a19b459', lang)}", callback_data="admin_panel")]
-    ]))
+
+    kb_rows.append([InlineKeyboardButton(text=t('refresh_cda5094083', lang), callback_data="admin_panel_status", style="primary")])
+    kb_rows.append([InlineKeyboardButton(text=f"🔙 {t('back_d35a19b459', lang)}", callback_data="admin_panel", style="danger")])
+
+    await safe_edit_or_send_text(
+        callback,
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
+        parse_mode=ParseMode.HTML,
+    )
     await safe_answer(callback)
        
 @dp.callback_query(F.data == "admin_ping_test")

@@ -3,7 +3,7 @@
 import html
 import logging
 from typing import Any, Optional
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram.enums import ParseMode
 
 logger = logging.getLogger(__name__)
@@ -147,6 +147,66 @@ async def safe_edit_message(
             return
         else:
             logger.error(f"Error in safe_edit_message: {e}")
+
+
+async def safe_edit_or_send_text(
+    callback: CallbackQuery,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    parse_mode: Optional[str] = ParseMode.HTML,
+    disable_web_page_preview: Optional[bool] = None,
+    delete_non_text: bool = True,
+) -> Optional[Message]:
+    """Edit a text callback message in place, or replace non-text/uneditable messages cleanly."""
+    kwargs: dict[str, Any] = {
+        "reply_markup": reply_markup,
+        "parse_mode": parse_mode,
+    }
+    if disable_web_page_preview is not None:
+        kwargs["disable_web_page_preview"] = disable_web_page_preview
+
+    message = callback.message
+    if not message:
+        bot = getattr(callback, "bot", None)
+        user_id = callback.from_user.id if callback.from_user else None
+        if bot and user_id:
+            return await bot.send_message(user_id, text, **kwargs)
+        return None
+
+    async def _send_replacement() -> Optional[Message]:
+        if delete_non_text and callable(getattr(message, "delete", None)):
+            try:
+                await message.delete()
+            except Exception:
+                pass
+        try:
+            return await message.answer(text, **kwargs)
+        except Exception:
+            bot = getattr(callback, "bot", None) or getattr(message, "bot", None)
+            chat = getattr(message, "chat", None)
+            if bot and chat:
+                return await bot.send_message(chat.id, text, **kwargs)
+            raise
+
+    if getattr(message, "text", None) is not None:
+        try:
+            return await message.edit_text(text, **kwargs)
+        except Exception as e:
+            err_l = str(e).lower()
+            if "message is not modified" in err_l:
+                return message
+            if any(
+                token in err_l
+                for token in (
+                    "there is no text in the message to edit",
+                    "message can't be edited",
+                    "message to edit not found",
+                )
+            ):
+                return await _send_replacement()
+            raise
+
+    return await _send_replacement()
 
 
 def get_back_only_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:

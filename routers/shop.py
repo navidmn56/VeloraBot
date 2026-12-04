@@ -69,7 +69,7 @@ from services.panel_api import (
 )
 from strings import t
 from emoji_sticker_system import premium_emoji
-from utils.helpers import safe_answer, safe_edit_message, safe_html
+from utils.helpers import safe_answer, safe_edit_message, safe_edit_or_send_text, safe_html
 from utils.rate_limiter import buy_rate_limiter
 from utils.payment_guard import payment_guard, PaymentInProgressError
 
@@ -238,47 +238,14 @@ async def check_shop_status_and_notify(
         keyboard = get_back_only_keyboard(lang)
         
         try:
-            if callback.message.text:
-                await callback.message.edit_text(
-                    text,
-                    reply_markup=keyboard,
-                    parse_mode=ParseMode.HTML
-                )
-            elif callback.message.caption is not None:
-                await callback.message.edit_caption(
-                    caption=text,
-                    reply_markup=keyboard,
-                    parse_mode=ParseMode.HTML
-                )
-            else:
-                try:
-                    await callback.message.delete()
-                except Exception:
-                    pass
-                await callback.message.answer(
-                    text,
-                    reply_markup=keyboard,
-                    parse_mode=ParseMode.HTML
-                )
+            await safe_edit_or_send_text(
+                callback,
+                text,
+                reply_markup=keyboard,
+                parse_mode=ParseMode.HTML,
+            )
         except Exception as e:
-            error_str = str(e)
-            if "message is not modified" in error_str:
-                pass
-            elif "there is no text in the message to edit" in error_str:
-                try:
-                    await callback.message.delete()
-                except Exception:
-                    pass
-                try:
-                    await callback.message.answer(
-                        text,
-                        reply_markup=keyboard,
-                        parse_mode=ParseMode.HTML
-                    )
-                except Exception as e2:
-                    logger.error(f"❌ Error sending shop-closed message: {e2}")
-            else:
-                logger.warning(f"⚠️ Error in check_shop_status: {e}")
+            logger.warning(f"⚠️ Error in check_shop_status: {e}")
         
         await safe_answer(callback)
     
@@ -551,12 +518,13 @@ async def show_ready_categories(callback: CallbackQuery):
             active_pkgs = [p for p in matching_cat.get('packages', []) if p.get('is_active', True)]
             if not active_pkgs:
                 cancel_text = f"🔙 {t('cancel_extension_904323bdf2', lang)}"
-                await callback.message.edit_text(
+                await safe_edit_or_send_text(
+                    callback,
                     t('renewal_category_disabled_msg', lang),
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                         [InlineKeyboardButton(text=cancel_text, callback_data=f"cancel_extend_{extend_order_id}", style="danger")]
                     ]),
-                    parse_mode=ParseMode.HTML
+                    parse_mode=ParseMode.HTML,
                 )
                 await safe_answer(callback)
                 return
@@ -717,39 +685,24 @@ async def show_ready_categories(callback: CallbackQuery):
             ]])
         )
         try:
-            await callback.message.edit_text(
+            await safe_edit_or_send_text(
+                callback,
                 empty_text,
                 reply_markup=empty_kb,
-                parse_mode=ParseMode.HTML
+                parse_mode=ParseMode.HTML,
             )
         except Exception as e:
-            if "message is not modified" not in str(e):
-                logger.error(f"Error editing message: {e}")
+            logger.error(f"Error editing message: {e}")
         await callback.answer()
         return
     
     # ─── ارسال/ویرایش پیام ───
-    try:
-        await callback.message.edit_text(
-            text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-            parse_mode=ParseMode.HTML
-        )
-    except Exception as e:
-        if "there is no text in the message to edit" in str(e):
-            try:
-                await callback.message.delete()
-            except Exception:
-                pass
-            await callback.message.answer(
-                text,
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-                parse_mode=ParseMode.HTML
-            )
-        elif "message is not modified" in str(e):
-            pass
-        else:
-            raise
+    await safe_edit_or_send_text(
+        callback,
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode=ParseMode.HTML,
+    )
     
     await callback.answer()
 
@@ -1087,44 +1040,12 @@ async def show_category_packages(callback: CallbackQuery):
         ])
     
     markup = InlineKeyboardMarkup(inline_keyboard=buttons)
-    has_media_or_no_text = bool(
-        getattr(callback.message, "photo", None)
-        or getattr(callback.message, "document", None)
-        or getattr(callback.message, "video", None)
-        or not getattr(callback.message, "text", None)
+    await safe_edit_or_send_text(
+        callback,
+        text,
+        reply_markup=markup,
+        parse_mode=ParseMode.HTML,
     )
-    if has_media_or_no_text:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
-        await callback.message.answer(
-            text,
-            reply_markup=markup,
-            parse_mode=ParseMode.HTML
-        )
-    else:
-        try:
-            await callback.message.edit_text(
-                text,
-                reply_markup=markup,
-                parse_mode=ParseMode.HTML
-            )
-        except Exception as e:
-            if "there is no text in the message to edit" in str(e).lower():
-                try:
-                    await callback.message.delete()
-                except Exception:
-                    pass
-                await callback.message.answer(
-                    text,
-                    reply_markup=markup,
-                    parse_mode=ParseMode.HTML
-                )
-            elif "message is not modified" in str(e).lower():
-                pass
-            else:
-                raise
     
     await safe_answer(callback)
 

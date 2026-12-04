@@ -104,7 +104,7 @@ from services.panel_api import (
 from sms_payment_system import sms_payment_manager
 from strings import t
 from emoji_sticker_system import premium_emoji
-from utils.helpers import safe_answer, safe_html
+from utils.helpers import safe_answer, safe_edit_or_send_text, safe_html
 from utils.rate_limiter import buy_rate_limiter
 
 logger = logging.getLogger(__name__)
@@ -1293,23 +1293,12 @@ async def buy_service(callback: CallbackQuery):
         
         keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
         
-        try:
-            await callback.message.edit_text(
-                text,
-                reply_markup=keyboard,
-                parse_mode=ParseMode.HTML
-            )
-        except Exception as e:
-            if "message is not modified" not in str(e):
-                try:
-                    await callback.message.delete()
-                except Exception:
-                    pass
-                await callback.message.answer(
-                    text,
-                    reply_markup=keyboard,
-                    parse_mode=ParseMode.HTML
-                )
+        await safe_edit_or_send_text(
+            callback,
+            text,
+            reply_markup=keyboard,
+            parse_mode=ParseMode.HTML,
+        )
         
         await safe_answer(callback)
         return
@@ -1374,23 +1363,12 @@ async def buy_service(callback: CallbackQuery):
     
     keyboard = get_purchase_keyboard(vol, days, lang)
     
-    try:
-        await callback.message.edit_text(
-            text,
-            reply_markup=keyboard,
-            parse_mode=ParseMode.HTML
-        )
-    except Exception as e:
-        if "message is not modified" not in str(e):
-            try:
-                await callback.message.delete()
-            except Exception:
-                pass
-            await callback.message.answer(
-                text,
-                reply_markup=keyboard,
-                parse_mode=ParseMode.HTML
-            )
+    await safe_edit_or_send_text(
+        callback,
+        text,
+        reply_markup=keyboard,
+        parse_mode=ParseMode.HTML,
+    )
     
     debug_coupon_state(user_id, "buy_service_end")
     

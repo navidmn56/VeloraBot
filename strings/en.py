@@ -201,7 +201,7 @@ STRINGS = {
     "b_full_backup_details_b_b_fi_6f509ab102": "\n📋 <b>Full Backup Details</b>\n\n📁 <b>File:</b> {0}\n📅 <b>Date:</b> {1}\n\n━━━━━━━━━━━━━━━━━━━━━━\n👥 <b>Users:</b> {2}\n📋 <b>Orders:</b> {3}\n🎁 <b>Referrals:</b> {4}\n📦 <b>Configs:</b> {5}\n🚫 <b>Blacklist:</b> {6}\n━━━━━━━━━━━━━━━━━━━━━━\n\n📦 <b>Ready Packages:</b>\n",
     "b_full_list_of_test_users_b_37a0682423": "📋 <b>Full List of Test Users</b>\n\n📊 Total: {0}\n━━━━━━━━━━━━━━━━━━━━━━\n\n",
     "b_full_reset_completed_b_b_r_98e8371ead": "\n🔴 <b>Full reset completed!</b>\n\n📊 <b>Results:</b>\n• 👥 Users: 0\n• 📋 Orders: 0\n• 🗑 Bot configs deleted: {0}\n• ✅ Personal configs preserved: {1}\n• ❌ Failed deletions: {2}\n• 📁 Backup saved before reset\n\n✅ <b>Settings preserved:</b>\n• 💰 Price settings\n• 🔒 Force join settings\n• 🤖 AI settings\n• 🛒 Shop status\n• 🧪 Test service settings\n• 📦 Ready packages\n• 📡 Default inbounds\n\n⚠️ <b>Note:</b>\n• All users and orders deleted\n• Only bot configs were deleted\n• Your personal configs <b>were preserved</b>\n• This operation is irreversible\n\n💾 Use backup to restore.\n",
-    "b_full_transactions_file_b_t_1619dd5ac2": "🧾 <b>Full Transactions File</b>\n\n📥 Text file with all your transactions\n💡 You can save it or share with support.",
+    "b_full_transactions_file_b_t_1619dd5ac2": "🧾 <b>Full Transaction Statement</b>\n\n📥 PDF file containing all your transactions\n💡 You can save it or share with support.",
     "b_goodbye_b_use_b_start_b_ag_ce06ba36c7": "\n{0} <b>Goodbye!</b>\n\nUse <b>/start</b> again if you wish to try again.\n",
     "b_got_a_discount_code_b_send_096c2c5577": "{0} <b>Got a discount code?</b>\n\nSend your coupon code to activate the discount.\nExample: <code>SUMMER2025</code>\n\nSend /cancel to stop.",
     "b_how_to_connect_with_b_acec0ad9bc": "📖 <b>How to connect with {0}</b>\n\n{1}",
@@ -291,6 +291,20 @@ STRINGS = {
     "b_select_ready_package_b_sel_6b483d8870": "{0} <b>Select Ready Package</b>\n\n{1}select your desired package 👇",
     "b_select_user_for_test_setti_26dc042017": "\n👤 <b>Select User for Test Settings</b>\n\n📝 Please send the <b>User ID</b>:\n\nExample: <code>123456789</code>\n\n💡 You can find user IDs in \"Users\" section.\n\nSend /cancel to abort\n",
     "b_server_status_b_cpu_ram_gb_ea645f5326": "\n🖥 <b>Server Status</b>\n\n{0} CPU: {1}%\n{2} RAM: {3}GB / {4}GB ({5}%)\n{6} Disk: {7}GB / {8}GB ({9}%)\n{10} Net: {11} {12}KB/s {13} {14}KB/s\n{15} Uptime: {16}h {17}m\n",
+    "b_server_status_full": (
+        "🖥 <b>Server Status</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "🏷️ <b>Server Name:</b> <code>{server_name}</code>\n"
+        "📍 <b>Location:</b> {location}\n"
+        "🌐 <b>IPv4:</b> {ipv4_display}\n"
+        "🌐 <b>IPv6:</b> {ipv6_display}\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "{cpu_emoji} <b>CPU:</b> {cpu}%\n"
+        "{ram_emoji} <b>RAM:</b> {ram_used} / {ram_total} GB ({ram_percent}%)\n"
+        "{disk_emoji} <b>Disk:</b> {disk_used} / {disk_total} GB ({disk_percent}%)\n"
+        "{globe_emoji} <b>Network:</b> {up_emoji} {net_up} KB/s | {down_emoji} {net_down} KB/s\n"
+        "{timer_emoji} <b>Uptime:</b> {uptime}\n"
+    ),
     "b_service_activated_successf_81448e3f2f": "\n✅ <b>Service activated successfully!</b>\n\n{0}📦 Volume: {1}\n⏱ Duration: {2} days\n💰 Payment method: {3}\n💰 Amount paid: {4} Toman\n\n✅ Your config is available in 'My Configs'.\n",
     "b_service_data_allowance_exh_68f27342d0": "❌ <b>Service data allowance exhausted</b>\n\n📡 Your {0} has used its full data allowance.\n\n🆔 Order: #{1}\n📊 Used: {2} of {3}\n📉 Remaining: {4}\n\nView your config or renew the service to continue.",
     "b_service_data_is_running_lo_4da6da21d9": "⚠️ <b>Service data is running low</b>\n\n📡 Most of the data allowance for your {0} has been used.\n\n🆔 Order: #{1}\n📊 Used: {2} of {3}\n📉 Remaining: {4} ({5}%)\n\nReview your config and renew the service if needed to avoid interruption.",

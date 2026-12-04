@@ -9,10 +9,12 @@ services/panel_api.py
 
 import asyncio
 import base64
+import ipaddress
 import json
 import logging
 import re
 import secrets
+import socket
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -1765,6 +1767,8 @@ async def get_panel_status() -> Optional[dict]:
                     mem_current = mem_obj.get("current", 0)
                     mem_percent = mem_obj.get("percent", 0)
             net_io = obj.get("netIO") or {}
+            public_ip_raw = obj.get("publicIP")
+            public_ip = public_ip_raw if isinstance(public_ip_raw, dict) else {}
 
             return {
                 "cpu": obj.get("cpu", 0),
@@ -1778,11 +1782,478 @@ async def get_panel_status() -> Optional[dict]:
                 "uptime": obj.get("uptime", 0),
                 "net_up": net_io.get("up", 0),
                 "net_down": net_io.get("down", 0),
+                "public_ip": public_ip,
+                "hostname": str(obj.get("hostname") or obj.get("serverName") or "").strip(),
             }
         return None
     except Exception as e:
         logger.error(f"❌ Error retrieving panel status: {e}")
         return None
+
+
+_LOCAL_PUBLIC_IP_CACHE: Dict[str, Any] = {
+    "panel_url": "",
+    "ipv4": None,
+    "ipv6": None,
+    "expires_at": 0.0,
+}
+_SERVER_GEO_CACHE: Dict[str, Dict[str, Any]] = {}
+_LOCAL_IP_TTL = 900.0
+_SERVER_GEO_TTL = 21600.0
+
+_COUNTRY_NAMES_FA: Dict[str, str] = {
+    "AE": "امارات",
+    "AL": "آلبانی",
+    "AM": "ارمنستان",
+    "AR": "آرژانتین",
+    "AT": "اتریش",
+    "AU": "استرالیا",
+    "AZ": "آذربایجان",
+    "BA": "بوسنی و هرزگوین",
+    "BE": "بلژیک",
+    "BG": "بلغارستان",
+    "BH": "بحرین",
+    "BR": "برزیل",
+    "BY": "بلاروس",
+    "CA": "کانادا",
+    "CH": "سوئیس",
+    "CL": "شیلی",
+    "CN": "چین",
+    "CO": "کلمبیا",
+    "CY": "قبرس",
+    "CZ": "جمهوری چک",
+    "DE": "آلمان",
+    "DK": "دانمارک",
+    "EE": "استونی",
+    "EG": "مصر",
+    "ES": "اسپانیا",
+    "FI": "فنلاند",
+    "FR": "فرانسه",
+    "GB": "انگلستان",
+    "GE": "گرجستان",
+    "GR": "یونان",
+    "HK": "هنگ‌کنگ",
+    "HR": "کرواسی",
+    "HU": "مجارستان",
+    "ID": "اندونزی",
+    "IE": "ایرلند",
+    "IL": "اسرائیل",
+    "IN": "هند",
+    "IQ": "عراق",
+    "IR": "ایران",
+    "IS": "ایسلند",
+    "IT": "ایتالیا",
+    "JP": "ژاپن",
+    "KR": "کره جنوبی",
+    "KW": "کویت",
+    "KZ": "قزاقستان",
+    "LT": "لیتوانی",
+    "LU": "لوکزامبورگ",
+    "LV": "لتونی",
+    "MD": "مولداوی",
+    "ME": "مونته‌نگرو",
+    "MK": "مقدونیه شمالی",
+    "MX": "مکزیک",
+    "MY": "مالزی",
+    "NL": "هلند",
+    "NO": "نروژ",
+    "NZ": "نیوزیلند",
+    "OM": "عمان",
+    "PL": "لهستان",
+    "PT": "پرتغال",
+    "QA": "قطر",
+    "RO": "رومانی",
+    "RS": "صربستان",
+    "RU": "روسیه",
+    "SA": "عربستان سعودی",
+    "SE": "سوئد",
+    "SG": "سنگاپور",
+    "SI": "اسلوونی",
+    "SK": "اسلواکی",
+    "TH": "تایلند",
+    "TR": "ترکیه",
+    "TW": "تایوان",
+    "UA": "اوکراین",
+    "UK": "انگلستان",
+    "US": "آمریکا",
+    "UZ": "ازبکستان",
+    "VN": "ویتنام",
+    "ZA": "آفریقای جنوبی",
+}
+
+_COUNTRY_NAMES_EN: Dict[str, str] = {
+    "GB": "United Kingdom",
+    "UK": "United Kingdom",
+    "US": "United States",
+    "AE": "United Arab Emirates",
+    "KR": "South Korea",
+    "RU": "Russia",
+    "TR": "Turkey",
+}
+
+
+def _country_code_to_flag(code: Optional[str]) -> str:
+    if not code or not isinstance(code, str):
+        return "🌍"
+    cleaned = code.strip().upper()
+    if len(cleaned) != 2 or not cleaned.isascii() or not cleaned.isalpha():
+        return "🌍"
+    return "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in cleaned)
+
+
+def _parse_public_ip(raw: Any, expected_version: Optional[int] = None) -> Optional[str]:
+    if not raw or not isinstance(raw, str):
+        return None
+    candidate = raw.strip().strip("[]").split("%", 1)[0].strip()
+    if not candidate or candidate.upper() in {"N/A", "NONE", "NULL", "-", "LOCALHOST"}:
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+
+    if ip_obj.version == 6 and getattr(ip_obj, "ipv4_mapped", None) is not None:
+        if expected_version == 6:
+            return None
+        ip_obj = ip_obj.ipv4_mapped
+
+    if expected_version is not None and ip_obj.version != expected_version:
+        return None
+
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_multicast
+        or ip_obj.is_private
+        or ip_obj.is_reserved
+    ):
+        return None
+    if hasattr(ip_obj, "is_global") and not ip_obj.is_global:
+        return None
+    return str(ip_obj)
+
+
+def _get_local_network_ips() -> Tuple[Optional[str], Optional[str], set[str]]:
+    """Probe local OS routing/interfaces via stdlib without external calls."""
+    all_local: set[str] = set()
+    public_v4: Optional[str] = None
+    public_v6: Optional[str] = None
+
+    for family, target in ((socket.AF_INET, ("1.1.1.1", 80)), (socket.AF_INET6, ("2606:4700:4700::1111", 80))):
+        sock = None
+        try:
+            sock = socket.socket(family, socket.SOCK_DGRAM)
+            sock.settimeout(0.5)
+            sock.connect(target)
+            addr = sock.getsockname()[0]
+            clean_addr = str(addr).split("%", 1)[0]
+            all_local.add(clean_addr)
+            if family == socket.AF_INET and not public_v4:
+                public_v4 = _parse_public_ip(clean_addr, expected_version=4)
+            elif family == socket.AF_INET6 and not public_v6:
+                public_v6 = _parse_public_ip(clean_addr, expected_version=6)
+        except Exception:
+            pass
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None):
+            addr = str(info[4][0]).split("%", 1)[0]
+            all_local.add(addr)
+            if not public_v4:
+                public_v4 = _parse_public_ip(addr, expected_version=4)
+            if not public_v6:
+                public_v6 = _parse_public_ip(addr, expected_version=6)
+    except Exception:
+        pass
+
+    if not public_v6:
+        try:
+            with open("/proc/net/if_inet6", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    parts = line.strip().split()
+                    if not parts or len(parts[0]) != 32:
+                        continue
+                    hex_addr = parts[0]
+                    groups = [hex_addr[i:i + 4] for i in range(0, 32, 4)]
+                    candidate = str(ipaddress.IPv6Address(":".join(groups)))
+                    all_local.add(candidate)
+                    parsed = _parse_public_ip(candidate, expected_version=6)
+                    if parsed:
+                        public_v6 = parsed
+                        break
+        except Exception:
+            pass
+
+    return public_v4, public_v6, all_local
+
+
+async def _fetch_public_ip_http(version: int) -> Optional[str]:
+    family = socket.AF_INET6 if version == 6 else socket.AF_INET
+    urls = (
+        ("https://api6.ipify.org", "https://ipv6.icanhazip.com")
+        if version == 6
+        else ("https://api4.ipify.org", "https://ipv4.icanhazip.com")
+    )
+    timeout = ClientTimeout(total=2.0 if version == 6 else 2.5, connect=1.5)
+    connector = aiohttp.TCPConnector(family=family, ssl=False)
+    try:
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            for url in urls:
+                try:
+                    async with session.get(url) as resp:
+                        if resp.status == 200:
+                            raw = (await resp.text()).strip()
+                            parsed = _parse_public_ip(raw, expected_version=version)
+                            if parsed:
+                                return parsed
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return None
+
+
+async def _resolve_hostname_ips(hostname: str) -> Tuple[Optional[str], Optional[str], set[str]]:
+    all_ips: set[str] = set()
+    v4: Optional[str] = None
+    v6: Optional[str] = None
+    if not hostname:
+        return None, None, all_ips
+    try:
+        loop = asyncio.get_running_loop()
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP),
+            timeout=2.5,
+        )
+        for info in infos:
+            addr = str(info[4][0]).split("%", 1)[0]
+            all_ips.add(addr)
+            if not v4:
+                v4 = _parse_public_ip(addr, expected_version=4)
+            if not v6:
+                v6 = _parse_public_ip(addr, expected_version=6)
+    except Exception:
+        pass
+    return v4, v6, all_ips
+
+
+async def _reverse_dns_hostname(ip_addr: str) -> Optional[str]:
+    if not ip_addr:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+        host, _, _ = await asyncio.wait_for(
+            loop.run_in_executor(None, socket.gethostbyaddr, ip_addr),
+            timeout=1.5,
+        )
+        host = str(host or "").strip().rstrip(".")
+        if host and host.lower() != "localhost":
+            return host
+    except Exception:
+        pass
+    return None
+
+
+async def _lookup_ip_country(ip_addr: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Return (country_code, country_name_en) using cached lightweight GeoIP lookup."""
+    if not ip_addr:
+        return None, None
+    now = time.monotonic()
+    cached = _SERVER_GEO_CACHE.get(ip_addr)
+    if cached and now < cached.get("expires_at", 0.0):
+        return cached.get("code"), cached.get("country")
+
+    code: Optional[str] = None
+    country: Optional[str] = None
+    timeout = ClientTimeout(total=2.5, connect=1.5)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            # 1) ip-api.com (no key, fast HTTP JSON)
+            try:
+                async with session.get(f"http://ip-api.com/json/{ip_addr}?fields=status,country,countryCode") as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict) and data.get("status") == "success":
+                            c_code = str(data.get("countryCode") or "").strip().upper()
+                            if len(c_code) == 2 and c_code.isalpha():
+                                code = c_code
+                                country = str(data.get("country") or "").strip() or None
+            except Exception:
+                pass
+
+            # 2) ipwho.is fallback
+            if not code:
+                try:
+                    async with session.get(f"https://ipwho.is/{ip_addr}") as resp:
+                        if resp.status == 200:
+                            data = await resp.json(content_type=None)
+                            if isinstance(data, dict) and data.get("success"):
+                                c_code = str(data.get("country_code") or "").strip().upper()
+                                if len(c_code) == 2 and c_code.isalpha():
+                                    code = c_code
+                                    country = str(data.get("country") or "").strip() or None
+                except Exception:
+                    pass
+
+            # 3) api.country.is fallback
+            if not code:
+                try:
+                    async with session.get(f"https://api.country.is/{ip_addr}") as resp:
+                        if resp.status == 200:
+                            data = await resp.json(content_type=None)
+                            if isinstance(data, dict):
+                                c_code = str(data.get("country") or "").strip().upper()
+                                if len(c_code) == 2 and c_code.isalpha():
+                                    code = c_code
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    if code:
+        _SERVER_GEO_CACHE[ip_addr] = {
+            "code": code,
+            "country": country,
+            "expires_at": now + _SERVER_GEO_TTL,
+        }
+    return code, country
+
+
+async def resolve_panel_server_info(panel_status: Optional[dict] = None) -> Dict[str, Any]:
+    """Resolve panel server name, IPv4/IPv6, and country location with minimal dependencies."""
+    panel_url = _panel_url_base()
+    parsed_url = urlparse(panel_url)
+    panel_host = (parsed_url.hostname or "").strip()
+    panel_host_lower = panel_host.lower()
+
+    public_ip_dict = (panel_status or {}).get("public_ip") or {}
+    ipv4 = _parse_public_ip(public_ip_dict.get("ipv4"), expected_version=4)
+    ipv6 = _parse_public_ip(public_ip_dict.get("ipv6"), expected_version=6)
+
+    local_pub_v4, local_pub_v6, local_all_ips = _get_local_network_ips()
+
+    host_is_ip = False
+    host_is_private_or_loopback = panel_host_lower in {"", "localhost", "127.0.0.1", "::1"}
+    if panel_host and not host_is_private_or_loopback:
+        try:
+            host_ip_obj = ipaddress.ip_address(panel_host.strip("[]").split("%", 1)[0])
+            host_is_ip = True
+            if host_ip_obj.is_loopback or host_ip_obj.is_private or host_ip_obj.is_link_local:
+                host_is_private_or_loopback = True
+            elif host_ip_obj.version == 4 and not ipv4:
+                ipv4 = _parse_public_ip(str(host_ip_obj), expected_version=4)
+            elif host_ip_obj.version == 6 and not ipv6:
+                ipv6 = _parse_public_ip(str(host_ip_obj), expected_version=6)
+        except ValueError:
+            pass
+
+    dns_v4 = None
+    dns_v6 = None
+    dns_all_ips: set[str] = set()
+    if panel_host and not host_is_ip and not host_is_private_or_loopback:
+        dns_v4, dns_v6, dns_all_ips = await _resolve_hostname_ips(panel_host)
+        domain_behind_proxy = bool(ipv4 and dns_all_ips and ipv4 not in dns_all_ips)
+        if not ipv4 and dns_v4:
+            ipv4 = dns_v4
+        if not ipv6 and dns_v6 and not domain_behind_proxy:
+            ipv6 = dns_v6
+
+    is_local_panel = bool(
+        host_is_private_or_loopback
+        or (panel_host and panel_host in local_all_ips)
+        or (dns_all_ips and dns_all_ips & local_all_ips)
+        or (ipv4 and local_pub_v4 and ipv4 == local_pub_v4)
+        or (ipv6 and local_pub_v6 and ipv6 == local_pub_v6)
+    )
+
+    if is_local_panel:
+        if not ipv4 and local_pub_v4:
+            ipv4 = local_pub_v4
+        if not ipv6 and local_pub_v6:
+            ipv6 = local_pub_v6
+
+        if not ipv4 or not ipv6:
+            now = time.monotonic()
+            cache_valid = (
+                _LOCAL_PUBLIC_IP_CACHE.get("panel_url") == panel_url
+                and now < _LOCAL_PUBLIC_IP_CACHE.get("expires_at", 0.0)
+            )
+            if cache_valid:
+                if not ipv4:
+                    ipv4 = _LOCAL_PUBLIC_IP_CACHE.get("ipv4")
+                if not ipv6:
+                    ipv6 = _LOCAL_PUBLIC_IP_CACHE.get("ipv6")
+            else:
+                v4_task = _fetch_public_ip_http(4) if not ipv4 else asyncio.sleep(0, result=ipv4)
+                v6_task = _fetch_public_ip_http(6) if not ipv6 else asyncio.sleep(0, result=ipv6)
+                fetched_v4, fetched_v6 = await asyncio.gather(v4_task, v6_task, return_exceptions=True)
+                if isinstance(fetched_v4, str) and not ipv4:
+                    ipv4 = fetched_v4
+                if isinstance(fetched_v6, str) and not ipv6:
+                    ipv6 = fetched_v6
+                _LOCAL_PUBLIC_IP_CACHE.update({
+                    "panel_url": panel_url,
+                    "ipv4": ipv4,
+                    "ipv6": ipv6,
+                    "expires_at": now + _LOCAL_IP_TTL,
+                })
+
+    # Determine server name
+    panel_reported_name = str((panel_status or {}).get("hostname") or "").strip()
+    local_hostname = ""
+    try:
+        local_hostname = str(socket.gethostname() or "").strip()
+    except Exception:
+        local_hostname = ""
+
+    server_name = ""
+    if panel_reported_name and panel_reported_name.lower() not in {"localhost", "127.0.0.1"}:
+        server_name = panel_reported_name
+    elif is_local_panel:
+        if local_hostname and local_hostname.lower() not in {"localhost", "127.0.0.1"}:
+            server_name = local_hostname
+        elif panel_host and not host_is_private_or_loopback:
+            server_name = panel_host
+        elif ipv4:
+            server_name = ipv4
+    else:
+        if panel_host and not host_is_ip and not host_is_private_or_loopback:
+            server_name = panel_host
+        else:
+            ptr = await _reverse_dns_hostname(ipv4 or ipv6 or "")
+            server_name = ptr or panel_host or ipv4 or ipv6 or ""
+
+    if not server_name:
+        server_name = local_hostname or panel_host or "N/A"
+
+    country_code, api_country_name = await _lookup_ip_country(ipv4 or ipv6)
+    flag = _country_code_to_flag(country_code)
+    if country_code:
+        name_fa = _COUNTRY_NAMES_FA.get(country_code) or api_country_name or country_code
+        name_en = _COUNTRY_NAMES_EN.get(country_code) or api_country_name or country_code
+        location_fa = f"{flag} {name_fa} ({country_code})"
+        location_en = f"{flag} {name_en} ({country_code})"
+    else:
+        location_fa = f"{flag} نامشخص"
+        location_en = f"{flag} Unknown"
+
+    return {
+        "server_name": server_name,
+        "ipv4": ipv4,
+        "ipv6": ipv6,
+        "country_code": country_code,
+        "flag": flag,
+        "location_fa": location_fa,
+        "location_en": location_en,
+    }
 
 
 async def xui_get_client_links(email: str) -> Optional[list]:

@@ -36,6 +36,7 @@ from user_manager import get_user, user_states
 from strings import t
 from utils.helpers import (
     safe_answer,
+    safe_edit_or_send_text,
     get_back_only_keyboard,
     get_order_category_name,
     notify_blacklisted_user,
@@ -410,9 +411,11 @@ async def open_support_ticket(callback: CallbackQuery, config_order_id: Optional
         return
 
     try:
-        await callback.message.edit_text(
+        await safe_edit_or_send_text(
+            callback,
             t('ticket_opened_937e4e42e0', lang, fa_parts=lambda: (f'{chat_id}',), en_parts=lambda: (f'{chat_id}',)),
             reply_markup=None,
+            parse_mode=None,
         )
     except Exception as e:
         logger.warning(f"Error editing the ticket-selection message: {e}")
@@ -492,7 +495,8 @@ async def support_create_ticket(callback: CallbackQuery):
         text=t('back_460da353ef', lang),
         callback_data="ai_chat",
     )])
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         (
             t('b_open_a_support_ticket_b_se_8c3a25af39', lang)
         ),
@@ -536,7 +540,8 @@ async def user_close_ticket(callback: CallbackQuery):
     msg_text = (
         t('ticket_has_been_successfully_be5134995b', lang, fa_parts=lambda: (f'{chat_id}', f"{premium_emoji('rocket', '🚀')}"), en_parts=lambda: (f'{chat_id}', f"{premium_emoji('rocket', '🚀')}"))
     )
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         msg_text,
         reply_markup=_get_main_keyboard(is_admin, lang, user_id),
         parse_mode=ParseMode.HTML,
@@ -577,7 +582,8 @@ async def user_pause_ticket_input(callback: CallbackQuery):
     pause_text = (
         t('sending_messages_to_ticket_h_2deb178b61', lang, fa_parts=lambda: (f'{chat_id}', f"{premium_emoji('rocket', '🚀')}"), en_parts=lambda: (f'{chat_id}', f"{premium_emoji('rocket', '🚀')}"))
     )
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         pause_text,
         reply_markup=_get_main_keyboard(is_admin, lang, user_id),
         parse_mode=ParseMode.HTML,

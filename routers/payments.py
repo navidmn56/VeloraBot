@@ -77,7 +77,7 @@ from services.panel_api import (
 from strings import t
 from utils.filters import IsAdmin
 from utils.guards import admin_only
-from utils.helpers import premium_emoji, safe_answer, safe_html
+from utils.helpers import premium_emoji, safe_answer, safe_edit_or_send_text, safe_html
 
 logger = logging.getLogger(__name__)
 
@@ -2563,7 +2563,8 @@ async def select_multiple_inbounds(callback: CallbackQuery):
     )])
     
     try:
-        await callback.message.edit_text(
+        await safe_edit_or_send_text(
+            callback,
             text,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
             parse_mode=ParseMode.HTML
@@ -2843,7 +2844,8 @@ async def apply_coupon_page(callback: CallbackQuery):
             )]
         ]
 
-        await callback.message.edit_text(
+        await safe_edit_or_send_text(
+            callback,
             text,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
             parse_mode=ParseMode.HTML
@@ -2867,7 +2869,8 @@ async def apply_coupon_page(callback: CallbackQuery):
         )]
     ]
 
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         text,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         parse_mode=ParseMode.HTML
@@ -2921,7 +2924,8 @@ async def cancel_coupon(callback: CallbackQuery):
     logger.info(f"🗑️ coupon {coupon_code} by user {user_id} cancelled")
     
     await callback.answer(t('coupon_cancelled_successfull_38f02fcee4', lang), show_alert=True)
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         t('coupon_cancelled_you_can_app_2b96e18d6c', lang),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(
@@ -2929,6 +2933,7 @@ async def cancel_coupon(callback: CallbackQuery):
                 callback_data="my_account",
             )
         ]]),
+        parse_mode=None,
     )
     
     
@@ -3209,7 +3214,8 @@ async def change_package_inbound(callback: CallbackQuery):
         callback_data=f"approve_receipt_{oid}"
     )])
     
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         text,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         parse_mode=ParseMode.HTML

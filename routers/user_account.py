@@ -31,6 +31,7 @@ from database import READY_PACKAGES
 from strings import t
 from utils.helpers import (
     safe_answer,
+    safe_edit_or_send_text,
     get_back_only_keyboard,
     notify_blacklisted_user,
     premium_emoji,
@@ -244,24 +245,12 @@ async def my_account(callback: CallbackQuery):
         )
     ])
 
-    try:
-        await callback.message.edit_text(
-            text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-            parse_mode=ParseMode.HTML
-        )
-    except Exception as e:
-        if "message is not modified" not in str(e):
-            logger.error(f"Error editing message: {e}")
-            try:
-                await callback.message.delete()
-            except Exception:
-                pass
-            await callback.message.answer(
-                text,
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-                parse_mode=ParseMode.HTML
-            )
+    await safe_edit_or_send_text(
+        callback,
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode=ParseMode.HTML,
+    )
 
     await safe_answer(callback)
 
@@ -445,7 +434,8 @@ async def show_order_status(callback: CallbackQuery):
     )
     lookup_text, account_text = t('check_an_order_6846f4493e', lang), t('my_account_ded04b7927', lang)
 
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         text,
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
@@ -464,7 +454,8 @@ async def request_order_number(callback: CallbackQuery):
     text = (
         t('send_the_order_number_in_thi_3c64354e79', lang)
     )
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         text,
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
@@ -561,14 +552,16 @@ async def coupon_status(callback: CallbackQuery):
     if not coupon_applied or not coupon_code:
         text = t('you_have_no_active_coupon_5beedb6e2f', lang)
 
-        await callback.message.edit_text(
+        await safe_edit_or_send_text(
+            callback,
             text,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(
                     text=t('back_to_my_account_1bc257462c', lang),
                     callback_data="my_account"
                 )]
-            ])
+            ]),
+            parse_mode=None,
         )
         await callback.answer()
         return
@@ -583,14 +576,16 @@ async def coupon_status(callback: CallbackQuery):
             user_states[user_id].pop('coupon_applied', None)
         clear_coupon_from_user_db(user_id)
 
-        await callback.message.edit_text(
+        await safe_edit_or_send_text(
+            callback,
             text,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(
                     text=t('back_to_my_account_1bc257462c', lang),
                     callback_data="my_account"
                 )]
-            ])
+            ]),
+            parse_mode=None,
         )
         await callback.answer()
         return
@@ -609,7 +604,8 @@ async def coupon_status(callback: CallbackQuery):
 
         text = t('your_coupon_is_invalid_reaso_cf717209d2', lang, fa_parts=lambda: (f'{reason}',), en_parts=lambda: (f'{reason}',))
 
-        await callback.message.edit_text(
+        await safe_edit_or_send_text(
+            callback,
             text,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(
@@ -621,7 +617,8 @@ async def coupon_status(callback: CallbackQuery):
                     text=t('back_to_my_account_1bc257462c', lang),
                     callback_data="my_account"
                 )]
-            ])
+            ]),
+            parse_mode=None,
         )
         await callback.answer()
         return
@@ -696,10 +693,11 @@ async def coupon_status(callback: CallbackQuery):
             )]
         ]
 
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         text,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-        parse_mode=ParseMode.HTML
+        parse_mode=ParseMode.HTML,
     )
 
     await safe_answer(callback)
@@ -741,9 +739,11 @@ async def change_language(callback: CallbackQuery):
     user_id = callback.from_user.id
     logger.debug(f"User {user_id}changing language")
 
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         f"{premium_emoji('globe', '🌐')} زبان خود را انتخاب کنید / Select your language:",
-        reply_markup=get_language_keyboard(user_id)
+        reply_markup=get_language_keyboard(user_id),
+        parse_mode=None,
     )
 
     await safe_answer(callback)

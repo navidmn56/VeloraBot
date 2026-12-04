@@ -3,18 +3,23 @@ transaction_system.py
 ---------------------
 سیستم تراکنش‌ها - مستقیم از orders.json
 - نمایش ۱۰ تای آخر با صفحه‌بندی
-- دانلود کامل به صورت TXT
+- دانلود کامل به صورت PDF رسمی با نام بات در تلگرام
 - تاریخ شمسی فارسی + انگلیسی
 - پشتیبانی از approved / inactive / deleted (بدون نشانگر)
 """
 
 from strings import t
-import io
+import asyncio
 import logging
+import time
 from datetime import datetime
 from typing import Any, Optional, List, Dict, Tuple
 
-from database import TEHRAN_TZ, now_tehran
+from database import now_tehran
+from transaction_pdf_generator import (
+    build_transactions_filename,
+    generate_transactions_pdf_bytes,
+)
 
 from aiogram import F
 from aiogram.types import (
@@ -34,6 +39,8 @@ _main: Any = None
 logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 10
+_BOT_IDENTITY_CACHE: Optional[Tuple[str, str, float]] = None
+_BOT_IDENTITY_TTL_SEC = 300.0
 
 
 # ─────────────────────────────────────────────────────
@@ -277,115 +284,63 @@ def build_transactions_text(user_id: int, page: int = 0, lang: str = "fa") -> Tu
 
 
 # ─────────────────────────────────────────────────────
-# ساخت فایل TXT
+# دریافت نام بات و ساخت فایل PDF
 # ─────────────────────────────────────────────────────
 
-def build_transactions_file(user_id: int, lang: str = "fa") -> Optional[BufferedInputFile]:
-    """ساخت فایل TXT با تمام تراکنش‌ها"""
-    transactions = get_user_transactions(user_id)
+async def _get_bot_identity(bot: Any = None) -> Tuple[str, str]:
+    """دریافت نام نمایشی و آیدی بات در تلگرام با کش ۵ دقیقه‌ای."""
+    global _BOT_IDENTITY_CACHE
+    now_mono = time.monotonic()
+    if _BOT_IDENTITY_CACHE is not None:
+        cached_name, cached_user, cached_at = _BOT_IDENTITY_CACHE
+        if (now_mono - cached_at) < _BOT_IDENTITY_TTL_SEC:
+            return cached_name, cached_user
 
-    if not transactions:
+    bot_inst = bot or (getattr(_main, "bot", None) if _main is not None else None)
+    if bot_inst is not None:
+        try:
+            bot_info = await bot_inst.get_me()
+            bot_name = (getattr(bot_info, "first_name", None) or "").strip()
+            bot_username = (getattr(bot_info, "username", None) or "").strip().lstrip("@")
+            if not bot_name:
+                bot_name = f"@{bot_username}" if bot_username else "VeloraBot"
+            _BOT_IDENTITY_CACHE = (bot_name, bot_username, now_mono)
+            return bot_name, bot_username
+        except Exception as exc:
+            logger.warning("Could not fetch bot identity via get_me(): %s", exc)
+
+    if _BOT_IDENTITY_CACHE is not None:
+        return _BOT_IDENTITY_CACHE[0], _BOT_IDENTITY_CACHE[1]
+    return "VeloraBot", ""
+
+
+def build_transactions_file(
+    user_id: int,
+    lang: str = "fa",
+    bot_name: Optional[str] = None,
+    bot_username: Optional[str] = None,
+    transactions: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[BufferedInputFile]:
+    """ساخت فایل PDF رسمی و چندصفحه‌ای با تمام تراکنش‌ها."""
+    tx_list = transactions if transactions is not None else get_user_transactions(user_id)
+    if not tx_list:
         return None
 
-    user = _main.get_user(user_id) if _main else {}
-    user_name = user.get("name", f"user_{user_id}")
+    user = (_main.get_user(user_id) if _main else None) or {}
+    user_name = user.get("name") or f"user_{user_id}"
 
-    # محاسبه خلاصه
-    total_in = sum(t["amount"] for t in transactions if t["direction"] == "in")
-    total_out = sum(t["amount"] for t in transactions if t["direction"] == "out")
-
-    lines = []
-
-    # ═══════════════════════════════════════
-    # 🇮🇷 فارسی
-    # ═══════════════════════════════════════
-    if lang == "fa":
-        lines.append("=" * 60)
-        lines.append(t('transaction_history_46a97bd4c5', lang))
-        lines.append("=" * 60)
-        lines.append(t('user_b02c4b2ff7', lang, fa_parts=lambda: (f'{user_name}',)))
-        lines.append(t('id_d9e4bfd210', lang, fa_parts=lambda: (f'{user_id}',)))
-        lines.append(t('report_time_b2421132ee', lang, fa_parts=lambda: (f"{format_jalali_date(now_tehran(), 'fa')}",)))
-        lines.append(t('total_transactions_c7459d1b55', lang, fa_parts=lambda: (f'{_to_persian_digits(str(len(transactions)))}',)))
-        lines.append("=" * 60)
-        lines.append("")
-
-        # خلاصه
-        lines.append(t('summary_216b1f99f9', lang))
-        lines.append(t('total_in_t_056163a02c', lang, fa_parts=lambda: (f'{total_in:,}',)))
-        lines.append(t('total_out_t_f259154f3a', lang, fa_parts=lambda: (f'{total_out:,}',)))
-        lines.append("")
-        lines.append("=" * 60)
-        lines.append(t('transactions_6343e36e6e', lang))
-        lines.append("=" * 60)
-        lines.append("")
-
-        for i, tx in enumerate(transactions, 1):
-            amount = tx["amount"]
-            direction = tx["direction"]
-            label = tx["type_label"]
-            dt = tx.get("date")
-            date_str = format_jalali_date(dt, 'fa') if dt else "—"
-            order_id = tx.get("order_id", "—")
-
-            sign = "+" if direction == "in" else "-"
-
-            lines.append(
-                t('order_8bf572861a', lang, fa_parts=lambda: (f'{i}', f'{sign}', f'{amount:,}', f'{label}', f'{date_str}', f'{order_id}'))
-            )
-
-    # ═══════════════════════════════════════
-    # 🇬🇧 انگلیسی
-    # ═══════════════════════════════════════
-    else:
-        lines.append("=" * 60)
-        lines.append(t('transaction_history_46a97bd4c5', lang))
-        lines.append("=" * 60)
-        lines.append(t('user_b02c4b2ff7', lang, en_parts=lambda: (f'{user_name}',)))
-        lines.append(t('id_d9e4bfd210', lang, en_parts=lambda: (f'{user_id}',)))
-        lines.append(t('report_time_b2421132ee', lang, en_parts=lambda: (f"{format_jalali_date(now_tehran(), 'en')}",)))
-        lines.append(t('total_transactions_c7459d1b55', lang, en_parts=lambda: (f'{len(transactions)}',)))
-        lines.append("=" * 60)
-        lines.append("")
-
-        lines.append(t('summary_216b1f99f9', lang))
-        lines.append(t('total_in_t_056163a02c', lang, en_parts=lambda: (f'{total_in:,}',)))
-        lines.append(t('total_out_t_f259154f3a', lang, en_parts=lambda: (f'{total_out:,}',)))
-        lines.append("")
-        lines.append("=" * 60)
-        lines.append(t('transactions_6343e36e6e', lang))
-        lines.append("=" * 60)
-        lines.append("")
-
-        for i, tx in enumerate(transactions, 1):
-            amount = tx["amount"]
-            direction = tx["direction"]
-            label = _get_en_label(tx["type_label"])
-            dt = tx.get("date")
-            date_str = format_jalali_date(dt, 'en') if dt else "—"
-            order_id = tx.get("order_id", "—")
-
-            sign = "+" if direction == "in" else "-"
-
-            lines.append(
-                t('order_8bf572861a', lang, en_parts=lambda: (f'{i}', f'{sign}', f'{amount:,}', f'{label}', f'{date_str}', f'{order_id}'))
-            )
-
-    # Footer
-    lines.append("")
-    lines.append("=" * 60)
-    lines.append("🤖 VeloraBot - Transaction Report")
-    lines.append("=" * 60)
-
-    text = "\n".join(lines)
-
-    buf = io.BytesIO()
-    buf.write(text.encode("utf-8"))
-    buf.seek(0)
-
-    filename = f"transactions_{user_id}_{now_tehran().strftime('%Y%m%d_%H%M%S')}.txt"
-
-    return BufferedInputFile(buf.read(), filename=filename)
+    pdf_bytes = generate_transactions_pdf_bytes(
+        transactions=tx_list,
+        user_id=user_id,
+        user_name=user_name,
+        lang=lang,
+        bot_name=bot_name,
+        bot_username=bot_username,
+        issued_dt=now_tehran(),
+        en_label_fn=_get_en_label,
+    )
+    filename = build_transactions_filename(bot_username)
+    return BufferedInputFile(pdf_bytes, filename=filename)
 
 
 # ─────────────────────────────────────────────────────
@@ -506,31 +461,51 @@ async def transactions_page(callback: CallbackQuery):
 
 
 async def download_transactions(callback: CallbackQuery):
-    """دانلود کامل تراکنش‌ها"""
+    """دانلود کامل تراکنش‌ها به صورت فایل PDF"""
     if _main is None:
         await callback.answer("❌", show_alert=True)
         return
 
     user_id = callback.from_user.id
-    lang = _main.get_user(user_id).get('lang', 'fa')
+    user_data = _main.get_user(user_id) or {}
+    lang = user_data.get('lang', 'fa')
 
-    await callback.answer(t('preparing_file_cb414d63a8', lang))
-
-    file = build_transactions_file(user_id, lang=lang)
-
-    if not file:
+    transactions = get_user_transactions(user_id)
+    if not transactions:
         await callback.answer(
             t('no_transactions_to_download_432666d21d', lang),
             show_alert=True
         )
         return
 
-    caption = (
-        t('b_full_transactions_file_b_t_1619dd5ac2', lang)
-    )
+    await safe_answer(callback, t('preparing_file_cb414d63a8', lang))
+
+    bot_name, bot_username = await _get_bot_identity(callback.bot)
+    try:
+        file = await asyncio.to_thread(
+            build_transactions_file,
+            user_id,
+            lang=lang,
+            bot_name=bot_name,
+            bot_username=bot_username,
+            transactions=transactions,
+        )
+    except Exception as e:
+        logger.error(f"Error generating transaction PDF: {e}", exc_info=True)
+        if callback.message:
+            await callback.message.answer(t('error_sending_file_50b16f46c9', lang))
+        return
+
+    if not file:
+        if callback.message:
+            await callback.message.answer(t('no_transactions_to_download_432666d21d', lang))
+        return
+
+    caption = t('b_full_transactions_file_b_t_1619dd5ac2', lang)
 
     try:
-        await _main.bot.send_document(
+        bot_inst = callback.bot or _main.bot
+        await bot_inst.send_document(
             chat_id=user_id,
             document=file,
             caption=caption,
@@ -544,11 +519,9 @@ async def download_transactions(callback: CallbackQuery):
             ])
         )
     except Exception as e:
-        logger.error(f"Error sending transaction file: {e}")
-        await callback.answer(
-            t('error_sending_file_50b16f46c9', lang),
-            show_alert=True
-        )
+        logger.error(f"Error sending transaction file: {e}", exc_info=True)
+        if callback.message:
+            await callback.message.answer(t('error_sending_file_50b16f46c9', lang))
 
 
 async def noop(callback: CallbackQuery):

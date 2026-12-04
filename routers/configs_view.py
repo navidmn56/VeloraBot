@@ -44,6 +44,7 @@ from user_manager import get_user, update_user, user_states, get_admin_id_int
 from strings import t
 from utils.helpers import (
     safe_answer,
+    safe_edit_or_send_text,
     get_back_only_keyboard,
     notify_blacklisted_user,
     premium_emoji,
@@ -1909,14 +1910,12 @@ async def my_configs(callback: CallbackQuery):
             style="danger",
         )])
         kb = InlineKeyboardMarkup(inline_keyboard=no_config_buttons)
-        try:
-            await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
-        except Exception:
-            try:
-                await callback.message.delete()
-            except Exception:
-                pass
-            await callback.message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        await safe_edit_or_send_text(
+            callback,
+            text,
+            reply_markup=kb,
+            parse_mode=ParseMode.HTML,
+        )
         await safe_answer(callback)
         return
 
@@ -2066,18 +2065,12 @@ async def my_configs(callback: CallbackQuery):
         )
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-    try:
-        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
-    except Exception as e:
-        err = str(e)
-        if "message is not modified" in err:
-            pass
-        else:
-            try:
-                await callback.message.delete()
-            except Exception:
-                pass
-            await callback.message.answer(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+    await safe_edit_or_send_text(
+        callback,
+        text,
+        reply_markup=keyboard,
+        parse_mode=ParseMode.HTML,
+    )
 
     await safe_answer(callback)
 
@@ -2228,28 +2221,13 @@ async def _render_all_configs_page(callback: CallbackQuery, page: int = 0):
     ])
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-    try:
-        await callback.message.edit_text(
-            text.strip(),
-            reply_markup=keyboard,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
-    except Exception as e:
-        if "message is not modified" not in str(e):
-            try:
-                await callback.message.delete()
-            except Exception:
-                pass
-            bot = get_bot()
-            if bot:
-                await bot.send_message(
-                    user_id,
-                    text.strip(),
-                    reply_markup=keyboard,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
+    await safe_edit_or_send_text(
+        callback,
+        text.strip(),
+        reply_markup=keyboard,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
     await safe_answer(callback)
 
 

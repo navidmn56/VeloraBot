@@ -85,7 +85,7 @@ from routers.ai_purchase_advisor import (
 from routers.admin_packages import format_package_volume
 from routers.admin_test import get_user_test_settings
 from strings import t
-from utils.helpers import safe_answer, safe_edit_message, safe_html, premium_emoji
+from utils.helpers import safe_answer, safe_edit_message, safe_edit_or_send_text, safe_html, premium_emoji
 
 logger = logging.getLogger(__name__)
 
@@ -1801,7 +1801,8 @@ async def send_smart_support_menu(target_message: Message, user_id: Optional[int
 async def ai_chat_start(callback: CallbackQuery):
     """انتخاب مسیر پشتیبانی هوشمند یا ارتباط با پشتیبان واقعی."""
     text, reply_markup = _build_smart_support_view(callback.from_user.id)
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         text,
         parse_mode=ParseMode.HTML,
         reply_markup=reply_markup,
@@ -1909,9 +1910,11 @@ async def exit_ai_chat(callback: CallbackQuery):
     
     text = t('main_menu_c928863059', lang, fa_parts=lambda: (f"{premium_emoji('rocket', '🚀')}",), en_parts=lambda: (f"{premium_emoji('rocket', '🚀')}",))
     
-    await callback.message.edit_text(
+    await safe_edit_or_send_text(
+        callback,
         text,
-        reply_markup=get_main_keyboard(is_admin, lang, user_id)
+        reply_markup=get_main_keyboard(is_admin, lang, user_id),
+        parse_mode=None,
     )
     
     await safe_answer(callback)
