@@ -415,7 +415,7 @@ async def open_support_ticket(callback: CallbackQuery, config_order_id: Optional
             callback,
             t('ticket_opened_937e4e42e0', lang, fa_parts=lambda: (f'{chat_id}',), en_parts=lambda: (f'{chat_id}',)),
             reply_markup=None,
-            parse_mode=None,
+            parse_mode=ParseMode.HTML,
         )
     except Exception as e:
         logger.warning(f"Error editing the ticket-selection message: {e}")

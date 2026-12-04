@@ -2933,7 +2933,7 @@ async def cancel_coupon(callback: CallbackQuery):
                 callback_data="my_account",
             )
         ]]),
-        parse_mode=None,
+        parse_mode=ParseMode.HTML,
     )
     
     

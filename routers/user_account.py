@@ -32,6 +32,7 @@ from strings import t
 from utils.helpers import (
     safe_answer,
     safe_edit_or_send_text,
+    safe_html,
     get_back_only_keyboard,
     notify_blacklisted_user,
     premium_emoji,
@@ -561,7 +562,7 @@ async def coupon_status(callback: CallbackQuery):
                     callback_data="my_account"
                 )]
             ]),
-            parse_mode=None,
+            parse_mode=ParseMode.HTML,
         )
         await callback.answer()
         return
@@ -585,7 +586,7 @@ async def coupon_status(callback: CallbackQuery):
                     callback_data="my_account"
                 )]
             ]),
-            parse_mode=None,
+            parse_mode=ParseMode.HTML,
         )
         await callback.answer()
         return
@@ -602,7 +603,8 @@ async def coupon_status(callback: CallbackQuery):
             user_states[user_id].pop('coupon_applied', None)
         clear_coupon_from_user_db(user_id)
 
-        text = t('your_coupon_is_invalid_reaso_cf717209d2', lang, fa_parts=lambda: (f'{reason}',), en_parts=lambda: (f'{reason}',))
+        safe_reason = safe_html(reason)
+        text = t('your_coupon_is_invalid_reaso_cf717209d2', lang, fa_parts=lambda: (f'{safe_reason}',), en_parts=lambda: (f'{safe_reason}',))
 
         await safe_edit_or_send_text(
             callback,
@@ -618,7 +620,7 @@ async def coupon_status(callback: CallbackQuery):
                     callback_data="my_account"
                 )]
             ]),
-            parse_mode=None,
+            parse_mode=ParseMode.HTML,
         )
         await callback.answer()
         return
@@ -743,7 +745,7 @@ async def change_language(callback: CallbackQuery):
         callback,
         f"{premium_emoji('globe', '🌐')} زبان خود را انتخاب کنید / Select your language:",
         reply_markup=get_language_keyboard(user_id),
-        parse_mode=None,
+        parse_mode=ParseMode.HTML,
     )
 
     await safe_answer(callback)
@@ -760,7 +762,8 @@ async def set_lang_fa(callback: CallbackQuery):
     try:
         await callback.message.edit_text(
             f"{premium_emoji('globe', '🌐')} زبان خود را انتخاب کنید / Select your language:",
-            reply_markup=get_language_keyboard(user_id)
+            reply_markup=get_language_keyboard(user_id),
+            parse_mode=ParseMode.HTML,
         )
     except Exception:
         pass
@@ -781,7 +784,8 @@ async def set_lang_en(callback: CallbackQuery):
     try:
         await callback.message.edit_text(
             f"{premium_emoji('globe', '🌐')} زبان خود را انتخاب کنید / Select your language:",
-            reply_markup=get_language_keyboard(user_id)
+            reply_markup=get_language_keyboard(user_id),
+            parse_mode=ParseMode.HTML,
         )
     except Exception:
         pass

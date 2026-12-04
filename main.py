@@ -46,6 +46,7 @@ from ping_utils import smart_ping
 from emoji_sticker_system import (
     PREMIUM_EMOJI_IDS,
     STICKER_IDS,
+    install_premium_emoji_middleware,
     premium_emoji as _premium_emoji,
     send_sticker as _send_sticker,
 )
@@ -312,6 +313,7 @@ logger.setLevel(LOG_LEVEL)
 
 bot_session = AiohttpSession(timeout=30)
 bot = Bot(token=BOT_TOKEN, session=bot_session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+install_premium_emoji_middleware(bot)
 dp = Dispatcher()
 fallback_router = Router(name="fallback")
 try:
@@ -6517,7 +6519,7 @@ async def handle_admin_special_states(message: Message, user_state: dict):
 @dp.callback_query(F.data == "admin_panel")
 @admin_only(message='⛔ دسترسی محدود!', return_answer=False, on_denied=lambda callback: logger.warning(f"Unauthorized access to the admin panel by user {callback.from_user.id}"))
 async def admin_panel(callback: CallbackQuery):
-    version = "v1.9.0"
+    version = "v1.9.1"
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     logger.info('admin entered panel management')

@@ -56,6 +56,7 @@ UPDATER_LOG_FILE = "/var/log/velorabot-telegram-update.log"
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _STATE_LOCK = threading.RLock()
+_NOTIFY_LOCK = asyncio.Lock()
 _LIVE_WATCHER_TASK: Optional[asyncio.Task] = None
 
 
@@ -538,8 +539,118 @@ def build_update_prompt_view(
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def remove_pending_update_notification(message_id: Optional[int]) -> None:
+    """حذف شناسه پیام اعلان از لیست پیام‌های در انتظار آپدیت."""
+    if not message_id:
+        return
+    try:
+        mid = int(message_id)
+    except (TypeError, ValueError):
+        return
+    state = load_updater_state()
+    pending = state.get("pending_notify_messages")
+    if not isinstance(pending, list) or not pending:
+        return
+    filtered = [
+        item for item in pending
+        if isinstance(item, dict) and item.get("message_id") != mid
+    ]
+    if len(filtered) != len(pending):
+        state["pending_notify_messages"] = filtered
+        save_updater_state(state)
+
+
+async def cleanup_previous_update_notifications(
+    bot: Optional[Bot],
+    *,
+    keep_message_id: Optional[int] = None,
+    remove_kept: bool = True,
+    lang: str = "fa",
+) -> int:
+    """
+    حذف تمام اعلان‌های قبلی آپدیت در چت ادمین (برای جلوگیری از اسپم شدن هنگام انتشار چند آپدیت پیاپی).
+    اگر پیام قدیمی‌تر از ۴۸ ساعت باشد و تلگرام اجازه حذف ندهد، متن و دکمه‌های آن منقضی می‌شود.
+    """
+    state = load_updater_state()
+    pending = state.get("pending_notify_messages")
+    if not isinstance(pending, list) or not pending:
+        return 0
+
+    kept_id: Optional[int] = None
+    if keep_message_id is not None:
+        try:
+            kept_id = int(keep_message_id)
+        except (TypeError, ValueError):
+            kept_id = None
+
+    removed_count = 0
+    remaining = []
+
+    for item in pending:
+        if not isinstance(item, dict):
+            continue
+        try:
+            cid = int(item.get("chat_id") or 0)
+            mid = int(item.get("message_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not cid or not mid:
+            continue
+
+        if kept_id is not None and mid == kept_id:
+            if not remove_kept:
+                remaining.append(item)
+            continue
+
+        if bot is None:
+            remaining.append(item)
+            continue
+
+        try:
+            await bot.delete_message(chat_id=cid, message_id=mid)
+            removed_count += 1
+        except Exception as del_err:
+            err_l = str(del_err).lower()
+            if any(tok in err_l for tok in ("message to delete not found", "message_id_invalid", "chat not found")):
+                continue
+            if "message can't be deleted" in err_l or "message cant be deleted" in err_l:
+                superseded_txt = (
+                    "⏭️ This update notice is superseded by a newer update."
+                    if lang == "en"
+                    else "⏭️ این اعلان آپدیت منقضی شد و نسخهٔ جدیدتر جایگزین گردید."
+                )
+                try:
+                    await bot.edit_message_text(
+                        chat_id=cid,
+                        message_id=mid,
+                        text=superseded_txt,
+                        reply_markup=None,
+                    )
+                except Exception:
+                    try:
+                        await bot.edit_message_reply_markup(
+                            chat_id=cid,
+                            message_id=mid,
+                            reply_markup=None,
+                        )
+                    except Exception:
+                        pass
+                removed_count += 1
+                continue
+            logger.debug(f"Could not delete previous update notification {mid}: {del_err}")
+            remaining.append(item)
+
+    state = load_updater_state()
+    state["pending_notify_messages"] = remaining[-20:]
+    save_updater_state(state)
+    return removed_count
+
+
 async def notify_admin_new_commit(bot: Bot, status_info: Dict[str, Any]) -> bool:
-    """ارسال اعلان کامیت جدید در گیت‌هاب فقط از طریق بات اصلی به ادمین"""
+    """ارسال اعلان کامیت جدید در گیت‌هاب فقط از طریق بات اصلی به ادمین (با حذف اعلان‌های قبلی)"""
+    if await is_update_in_progress():
+        return False
+
     admin_id = get_admin_id_int()
     if not admin_id:
         try:
@@ -552,15 +663,30 @@ async def notify_admin_new_commit(bot: Bot, status_info: Dict[str, Any]) -> bool
 
     lang = get_user(admin_id).get("lang", "fa") if get_user(admin_id) else "fa"
     text, kb = build_update_prompt_view(lang, status_info, origin="notify")
+    commit = status_info.get("commit") if isinstance(status_info.get("commit"), dict) else {}
+    sha = str(commit.get("sha") or "").strip().lower()
 
     try:
-        await bot.send_message(
+        sent = await bot.send_message(
             chat_id=admin_id,
             text=text,
             reply_markup=kb,
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
+        await cleanup_previous_update_notifications(bot, lang=lang)
+        state = load_updater_state()
+        pending = state.get("pending_notify_messages")
+        if not isinstance(pending, list):
+            pending = []
+        pending.append({
+            "chat_id": int(admin_id),
+            "message_id": int(sent.message_id),
+            "sha": sha,
+            "sent_at": datetime.now(timezone.utc).isoformat() + "Z",
+        })
+        state["pending_notify_messages"] = pending[-20:]
+        save_updater_state(state)
         return True
     except Exception as e:
         logger.warning(f"Failed sending GitHub commit alert to admin {admin_id}: {e}")
@@ -872,11 +998,18 @@ async def _deliver_update_result(bot: Bot, result: Dict[str, Any]) -> None:
     short_status, full_text = _format_update_result_message(result)
     status = str(result.get("status") or "")
 
-    # در نتیجه موفقیت/شکست، notified_sha را روی نسخه جدید همگام کن تا دوباره اعلان تکراری ندهد
+    # در نتیجه موفقیت، notified_sha همگام و اعلان‌های قبلی آپدیت پاکسازی می‌شوند
     if status == "success" and result.get("after_version"):
         state = load_updater_state()
         state["last_notified_sha"] = str(result.get("after_version"))
         save_updater_state(state)
+    if status in ("success", "already_up_to_date"):
+        await cleanup_previous_update_notifications(
+            bot,
+            keep_message_id=int(message_id) if message_id else None,
+            remove_kept=True,
+            lang=lang,
+        )
 
     back_kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(
@@ -1015,22 +1148,24 @@ async def check_and_notify_new_commit(bot: Optional[Bot] = None) -> None:
     if bot is None:
         return
 
-    status_info = await check_for_updates(force=False)
-    if not status_info.get("update_available"):
-        return
+    async with _NOTIFY_LOCK:
+        status_info = await check_for_updates(force=False)
+        if not status_info.get("update_available"):
+            await cleanup_previous_update_notifications(bot)
+            return
 
-    commit = status_info.get("commit") or {}
-    sha = str(commit.get("sha") or "").strip().lower()
-    if not sha:
-        return
+        commit = status_info.get("commit") or {}
+        sha = str(commit.get("sha") or "").strip().lower()
+        if not sha:
+            return
 
-    state = load_updater_state()
-    last_notified = str(state.get("last_notified_sha") or "").strip().lower()
-    if last_notified and _versions_match(last_notified, sha):
-        return
-
-    if await notify_admin_new_commit(bot, status_info):
         state = load_updater_state()
-        state["last_notified_sha"] = sha
-        save_updater_state(state)
-        logger.info(f"🆕 Notified admin in main bot about new GitHub commit {sha[:12]}")
+        last_notified = str(state.get("last_notified_sha") or "").strip().lower()
+        if last_notified and _versions_match(last_notified, sha):
+            return
+
+        if await notify_admin_new_commit(bot, status_info):
+            state = load_updater_state()
+            state["last_notified_sha"] = sha
+            save_updater_state(state)
+            logger.info(f"🆕 Notified admin in main bot about new GitHub commit {sha[:12]}")

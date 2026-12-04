@@ -22,9 +22,11 @@ from services.github_updater import (
     build_update_prompt_view,
     check_for_updates,
     check_updater_capabilities,
+    cleanup_previous_update_notifications,
     format_capability_error,
     is_update_in_progress,
     load_updater_state,
+    remove_pending_update_notification,
     start_bot_update,
 )
 from user_manager import get_user
@@ -61,6 +63,12 @@ async def bot_update_menu(callback: CallbackQuery):
     lang = get_user(admin_id).get("lang", "fa")
 
     status_info = await check_for_updates(force=True)
+    if not status_info.get("update_available"):
+        bot_inst = get_bot() or getattr(callback, "bot", None)
+        cur_mid = callback.message.message_id if callback.message else None
+        await cleanup_previous_update_notifications(
+            bot_inst, keep_message_id=cur_mid, remove_kept=True, lang=lang
+        )
     text, kb = build_update_prompt_view(lang, status_info, origin="panel")
     await safe_edit_message(callback, text=text, reply_markup=kb, parse_mode=ParseMode.HTML)
 
@@ -83,6 +91,12 @@ async def cmd_bot_update(message: Message):
         "🔍 Checking GitHub..." if lang == "en" else "🔍 در حال بررسی گیت‌هاب..."
     )
     status_info = await check_for_updates(force=True)
+    if not status_info.get("update_available"):
+        bot_inst = get_bot() or getattr(message, "bot", None)
+        cur_mid = wait_msg.message_id if wait_msg else None
+        await cleanup_previous_update_notifications(
+            bot_inst, keep_message_id=cur_mid, remove_kept=True, lang=lang
+        )
     text, kb = build_update_prompt_view(lang, status_info, origin="panel")
     try:
         await wait_msg.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
@@ -95,6 +109,8 @@ async def cmd_bot_update(message: Message):
 async def bot_update_dismiss(callback: CallbackQuery):
     """دکمه «الان نه» روی اعلان کامیت جدید: حذف پیام اعلان (امکان آپدیت همیشه در پنل ادمین موجود است)"""
     lang = get_user(callback.from_user.id).get("lang", "fa")
+    if callback.message:
+        remove_pending_update_notification(callback.message.message_id)
     try:
         await callback.message.delete()
     except Exception:
@@ -170,6 +186,10 @@ async def _execute_update_flow(callback: CallbackQuery, force: bool = False) -> 
 
     chat_id = callback.message.chat.id if callback.message and callback.message.chat else admin_id
     message_id = callback.message.message_id if callback.message else None
+
+    await cleanup_previous_update_notifications(
+        bot_inst, keep_message_id=message_id, remove_kept=True, lang=lang
+    )
 
     started, start_err = await start_bot_update(
         bot=bot_inst,

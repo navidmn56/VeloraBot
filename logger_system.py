@@ -16,6 +16,11 @@ class LogSystem:
     
     def __init__(self, bot_token: str, log_channel_id: int):
         self.bot = Bot(token=bot_token)
+        try:
+            from emoji_sticker_system import install_premium_emoji_middleware
+            install_premium_emoji_middleware(self.bot)
+        except Exception:
+            pass
         self.log_channel_id = log_channel_id
         self.initialized = True
         self.log_queue = asyncio.Queue(maxsize=1000)

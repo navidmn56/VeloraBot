@@ -1914,7 +1914,7 @@ async def exit_ai_chat(callback: CallbackQuery):
         callback,
         text,
         reply_markup=get_main_keyboard(is_admin, lang, user_id),
-        parse_mode=None,
+        parse_mode=ParseMode.HTML,
     )
     
     await safe_answer(callback)
