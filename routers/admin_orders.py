@@ -48,7 +48,7 @@ from routers.orders import extend_service, create_client_in_panel
 from routers.configs_view import send_config_with_qr_option
 from routers.admin_test import save_user_inbound_selection
 from routers.support import handle_chat_message
-from routers.admin_tools import admin_chat_reply
+from routers.admin_tools import admin_chat_reply, sync_user_configs
 from services.panel_api import (
     xui_create_client_with_inbound,
     xui_get_client_info,
@@ -1647,16 +1647,41 @@ async def admin_orders(callback: CallbackQuery):
 @router.callback_query(F.data.startswith("view_order_"))
 @admin_only(answer_on_denied=False)
 async def view_order(callback: CallbackQuery):
-    """مشاهده جزئیات سفارش - با نمایش IP Limit و اطلاعات کامل"""
-    
-    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    """مشاهده جزئیات سفارش - همراه با همگام‌سازی خودکار وضعیت کاربر از پنل"""
     order_id = int(callback.data.split("_")[2])
+    await _render_view_order(callback, order_id, sync_with_panel=True)
+
+
+async def _render_view_order(
+    callback: CallbackQuery,
+    order_id: int,
+    sync_with_panel: bool = True,
+) -> None:
+    """رندر کامل جزئیات سفارش با قابلیت همگام‌سازی خودکار کانفیگ کاربر."""
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
     order = orders.get(str(order_id))
-    
+
     if not order:
         logger.warning(f"Order #{order_id} not found")
         await callback.answer(t('order_not_found_075d800b08', lang), show_alert=True)
         return
+
+    if (
+        sync_with_panel
+        and order.get("user_id")
+        and order.get("type") != "balance_charge"
+        and (
+            order.get("status") in ("approved", "inactive", "deleted")
+            or bool(order.get("email"))
+        )
+    ):
+        try:
+            await sync_user_configs(order["user_id"])
+            refreshed_order = orders.get(str(order_id))
+            if refreshed_order:
+                order = refreshed_order
+        except Exception as sync_err:
+            logger.warning(f"Auto-sync failed while viewing order #{order_id}: {sync_err}")
     
     try:
         u = await bot.get_chat(order['user_id'])
@@ -1675,7 +1700,7 @@ async def view_order(callback: CallbackQuery):
     user_ip_val = order.get('user_ip_limit')
     if user_ip_val is not None and admin_ip_cap and int(user_ip_val) != int(admin_ip_cap):
         ip_display = (
-            f"👤 محدودیت IP: {user_ip_val} (سقف ادمین: {admin_ip_cap})"
+            f"\u200f👤 محدودیت \u2066IP\u2069:\u200f {user_ip_val} (سقف ادمین: {admin_ip_cap})"
             if lang == "fa"
             else f"👤 IP limit: {user_ip_val} (admin cap: {admin_ip_cap})"
         )
@@ -1740,6 +1765,7 @@ async def view_order(callback: CallbackQuery):
         'pending': '📸 فیش ارسال شده',
         'pending_balance_charge': '📸 فیش ارسال شده (شارژ)',
         'approved': '✅ تایید شده',
+        'inactive': '🔴 غیرفعال شده',
         'rejected': '❌ رد شده',
         'cancelled': '🚫 لغو شده',
         'deleted': '🗑️ حذف شده'
@@ -1749,6 +1775,7 @@ async def view_order(callback: CallbackQuery):
         'pending': '📸 Receipt sent',
         'pending_balance_charge': '📸 Receipt sent (Top-up)',
         'approved': '✅ Approved',
+        'inactive': '🔴 Inactive',
         'rejected': '❌ Rejected',
         'cancelled': '🚫 Cancelled',
         'deleted': '🗑️ Deleted'
@@ -1760,6 +1787,8 @@ async def view_order(callback: CallbackQuery):
     volume = order.get('volume', 0)
     if volume == 0:
         volume_display = t('unlimited_b72dd6e126', lang)
+    elif lang == "fa":
+        volume_display = f"\u2066{volume} {volume_unit}\u2069"
     else:
         volume_display = f"{volume} {volume_unit}"
     
@@ -1857,17 +1886,17 @@ async def view_order(callback: CallbackQuery):
         if inbound_details:
             text += t('b_inbounds_b_171c2bf755', lang, fa_parts=lambda: (f'{len(inbound_details)}',))
             for idx, inbound in enumerate(inbound_details, 1):
-                remark = inbound.get('remark', t('unknown_e68c579791', lang))
-                protocol = inbound.get('protocol', '')
-                port = inbound.get('port', '')
-                text += f"  {idx}. {remark}"
+                remark = html.escape(str(inbound.get('remark', t('unknown_e68c579791', lang))))
+                protocol = html.escape(str(inbound.get('protocol', '') or ''))
+                port = html.escape(str(inbound.get('port', '') or ''))
+                detail = remark
                 if protocol:
-                    text += f" - {protocol.upper()}"
+                    detail += f" - {protocol.upper()}"
                 if port:
-                    text += f" :{port}"
-                text += "\n"
+                    detail += f" :{port}"
+                text += f"\u200f  {idx}. \u2066{detail}\u2069\n"
         elif inbound_id:
-            text += t('b_inbounds_b_2291a4de56', lang, fa_parts=lambda: (f"{', '.join(map(str, inbound_id))}",))
+            text += t('b_inbounds_b_2291a4de56', lang, fa_parts=lambda: (f"\u2066{', '.join(map(str, inbound_id))}\u2069",))
         
         # ✅ اطلاعات اضافی
         if notes:
@@ -2626,7 +2655,7 @@ async def _rerender_view_order(callback: CallbackQuery, order_id: int) -> None:
     """Re-render `view_order_{order_id}` consistently after an admin mutation."""
     try:
         updated_cb = callback.model_copy(update={"data": f"view_order_{order_id}"})
-        await view_order(updated_cb)
+        await _render_view_order(updated_cb, order_id, sync_with_panel=False)
     except Exception as exc:
         logger.error(f"Error refreshing view_order_{order_id}: {exc}")
 

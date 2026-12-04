@@ -1290,8 +1290,8 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
                         user_id = int(match.group(1))
                         is_bot_client = True
                         order_type = 'test'
-                elif email.startswith('u') and '_' in email:
-                    match = re.search(r'u(\d+)_\d+', email)
+                elif email.startswith('user'):
+                    match = re.search(r'^user(\d+)', email)
                     if match:
                         user_id = int(match.group(1))
                         is_bot_client = True
@@ -1302,8 +1302,8 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
                         user_id = int(parts[1])
                         is_bot_client = True
                         order_type = 'test'
-                elif email.startswith('user'):
-                    match = re.search(r'user(\d+)', email)
+                elif email.startswith('u') and '_' in email:
+                    match = re.search(r'^u(\d+)_\d+', email)
                     if match:
                         user_id = int(match.group(1))
                         is_bot_client = True
@@ -1748,19 +1748,19 @@ async def sync_user_configs(user_id: int) -> dict:
             comment = client.get('comment', '')
 
             if email.startswith('t') and '_' in email:
-                m = re.search(r't(\d+)_\d+', email)
+                m = re.search(r'^t(\d+)_\d+', email)
                 if m:
                     extracted_uid = int(m.group(1)); extracted_type = 'test'
-            elif email.startswith('u') and '_' in email:
-                m = re.search(r'u(\d+)_\d+', email)
+            elif email.startswith('user'):
+                m = re.search(r'^user(\d+)', email)
                 if m:
                     extracted_uid = int(m.group(1)); extracted_type = 'purchase'
             elif email.startswith('test_'):
                 parts = email.split('_')
                 if len(parts) >= 2 and parts[1].isdigit():
                     extracted_uid = int(parts[1]); extracted_type = 'test'
-            elif email.startswith('user'):
-                m = re.search(r'user(\d+)', email)
+            elif email.startswith('u') and '_' in email:
+                m = re.search(r'^u(\d+)_\d+', email)
                 if m:
                     extracted_uid = int(m.group(1)); extracted_type = 'purchase'
 
@@ -1833,6 +1833,10 @@ async def sync_user_configs(user_id: int) -> dict:
         old_order_info[email] = {
             'order_id': order.get('order_id'),
             'date': order.get('date', now_tehran().strftime("%Y-%m-%d %H:%M:%S")),
+            'approved_date': order.get('approved_date'),
+            'renewal_count': order.get('renewal_count'),
+            'last_renewed': order.get('last_renewed'),
+            'expiry_date': order.get('expiry_date'),
             'days': order.get('days', 30),
             'price': order.get('price', 0),
             'volume': order.get('volume', 0),
@@ -1845,6 +1849,7 @@ async def sync_user_configs(user_id: int) -> dict:
             'config_id': order.get('config_id'),
             'notes': order.get('notes', ''),
             'created_at': order.get('created_at', now_tehran_iso()),
+            'updated_at': order.get('updated_at'),
             'category_id': order.get('category_id'),
             'category_name': order.get('category_name'),
             'category_name_en': order.get('category_name_en'),
@@ -1856,6 +1861,12 @@ async def sync_user_configs(user_id: int) -> dict:
             'user_ip_limit': order.get('user_ip_limit'),
             'admin_hwid_limit': order.get('admin_hwid_limit'),
             'reset_usage': order.get('reset_usage'),
+            'is_active_in_panel': order.get('is_active_in_panel'),
+            'user_paused': order.get('user_paused'),
+            'admin_disabled': order.get('admin_disabled'),
+            'inbound_id': order.get('inbound_id'),
+            'sub_id': order.get('sub_id'),
+            'sub_link': order.get('sub_link'),
         }
 
     # ─── 7. آپدیت / ساخت سفارش ───
@@ -1929,6 +1940,23 @@ async def sync_user_configs(user_id: int) -> dict:
         u_admin_disabled = False if is_active else (
             bool(old_info.get('admin_disabled', not u_user_paused)) if old_info else True
         )
+        u_changed = (
+            not old_info
+            or old_info.get('status') != status
+            or bool(old_info.get('is_active_in_panel')) != bool(is_active)
+            or bool(old_info.get('user_paused')) != bool(u_user_paused)
+            or bool(old_info.get('admin_disabled')) != bool(u_admin_disabled)
+            or (old_info.get('inbound_id') or []) != (inbound_ids or [])
+            or (old_info.get('sub_id') or '') != (sub_id_value or '')
+            or (old_info.get('sub_link') or '') != (sub_link or '')
+            or old_info.get('category_id') != u_cat_id
+        )
+        u_updated_at = now_tehran_iso() if u_changed else (old_info.get('updated_at') or now_tehran_iso())
+        u_approved_date = (
+            old_info.get('approved_date')
+            or (old_info['date'] if old_info and old_info.get('status') == 'approved' else None)
+            or (now_tehran().strftime("%Y-%m-%d %H:%M:%S") if is_active else None)
+        )
 
         orders[str(order_id)] = {
             'order_id': order_id,
@@ -1939,10 +1967,7 @@ async def sync_user_configs(user_id: int) -> dict:
             'type': order_type,
             'status': status,
             'date': original_date,
-            'approved_date': (
-                old_info['date'] if old_info and old_info['status'] == 'approved'
-                else (now_tehran().strftime("%Y-%m-%d %H:%M:%S") if is_active else None)
-            ),
+            'approved_date': u_approved_date,
             'config_link': sub_link,
             'config_id': config_id,
             'receipt_photo_id': receipt_photo_id,
@@ -1957,7 +1982,10 @@ async def sync_user_configs(user_id: int) -> dict:
             'inbound_id': inbound_ids,
             'inbound_details': client.get('inbound_details', []),
             'created_at': created_at,
-            'updated_at': now_tehran_iso(),
+            'updated_at': u_updated_at,
+            **({'renewal_count': old_info['renewal_count']} if old_info and old_info.get('renewal_count') is not None else {}),
+            **({'last_renewed': old_info['last_renewed']} if old_info and old_info.get('last_renewed') is not None else {}),
+            **({'expiry_date': old_info['expiry_date']} if old_info and old_info.get('expiry_date') is not None else {}),
             'notes': notes,
             'ip_limit': old_info.get('ip_limit', ip_limit) if old_info else ip_limit,
             **({'admin_ip_limit': old_info['admin_ip_limit']} if old_info and old_info.get('admin_ip_limit') is not None else {}),
