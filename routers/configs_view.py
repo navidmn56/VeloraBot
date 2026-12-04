@@ -40,6 +40,7 @@ from database import (
     get_test_service_display,
     now_tehran,
 )
+from core.save_scheduler import schedule_save
 from user_manager import get_user, update_user, user_states, get_admin_id_int
 from strings import t
 from utils.helpers import (
@@ -49,7 +50,7 @@ from utils.helpers import (
     notify_blacklisted_user,
     premium_emoji,
 )
-from text_utils import format_traffic_info
+from text_utils import format_traffic_info, format_jalali_datetime, to_persian_digits
 from qr_file_system import (
     generate_qr_code as _generate_qr_code_impl,
     delete_downloaded_files as _delete_downloaded_files_impl,
@@ -133,6 +134,15 @@ from services.panel_api import (
     xui_get_client_links,
     xui_get_client_info,
     xui_get_client_traffic,
+    xui_get_client_online_status,
+    xui_get_client_ips,
+    xui_clear_client_ips,
+    xui_get_client_hwids,
+    xui_delete_client_hwid,
+    xui_clear_client_hwids,
+    xui_update_client_fields,
+    get_order_admin_ip_cap,
+    get_order_admin_hwid_cap,
     get_order_client_email,
     get_sub_base_url,
 )
@@ -469,12 +479,8 @@ def get_config_view_keyboard(
             )
         ])
 
+    # ─── ردیف 3: آمار مصرف روزانه (تغییر لینک داخل تنظیمات پیشرفته قرار دارد) ───
     buttons.append([
-        InlineKeyboardButton(
-            text=t('change_subscription_link_85827e0359', lang),
-            callback_data=f"change_link_{order_id}_{int(show_qr)}",
-            style="primary",
-        ),
         InlineKeyboardButton(
             text=t('daily_usage_stats_3f4c8ed1b6', lang),
             callback_data=f"daily_usage_{order_id}_{int(show_qr)}",
@@ -512,6 +518,16 @@ def get_config_view_keyboard(
             url=telegram_proxy_url.strip(),
             style="primary",
         )])
+
+    # ─── تنظیمات پیشرفته (زیر وایرگارد / پروکسی تلگرام با تم آبی) ───
+    if order and order.get("status") in ("approved", "inactive") and order.get("email"):
+        from services.wg_panel_service import is_wg_panel_order as _is_wg_kb
+        if not _is_wg_kb(order):
+            buttons.append([InlineKeyboardButton(
+                text=t('cfg_advanced_settings_btn', lang),
+                callback_data=f"cfg_adv_{order_id}_{int(show_qr)}",
+                style="primary",
+            )])
 
     # ─── ردیف 3: راهنمای اتصال هر پلتفرم ───
     buttons.append([
@@ -834,7 +850,8 @@ async def send_config_with_qr_option(
             client_info = await xui_get_client_info(email)
             if client_info:
                 traffic_data = await xui_get_client_traffic(email)
-                traffic_info = format_traffic_info(client_info, traffic_data, lang)
+                online_status = await xui_get_client_online_status(email, traffic_data)
+                traffic_info = format_traffic_info(client_info, traffic_data, lang, online_status=online_status)
         except Exception as e:
             logger.error(f"Error fetching traffic for caption: {e}")
 
@@ -972,7 +989,8 @@ async def _render_single_config_text(
             client_info = await xui_get_client_info(email)
             if client_info:
                 traffic_data = await xui_get_client_traffic(email)
-                traffic_info = format_traffic_info(client_info, traffic_data, lang)
+                online_status = await xui_get_client_online_status(email, traffic_data)
+                traffic_info = format_traffic_info(client_info, traffic_data, lang, online_status=online_status)
         except Exception as e:
             logger.error(f"Error retrieving traffic information for config view: {e}")
 
@@ -2126,7 +2144,8 @@ async def _render_all_configs_page(callback: CallbackQuery, page: int = 0):
                 client_info = await xui_get_client_info(email)
                 if client_info:
                     traffic_data = await xui_get_client_traffic(email)
-                    return format_traffic_info(client_info, traffic_data, lang)
+                    online_status = await xui_get_client_online_status(email, traffic_data)
+                    return format_traffic_info(client_info, traffic_data, lang, online_status=online_status)
             except Exception as e:
                 logger.debug(f"Error fetching traffic for {email}: {e}")
         return ""
@@ -2273,3 +2292,643 @@ async def view_single_config(callback: CallbackQuery):
 
     await _render_single_config_text(callback, order_id, order, lang)
     await safe_answer(callback)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# ⚙️ تنظیمات پیشرفته کاربر (محدودیت IP، رفع قفل IP، Device ID/HWID، تغییر لینک)
+# ═══════════════════════════════════════════════════════════════════════════
+
+DAILY_USER_RESET_LIMIT = 3
+
+
+def _get_user_reset_quota(order: dict) -> Tuple[int, int]:
+    """Return (used_today, remaining_today) for self-service IP/HWID resets."""
+    today = now_tehran().strftime("%Y-%m-%d")
+    usage = order.get("reset_usage")
+    if isinstance(usage, dict) and usage.get("date") == today:
+        try:
+            used = max(0, int(usage.get("count") or 0))
+        except (TypeError, ValueError):
+            used = 0
+    else:
+        used = 0
+    remaining = max(0, DAILY_USER_RESET_LIMIT - used)
+    return used, remaining
+
+
+def _consume_user_reset_quota(order: dict, order_id: int) -> int:
+    """Increment today's reset counter on `order` and return remaining resets."""
+    today = now_tehran().strftime("%Y-%m-%d")
+    used, _ = _get_user_reset_quota(order)
+    new_used = used + 1
+    order["reset_usage"] = {"date": today, "count": new_used}
+    schedule_save(1.0)
+    return max(0, DAILY_USER_RESET_LIMIT - new_used)
+
+
+def _sync_order_admin_caps(order: dict, client_info: Optional[dict] = None) -> Tuple[int, int]:
+    """Ensure `admin_ip_limit` and `admin_hwid_limit` ceilings are preserved on `order`."""
+    admin_max_ip = get_order_admin_ip_cap(order, client_info)
+    if "admin_ip_limit" not in order or order.get("admin_ip_limit") is None:
+        order["admin_ip_limit"] = admin_max_ip
+        schedule_save(1.0)
+    admin_max_hwid = get_order_admin_hwid_cap(order, client_info)
+    if "admin_hwid_limit" not in order or order.get("admin_hwid_limit") is None:
+        order["admin_hwid_limit"] = admin_max_hwid
+        schedule_save(1.0)
+    return admin_max_ip, admin_max_hwid
+
+
+async def _validate_user_advanced_order(
+    callback: CallbackQuery,
+    order_id: int,
+    lang: str,
+) -> Optional[Tuple[dict, str]]:
+    """Validate ownership, panel availability, and non-WG order status for advanced settings."""
+    user_id = callback.from_user.id
+    if user_id in BLACKLIST:
+        await notify_blacklisted_user(user_id)
+        await callback.answer(t('access_blocked_96a5fa848b', lang), show_alert=True)
+        return None
+
+    order = orders.get(str(order_id))
+    if (
+        not order
+        or order.get("user_id") != user_id
+        or order.get("status") not in ("approved", "inactive")
+    ):
+        await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
+        return None
+
+    from services.wg_panel_service import is_wg_panel_order
+    if is_wg_panel_order(order):
+        await callback.answer(t('i18n_operation_unavailable', lang), show_alert=True)
+        return None
+
+    email = get_order_client_email(order)
+    if not email or not is_senai_panel_enabled():
+        await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+        return None
+    return order, email
+
+
+def _parse_adv_oid_qr(callback: CallbackQuery, prefix: str) -> Tuple[Optional[int], int]:
+    """Parse `<prefix>{order_id}_{show_qr}` safely."""
+    raw = (callback.data or "")[len(prefix):]
+    try:
+        oid_s, qr_s = raw.rsplit("_", 1)
+        return int(oid_s), (1 if int(qr_s) else 0)
+    except (ValueError, AttributeError):
+        return None, 0
+
+
+async def _render_advanced_settings_menu(
+    callback: CallbackQuery,
+    order_id: int,
+    show_qr: int,
+    lang: str,
+) -> None:
+    validated = await _validate_user_advanced_order(callback, order_id, lang)
+    if not validated:
+        return
+    order, email = validated
+
+    client_info = await xui_get_client_info(email)
+    if not client_info:
+        await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+        return
+
+    admin_max_ip, admin_max_hwid = _sync_order_admin_caps(order, client_info)
+    current_ip = int(client_info.get("limitIp") or 0)
+    current_hwid = int(client_info.get("limitHwid") or 0)
+    _, remaining_resets = _get_user_reset_quota(order)
+
+    if lang == "fa":
+        if admin_max_ip > 0:
+            ip_str = f"{to_persian_digits(current_ip)} از {to_persian_digits(admin_max_ip)} کاربر"
+        else:
+            ip_str = "♾️ نامحدود" if current_ip == 0 else f"{to_persian_digits(current_ip)} کاربر"
+        hwid_str = "خاموش" if current_hwid == 0 else f"{to_persian_digits(current_hwid)} دستگاه"
+        text = (
+            f"⚙️ <b>تنظیمات پیشرفته سرویس #{to_persian_digits(order_id)}</b>\n\n"
+            f"🌐 کاربر همزمان: <b>{ip_str}</b>\n"
+            f"📱 محدودیت دستگاه: <b>{hwid_str}</b>\n\n"
+            f"<i>بخش مورد نظر را انتخاب کن:</i>"
+        )
+    else:
+        if admin_max_ip > 0:
+            ip_str = f"{current_ip} of {admin_max_ip}"
+        else:
+            ip_str = "♾️ Unlimited" if current_ip == 0 else f"{current_ip} user(s)"
+        hwid_str = "Off" if current_hwid == 0 else f"{current_hwid} device(s)"
+        text = (
+            f"⚙️ <b>Advanced Settings · #{order_id}</b>\n\n"
+            f"🌐 Concurrent Users: <b>{ip_str}</b>\n"
+            f"📱 Device Lock: <b>{hwid_str}</b>\n\n"
+            f"<i>Select an option below:</i>"
+        )
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=t('cfg_adv_ips_btn', lang),
+            callback_data=f"cfg_adv_ips_{order_id}_{show_qr}",
+            style="primary",
+        )],
+        [InlineKeyboardButton(
+            text=t('cfg_adv_hwids_btn', lang),
+            callback_data=f"cfg_adv_hwids_{order_id}_{show_qr}",
+            style="primary",
+        )],
+        [InlineKeyboardButton(
+            text=t('cfg_adv_change_link_btn', lang),
+            callback_data=f"change_link_{order_id}_{show_qr}",
+            style="danger",
+        )],
+        [InlineKeyboardButton(
+            text=t('back_to_config_f15bf8e1cd', lang),
+            callback_data=f"platform_back_{order_id}_{show_qr}",
+        )],
+    ])
+    await safe_edit_or_send_text(callback, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+async def _render_advanced_ips_screen(
+    callback: CallbackQuery,
+    order_id: int,
+    show_qr: int,
+    lang: str,
+) -> None:
+    validated = await _validate_user_advanced_order(callback, order_id, lang)
+    if not validated:
+        return
+    order, email = validated
+
+    client_info = await xui_get_client_info(email)
+    if not client_info:
+        await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+        return
+
+    admin_max_ip, _ = _sync_order_admin_caps(order, client_info)
+    current_ip = int(client_info.get("limitIp") or 0)
+    ips = await xui_get_client_ips(email)
+    _, remaining_resets = _get_user_reset_quota(order)
+
+    if ips is None:
+        ips_block = "<i>در دسترس نیست</i>" if lang == "fa" else "<i>Unavailable</i>"
+    elif not ips:
+        ips_block = "<i>موردی ثبت نشده</i>" if lang == "fa" else "<i>None logged</i>"
+    else:
+        lines = [f"  • <code>{html.escape(ip_item)}</code>" for ip_item in ips[:15]]
+        if len(ips) > 15:
+            extra_n = len(ips) - 15
+            lines.append(f"  <i>... و {to_persian_digits(extra_n)} مورد دیگر</i>" if lang == "fa" else f"  <i>... and {extra_n} more</i>")
+        ips_block = "\n".join(lines)
+
+    if lang == "fa":
+        cur_txt = "♾️ نامحدود" if current_ip == 0 else f"{to_persian_digits(current_ip)} کاربر"
+        cap_txt = f"۱ تا {to_persian_digits(admin_max_ip)}" if admin_max_ip > 0 else "آزاد (نامحدود)"
+        text = (
+            f"🌐 <b>تعداد کاربر و رفع قفل IP</b>\n\n"
+            f"• <b>فعلی:</b> {cur_txt} (مجاز: {cap_txt})\n"
+            f"• <b>فرصت رفع قفل امروز:</b> {to_persian_digits(remaining_resets)} از {to_persian_digits(DAILY_USER_RESET_LIMIT)}\n\n"
+            f"📡 <b>آی‌پی‌های متصل:</b>\n{ips_block}"
+        )
+    else:
+        cur_txt = "♾️ Unlimited" if current_ip == 0 else f"{current_ip}"
+        cap_txt = f"1 – {admin_max_ip}" if admin_max_ip > 0 else "Unlimited"
+        text = (
+            f"🌐 <b>IP Limit & Unlock</b>\n\n"
+            f"• <b>Current:</b> {cur_txt} (Allowed: {cap_txt})\n"
+            f"• <b>Unlocks left today:</b> {remaining_resets} of {DAILY_USER_RESET_LIMIT}\n\n"
+            f"📡 <b>Connected IPs:</b>\n{ips_block}"
+        )
+
+    rows: List[List[InlineKeyboardButton]] = []
+    if admin_max_ip == 0:
+        choices = [0, 1, 2, 3, 4, 5, 10]
+        choice_btns = [
+            InlineKeyboardButton(
+                text=("✅ " if val == current_ip else "") + ("♾️ نامحدود" if val == 0 and lang == "fa" else ("♾️ Unlimited" if val == 0 else f"{val}")),
+                callback_data=f"cfg_ip_set_{order_id}_{val}_{show_qr}",
+                style="success" if val == current_ip else None,
+            )
+            for val in choices
+        ]
+        for i in range(0, len(choice_btns), 4):
+            rows.append(choice_btns[i:i + 4])
+    elif admin_max_ip == 1:
+        pass  # Locked strictly at 1 by admin
+    elif admin_max_ip <= 10:
+        choice_btns = [
+            InlineKeyboardButton(
+                text=f"{'✅ ' if val == current_ip else ''}{val}",
+                callback_data=f"cfg_ip_set_{order_id}_{val}_{show_qr}",
+                style="success" if val == current_ip else None,
+            )
+            for val in range(1, admin_max_ip + 1)
+        ]
+        for i in range(0, len(choice_btns), 4):
+            rows.append(choice_btns[i:i + 4])
+    else:
+        step_row = []
+        if current_ip > 1:
+            step_row.append(InlineKeyboardButton(
+                text="➖ ۱ کاربر" if lang == "fa" else "➖ 1 IP",
+                callback_data=f"cfg_ip_set_{order_id}_{current_ip - 1}_{show_qr}",
+            ))
+        if current_ip < admin_max_ip:
+            step_row.append(InlineKeyboardButton(
+                text="➕ ۱ کاربر" if lang == "fa" else "➕ 1 IP",
+                callback_data=f"cfg_ip_set_{order_id}_{current_ip + 1}_{show_qr}",
+            ))
+        if step_row:
+            rows.append(step_row)
+
+    rows.append([InlineKeyboardButton(
+        text="🔓 باز کردن قفل IP" if lang == "fa" else "🔓 Clear IP Lock",
+        callback_data=f"cfg_ip_clear_{order_id}_{show_qr}",
+        style="danger",
+    )])
+    rows.append([
+        InlineKeyboardButton(
+            text="🔄 بروزرسانی" if lang == "fa" else "🔄 Refresh",
+            callback_data=f"cfg_adv_ips_{order_id}_{show_qr}",
+            style="primary",
+        ),
+        InlineKeyboardButton(
+            text=t('cfg_adv_back_btn', lang),
+            callback_data=f"cfg_adv_{order_id}_{show_qr}",
+        ),
+    ])
+
+    await safe_edit_or_send_text(
+        callback,
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def _render_advanced_hwids_screen(
+    callback: CallbackQuery,
+    order_id: int,
+    show_qr: int,
+    lang: str,
+) -> None:
+    validated = await _validate_user_advanced_order(callback, order_id, lang)
+    if not validated:
+        return
+    order, email = validated
+
+    client_info = await xui_get_client_info(email)
+    if not client_info:
+        await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+        return
+
+    admin_max_ip, admin_max_hwid = _sync_order_admin_caps(order, client_info)
+    current_hwid_limit = int(client_info.get("limitHwid") or 0)
+    hwids = await xui_get_client_hwids(email)
+    _, remaining_resets = _get_user_reset_quota(order)
+
+    if hwids is None:
+        text = t('cfg_adv_hwid_unsupported', lang)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=t('cfg_adv_back_btn', lang), callback_data=f"cfg_adv_{order_id}_{show_qr}")
+        ]])
+        await safe_edit_or_send_text(callback, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+
+    device_lines: List[str] = []
+    for idx, dev in enumerate(hwids[:10], 1):
+        dev_id = dev.get("hwid") or str(dev.get("id") or "-")
+        meta_parts = [p for p in (dev.get("deviceModel"), dev.get("deviceOs"), dev.get("osVersion")) if p]
+        if not meta_parts and dev.get("userAgent"):
+            meta_parts.append(dev["userAgent"][:36])
+        meta_str = f" ({html.escape(' · '.join(meta_parts))})" if meta_parts else ""
+        seen_ts = dev.get("lastSeen") or dev.get("firstSeen") or 0
+        seen_str = format_jalali_datetime(seen_ts, lang=lang) if seen_ts else ("نامشخص" if lang == "fa" else "Unknown")
+        if lang == "fa":
+            device_lines.append(
+                f"<b>{to_persian_digits(idx)}.</b>{meta_str}\n"
+                f"   🆔 <code>{html.escape(dev_id)}</code> · {seen_str}"
+            )
+        else:
+            device_lines.append(
+                f"<b>{idx}.</b>{meta_str}\n"
+                f"   🆔 <code>{html.escape(dev_id)}</code> · {seen_str}"
+            )
+
+    if not device_lines:
+        devices_block = "<i>هنوز دستگاهی ثبت نشده است.</i>" if lang == "fa" else "<i>No devices registered yet.</i>"
+    else:
+        devices_block = "\n".join(device_lines)
+
+    if lang == "fa":
+        lim_str = "خاموش" if current_hwid_limit == 0 else f"{to_persian_digits(current_hwid_limit)} دستگاه"
+        text = (
+            f"📱 <b>مدیریت دستگاه‌ها (ID دیوایس)</b>\n\n"
+            f"• <b>محدودیت:</b> {lim_str} (ثبت‌شده: {to_persian_digits(len(hwids))})\n"
+            f"• <b>فرصت حذف امروز:</b> {to_persian_digits(remaining_resets)} از {to_persian_digits(DAILY_USER_RESET_LIMIT)}\n\n"
+            f"{devices_block}\n\n"
+            f"<i>با حذف دستگاه، در آپدیت بعدی گوشی جدید ثبت می‌شود.</i>"
+        )
+    else:
+        lim_str = "Off" if current_hwid_limit == 0 else f"{current_hwid_limit}"
+        text = (
+            f"📱 <b>Devices (Device ID / HWID)</b>\n\n"
+            f"• <b>Limit:</b> {lim_str} (Registered: {len(hwids)})\n"
+            f"• <b>Removals left today:</b> {remaining_resets} of {DAILY_USER_RESET_LIMIT}\n\n"
+            f"{devices_block}\n\n"
+            f"<i>Remove an old device so your new phone binds on next refresh.</i>"
+        )
+
+    rows: List[List[InlineKeyboardButton]] = []
+    # Delete individual device buttons
+    del_btns = []
+    for idx, dev in enumerate(hwids[:10], 1):
+        row_id = dev.get("id")
+        if row_id is None:
+            continue
+        del_btns.append(InlineKeyboardButton(
+            text=f"🔄 حذف دستگاه #{idx}" if lang == "fa" else f"🔄 Remove #{idx}",
+            callback_data=f"cfg_hwid_del_{order_id}_{row_id}_{show_qr}",
+        ))
+    for i in range(0, len(del_btns), 2):
+        rows.append(del_btns[i:i + 2])
+
+    if hwids:
+        rows.append([InlineKeyboardButton(
+            text="🗑 حذف همه دستگاه‌ها" if lang == "fa" else "🗑 Clear All Devices",
+            callback_data=f"cfg_hwid_clear_{order_id}_{show_qr}",
+            style="danger",
+        )])
+
+    # HWID count selector (respecting admin ceilings)
+    hwid_cap = admin_max_hwid if admin_max_hwid > 0 else (admin_max_ip if admin_max_ip > 0 else 5)
+    hwid_cap = min(hwid_cap, 10)
+    hwid_choices = (
+        list(range(1, hwid_cap + 1))
+        if admin_max_hwid > 0
+        else [0] + list(range(1, hwid_cap + 1))
+    )
+    lim_btns = [
+        InlineKeyboardButton(
+            text=("✅ " if val == current_hwid_limit else "") + ("خاموش" if val == 0 and lang == "fa" else ("Off" if val == 0 else (f"{val} دستگاه" if lang == "fa" else f"{val} dev"))),
+            callback_data=f"cfg_hwid_lim_{order_id}_{val}_{show_qr}",
+            style="success" if val == current_hwid_limit else None,
+        )
+        for val in hwid_choices
+    ]
+    for i in range(0, len(lim_btns), 4):
+        rows.append(lim_btns[i:i + 4])
+
+    rows.append([
+        InlineKeyboardButton(
+            text="🔄 بروزرسانی" if lang == "fa" else "🔄 Refresh",
+            callback_data=f"cfg_adv_hwids_{order_id}_{show_qr}",
+            style="primary",
+        ),
+        InlineKeyboardButton(
+            text=t('cfg_adv_back_btn', lang),
+            callback_data=f"cfg_adv_{order_id}_{show_qr}",
+        ),
+    ])
+
+    await safe_edit_or_send_text(
+        callback,
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@router.callback_query(F.data.regexp(r"^cfg_adv_\d+_[012]$"))
+async def cfg_advanced_settings_handler(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id, show_qr = _parse_adv_oid_qr(callback, "cfg_adv_")
+    if order_id is None:
+        await callback.answer(t('i18n_order_process_error', lang), show_alert=True)
+        return
+    await _render_advanced_settings_menu(callback, order_id, show_qr, lang)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.regexp(r"^cfg_adv_ips_\d+_[012]$"))
+async def cfg_advanced_ips_handler(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id, show_qr = _parse_adv_oid_qr(callback, "cfg_adv_ips_")
+    if order_id is None:
+        await callback.answer(t('i18n_order_process_error', lang), show_alert=True)
+        return
+    await _render_advanced_ips_screen(callback, order_id, show_qr, lang)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.regexp(r"^cfg_ip_set_\d+_\d+_[012]$"))
+async def cfg_ip_limit_set_handler(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    try:
+        _, _, _, oid_s, val_s, qr_s = callback.data.split("_")
+        order_id, chosen_val, show_qr = int(oid_s), int(val_s), (1 if int(qr_s) else 0)
+    except (ValueError, AttributeError):
+        await callback.answer(t('i18n_invalid_data_format', lang), show_alert=True)
+        return
+
+    validated = await _validate_user_advanced_order(callback, order_id, lang)
+    if not validated:
+        return
+    order, email = validated
+
+    client_info = await xui_get_client_info(email)
+    if not client_info:
+        await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+        return
+
+    admin_max_ip, _ = _sync_order_admin_caps(order, client_info)
+    if admin_max_ip > 0:
+        if chosen_val < 1 or chosen_val > admin_max_ip:
+            await callback.answer(
+                t('cfg_adv_ip_out_of_range', lang, fa_parts=lambda: (f"{admin_max_ip}",), en_parts=lambda: (f"{admin_max_ip}",)),
+                show_alert=True,
+            )
+            return
+    elif chosen_val < 0 or chosen_val > 10:
+        await callback.answer(t('i18n_invalid_data_format', lang), show_alert=True)
+        return
+
+    ok, err = await xui_update_client_fields(email, {"limitIp": chosen_val})
+    if not ok:
+        await callback.answer(f"❌ {err}" if err else t('i18n_system_error', lang), show_alert=True)
+        return
+
+    order["user_ip_limit"] = chosen_val
+    order["updated_at"] = now_tehran().isoformat()
+    schedule_save(1.0)
+    disp = "♾️ نامحدود" if chosen_val == 0 and lang == "fa" else ("♾️ Unlimited" if chosen_val == 0 else str(chosen_val))
+    await callback.answer(
+        t('cfg_adv_ip_updated', lang, fa_parts=lambda: (disp,), en_parts=lambda: (disp,)),
+        show_alert=True,
+    )
+    await _render_advanced_ips_screen(callback, order_id, show_qr, lang)
+
+
+@router.callback_query(F.data.regexp(r"^cfg_ip_clear_\d+_[012]$"))
+async def cfg_ip_clear_handler(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id, show_qr = _parse_adv_oid_qr(callback, "cfg_ip_clear_")
+    if order_id is None:
+        await callback.answer(t('i18n_invalid_data_format', lang), show_alert=True)
+        return
+
+    validated = await _validate_user_advanced_order(callback, order_id, lang)
+    if not validated:
+        return
+    order, email = validated
+
+    _, remaining = _get_user_reset_quota(order)
+    if remaining <= 0:
+        await callback.answer(
+            t('cfg_adv_reset_quota_exhausted', lang, fa_parts=lambda: (f"{DAILY_USER_RESET_LIMIT}",), en_parts=lambda: (f"{DAILY_USER_RESET_LIMIT}",)),
+            show_alert=True,
+        )
+        return
+
+    ok = await xui_clear_client_ips(email)
+    if not ok:
+        await callback.answer(t('cfg_adv_ip_clear_failed', lang), show_alert=True)
+        return
+
+    rem_after = _consume_user_reset_quota(order, order_id)
+    await callback.answer(
+        t('cfg_adv_ip_cleared', lang, fa_parts=lambda: (f"{rem_after}",), en_parts=lambda: (f"{rem_after}",)),
+        show_alert=True,
+    )
+    await _render_advanced_ips_screen(callback, order_id, show_qr, lang)
+
+
+@router.callback_query(F.data.regexp(r"^cfg_adv_hwids_\d+_[012]$"))
+async def cfg_advanced_hwids_handler(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id, show_qr = _parse_adv_oid_qr(callback, "cfg_adv_hwids_")
+    if order_id is None:
+        await callback.answer(t('i18n_order_process_error', lang), show_alert=True)
+        return
+    await _render_advanced_hwids_screen(callback, order_id, show_qr, lang)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.regexp(r"^cfg_hwid_del_\d+_[^_]+_[012]$"))
+async def cfg_hwid_delete_handler(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    try:
+        raw = callback.data[len("cfg_hwid_del_"):]
+        oid_s, hwid_id, qr_s = raw.split("_", 2)
+        order_id, show_qr = int(oid_s), (1 if int(qr_s) else 0)
+    except (ValueError, AttributeError):
+        await callback.answer(t('i18n_invalid_data_format', lang), show_alert=True)
+        return
+
+    validated = await _validate_user_advanced_order(callback, order_id, lang)
+    if not validated:
+        return
+    order, email = validated
+
+    _, remaining = _get_user_reset_quota(order)
+    if remaining <= 0:
+        await callback.answer(
+            t('cfg_adv_reset_quota_exhausted', lang, fa_parts=lambda: (f"{DAILY_USER_RESET_LIMIT}",), en_parts=lambda: (f"{DAILY_USER_RESET_LIMIT}",)),
+            show_alert=True,
+        )
+        return
+
+    ok = await xui_delete_client_hwid(email, hwid_id)
+    if not ok:
+        await callback.answer(t('cfg_adv_hwid_unsupported', lang), show_alert=True)
+        return
+
+    rem_after = _consume_user_reset_quota(order, order_id)
+    await callback.answer(
+        t('cfg_adv_hwid_deleted', lang, fa_parts=lambda: (f"{rem_after}",), en_parts=lambda: (f"{rem_after}",)),
+        show_alert=True,
+    )
+    await _render_advanced_hwids_screen(callback, order_id, show_qr, lang)
+
+
+@router.callback_query(F.data.regexp(r"^cfg_hwid_clear_\d+_[012]$"))
+async def cfg_hwid_clear_handler(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id, show_qr = _parse_adv_oid_qr(callback, "cfg_hwid_clear_")
+    if order_id is None:
+        await callback.answer(t('i18n_invalid_data_format', lang), show_alert=True)
+        return
+
+    validated = await _validate_user_advanced_order(callback, order_id, lang)
+    if not validated:
+        return
+    order, email = validated
+
+    _, remaining = _get_user_reset_quota(order)
+    if remaining <= 0:
+        await callback.answer(
+            t('cfg_adv_reset_quota_exhausted', lang, fa_parts=lambda: (f"{DAILY_USER_RESET_LIMIT}",), en_parts=lambda: (f"{DAILY_USER_RESET_LIMIT}",)),
+            show_alert=True,
+        )
+        return
+
+    ok = await xui_clear_client_hwids(email)
+    if not ok:
+        await callback.answer(t('cfg_adv_hwid_unsupported', lang), show_alert=True)
+        return
+
+    rem_after = _consume_user_reset_quota(order, order_id)
+    await callback.answer(
+        t('cfg_adv_hwid_cleared', lang, fa_parts=lambda: (f"{rem_after}",), en_parts=lambda: (f"{rem_after}",)),
+        show_alert=True,
+    )
+    await _render_advanced_hwids_screen(callback, order_id, show_qr, lang)
+
+
+@router.callback_query(F.data.regexp(r"^cfg_hwid_lim_\d+_\d+_[012]$"))
+async def cfg_hwid_limit_set_handler(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    try:
+        _, _, _, oid_s, val_s, qr_s = callback.data.split("_")
+        order_id, chosen_val, show_qr = int(oid_s), int(val_s), (1 if int(qr_s) else 0)
+    except (ValueError, AttributeError):
+        await callback.answer(t('i18n_invalid_data_format', lang), show_alert=True)
+        return
+
+    validated = await _validate_user_advanced_order(callback, order_id, lang)
+    if not validated:
+        return
+    order, email = validated
+
+    client_info = await xui_get_client_info(email)
+    if not client_info:
+        await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+        return
+
+    admin_max_ip, admin_max_hwid = _sync_order_admin_caps(order, client_info)
+    allowed_cap = min(admin_max_hwid if admin_max_hwid > 0 else (admin_max_ip if admin_max_ip > 0 else 5), 10)
+    if admin_max_hwid > 0:
+        if chosen_val < 1 or chosen_val > allowed_cap:
+            await callback.answer(
+                t('cfg_adv_ip_out_of_range', lang, fa_parts=lambda: (f"{allowed_cap}",), en_parts=lambda: (f"{allowed_cap}",)),
+                show_alert=True,
+            )
+            return
+    elif chosen_val < 0 or chosen_val > allowed_cap:
+        await callback.answer(t('i18n_invalid_data_format', lang), show_alert=True)
+        return
+
+    ok, err = await xui_update_client_fields(email, {"limitHwid": chosen_val})
+    if not ok:
+        await callback.answer(f"❌ {err}" if err else t('i18n_system_error', lang), show_alert=True)
+        return
+
+    disp = "غیرفعال" if chosen_val == 0 and lang == "fa" else ("Off" if chosen_val == 0 else str(chosen_val))
+    await callback.answer(
+        t('cfg_adv_hwid_limit_updated', lang, fa_parts=lambda: (disp,), en_parts=lambda: (disp,)),
+        show_alert=True,
+    )
+    await _render_advanced_hwids_screen(callback, order_id, show_qr, lang)

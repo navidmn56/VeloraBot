@@ -501,9 +501,13 @@ async def extend_service(
             "subId": client_info.get('subId', email),
             "flow": client_info.get('flow', ''),
             "limitIp": final_ip_limit,
+            "limitHwid": client_info.get('limitHwid', 0),
             "comment": client_info.get('comment', ''),
             "resetStrategy": client_info.get('resetStrategy', 'no_reset')
         }
+        client_uuid = client_info.get('uuid') or client_info.get('id')
+        if isinstance(client_uuid, str) and client_uuid:
+            update_data["id"] = client_uuid
 
         logger.info("📤 Sending UPDATE request to the panel...")
         logger.info(f"   🌐 URL: {SENAI_PANEL_URL}/panel/api/clients/update/{email}")
@@ -555,14 +559,21 @@ async def extend_service(
         logger.info(f"   New IP limit: {final_ip_limit if final_ip_limit > 0 else 'unlimited'}")
         logger.info(f"   📡 Inbounds: {selected_inbounds}")
 
+        preserved_admin_cap = order.get('admin_ip_limit')
         update_data = {
             'volume': new_volume_total,
             'days': new_days_total,
             'inbound_id': selected_inbounds,
-            'ip_limit': final_ip_limit,
+            'ip_limit': (new_ip_limit if new_ip_limit is not None else (preserved_admin_cap if preserved_admin_cap is not None else final_ip_limit)),
+            'user_ip_limit': final_ip_limit,
+            'status': 'approved',
             'updated_at': now_tehran_iso(),
             'is_active_in_panel': True,
         }
+        if new_ip_limit is not None:
+            update_data['admin_ip_limit'] = new_ip_limit
+        elif preserved_admin_cap is None:
+            update_data['admin_ip_limit'] = final_ip_limit
 
         if new_category_id is not None:
             update_data['category_id'] = new_category_id

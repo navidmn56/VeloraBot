@@ -18,7 +18,7 @@ import socket
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import aiohttp
 from aiohttp import ClientTimeout, CookieJar
@@ -1093,6 +1093,171 @@ def resolve_order_inbounds(
             return default_ids, 'default'
 
     return [], 'none'
+
+
+def get_order_admin_ip_cap(order: Optional[dict], client_info: Optional[dict] = None) -> int:
+    """Return authoritative admin-configured IP ceiling for an order (0 means unlimited)."""
+    if not isinstance(order, dict):
+        panel_val = (client_info or {}).get("limitIp", 0) if isinstance(client_info, dict) else 0
+        try:
+            return max(0, int(panel_val or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    for key in ("admin_ip_limit", "ip_limit"):
+        raw = order.get(key)
+        if raw is not None and raw != "":
+            try:
+                val = max(0, int(raw))
+                if val > 0 or key == "admin_ip_limit":
+                    return val
+            except (TypeError, ValueError):
+                pass
+
+    if isinstance(client_info, dict):
+        try:
+            panel_val = max(0, int(client_info.get("limitIp") or 0))
+            if panel_val > 0:
+                return panel_val
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
+def get_order_admin_hwid_cap(order: Optional[dict], client_info: Optional[dict] = None) -> int:
+    """Return authoritative admin-configured HWID limit ceiling for an order (0 means unlocked)."""
+    if isinstance(order, dict):
+        raw = order.get("admin_hwid_limit")
+        if raw is not None and raw != "":
+            try:
+                return max(0, int(raw))
+            except (TypeError, ValueError):
+                pass
+    if isinstance(client_info, dict):
+        try:
+            return max(0, int(client_info.get("limitHwid") or 0))
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
+def _order_matches_category_volume(cat: dict, order: dict) -> bool:
+    """Return True if order volume aligns with packages inside a candidate category."""
+    packages = cat.get("packages") or []
+    if not packages:
+        return False
+    pkg_id = order.get("package_id")
+    if pkg_id is not None and any(isinstance(p, dict) and p.get("id") == pkg_id for p in packages):
+        return True
+    try:
+        vol = float(order.get("volume", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    has_unlimited = any(isinstance(p, dict) and (float(p.get("volume", 0) or 0) == 0) for p in packages)
+    has_limited = any(isinstance(p, dict) and (float(p.get("volume", 0) or 0) > 0) for p in packages)
+    if vol == 0:
+        return has_unlimited and not has_limited
+    return has_limited and not has_unlimited
+
+
+def match_order_category_by_inbounds(
+    order: Optional[dict],
+    panel_inbound_ids: Optional[List[int]] = None,
+    *,
+    ready_packages: Optional[dict] = None,
+    allow_volume_disambiguation: bool = True,
+) -> Dict[str, Any]:
+    """Match an order's exact inbound set against categories without forcing fallback guesses."""
+    pkgs_store = ready_packages if isinstance(ready_packages, dict) else READY_PACKAGES
+    categories = [c for c in (pkgs_store.get("categories") or []) if isinstance(c, dict)]
+
+    is_wg_order = bool(
+        isinstance(order, dict)
+        and (
+            order.get("panel_type") == "wg_panel"
+            or order.get("wg_peer_name")
+            or order.get("wg_config_file")
+        )
+    )
+
+    if is_wg_order:
+        wg_file = str((order or {}).get("wg_config_file") or "").strip()
+        if not wg_file:
+            return {"status": "no_inbounds", "matched_category": None, "candidates": [], "order_inbounds": []}
+        wg_matches = [
+            c for c in categories
+            if c.get("panel_type") == "wg_panel"
+            and str(c.get("wg_config_file") or "").strip() == wg_file
+        ]
+        active_wg = [c for c in wg_matches if c.get("is_active", True)]
+        pool = active_wg or wg_matches
+        if not pool:
+            return {"status": "no_match", "matched_category": None, "candidates": [], "order_inbounds": []}
+        if len(pool) == 1:
+            return {"status": "matched_unique", "matched_category": pool[0], "candidates": pool, "order_inbounds": []}
+        if allow_volume_disambiguation and isinstance(order, dict):
+            narrowed = [c for c in pool if _order_matches_category_volume(c, order)]
+            if len(narrowed) == 1:
+                return {"status": "matched_unique", "matched_category": narrowed[0], "candidates": pool, "order_inbounds": []}
+        return {"status": "matched_multiple", "matched_category": None, "candidates": pool, "order_inbounds": []}
+
+    raw_ids = panel_inbound_ids if panel_inbound_ids is not None else (order.get("inbound_id") if isinstance(order, dict) else [])
+    order_inbounds = normalize_inbound_ids(raw_ids)
+    if not order_inbounds:
+        return {"status": "no_inbounds", "matched_category": None, "candidates": [], "order_inbounds": []}
+
+    order_set = set(order_inbounds)
+    matches = []
+    for cat in categories:
+        if cat.get("panel_type") == "wg_panel":
+            continue
+        cat_ids = normalize_inbound_ids(cat.get("inbound_ids") or cat.get("inbound_id"))
+        if cat_ids and set(cat_ids) == order_set:
+            matches.append(cat)
+
+    if not matches:
+        return {"status": "no_match", "matched_category": None, "candidates": [], "order_inbounds": order_inbounds}
+
+    active_matches = [c for c in matches if c.get("is_active", True)]
+    pool = active_matches or matches
+    if len(pool) == 1:
+        return {
+            "status": "matched_unique",
+            "matched_category": pool[0],
+            "candidates": pool,
+            "order_inbounds": order_inbounds,
+        }
+
+    if allow_volume_disambiguation and isinstance(order, dict):
+        # Exact package_id match wins before volume heuristic
+        pkg_id = order.get("package_id")
+        if pkg_id is not None:
+            pkg_matches = [
+                c for c in pool
+                if any(isinstance(p, dict) and p.get("id") == pkg_id for p in (c.get("packages") or []))
+            ]
+            if len(pkg_matches) == 1:
+                return {
+                    "status": "matched_unique",
+                    "matched_category": pkg_matches[0],
+                    "candidates": pool,
+                    "order_inbounds": order_inbounds,
+                }
+        vol_matches = [c for c in pool if _order_matches_category_volume(c, order)]
+        if len(vol_matches) == 1:
+            return {
+                "status": "matched_unique",
+                "matched_category": vol_matches[0],
+                "candidates": pool,
+                "order_inbounds": order_inbounds,
+            }
+
+    return {
+        "status": "matched_multiple",
+        "matched_category": None,
+        "candidates": pool,
+        "order_inbounds": order_inbounds,
+    }
 
 
 def get_user_inbound(user_id: int) -> Optional[Union[int, List[int]]]:
@@ -2433,6 +2598,90 @@ def _decode_inbound_settings(inbound: dict) -> dict:
     return settings
 
 
+_PROXY_URI_PREFIXES = (
+    "vless://",
+    "vmess://",
+    "trojan://",
+    "ss://",
+    "hysteria://",
+    "hysteria2://",
+    "hy2://",
+    "tuic://",
+    "tg://proxy",
+    "https://t.me/proxy",
+)
+
+
+def _extract_proxy_uri_links(links: Optional[list]) -> List[str]:
+    """استخراج صرفاً لینک‌های URI پروکسی و کنار گذاشتن خطوط متنی کانفیگ (مثل WireGuard .conf)."""
+    if not isinstance(links, list):
+        return []
+    uris: List[str] = []
+    for item in links:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if cleaned and cleaned.lower().startswith(_PROXY_URI_PREFIXES):
+            uris.append(cleaned)
+    return uris
+
+
+def _decode_link_payloads(link: Any) -> str:
+    """استخراج فرم‌های قابل بررسی از لینک (از جمله Base64 در vmess:// و ss://) برای بررسی دقیق تغییر کلید."""
+    if not isinstance(link, str):
+        return ""
+    raw = link.strip()
+    if not raw:
+        return ""
+    parts = [raw, unquote(raw)]
+    lower = raw.lower()
+    if lower.startswith("vmess://"):
+        b64_part = raw[8:].split("#", 1)[0].strip()
+        try:
+            decoded = base64.b64decode(b64_part + "=" * (-len(b64_part) % 4)).decode("utf-8", errors="ignore")
+            if decoded:
+                parts.append(decoded)
+        except Exception:
+            pass
+    elif lower.startswith("ss://") and "@" in raw:
+        userinfo = raw[5:].split("@", 1)[0].strip()
+        if ":" not in userinfo:
+            try:
+                decoded = base64.urlsafe_b64decode(userinfo + "=" * (-len(userinfo) % 4)).decode("utf-8", errors="ignore")
+                if decoded:
+                    parts.append(decoded)
+            except Exception:
+                pass
+    return "\n".join(parts)
+
+
+def _link_list_contains_secret(links: Optional[list], secret: Optional[str]) -> bool:
+    """بررسی وجود یک کلید/رمز مشخص در میان لینک‌های دریافتی از پنل."""
+    if not secret or not isinstance(links, list):
+        return False
+    for item in links:
+        if secret in _decode_link_payloads(item):
+            return True
+    return False
+
+
+async def _fetch_links_with_retry(
+    email: str,
+    require_nonempty: bool = False,
+    retries: int = 2,
+    delay: float = 0.4,
+) -> Optional[list]:
+    """دریافت لینک‌های کلاینت با تلاش مجدد کوتاه برای جلوگیری از تداخل با ریلود لحظه‌ای Xray در 3X-UI."""
+    links: Optional[list] = None
+    for attempt in range(max(1, retries)):
+        links = await xui_get_client_links(email)
+        if links or not require_nonempty:
+            return links
+        if attempt < retries - 1:
+            await asyncio.sleep(delay)
+    return links
+
+
 async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int) -> tuple:
     if not SENAI_PANEL_ENABLED:
         raise RuntimeError("اتصال به پنل فعال نیست")
@@ -2583,11 +2832,14 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
         old_uuid = candidate if isinstance(candidate, str) else ""
     if any(protocol in protocols for protocol in ("vless", "vmess", "tuic")) and not old_uuid:
         raise RuntimeError("UUID فعلی کلاینت قابل شناسایی نیست")
+    old_password = str(panel_client.get("password") or "")
     if any(protocol in protocols for protocol in ("trojan", "shadowsocks", "tuic")):
-        if not panel_client.get("password"):
+        if not old_password:
             raise RuntimeError("رمز فعلی کلاینت قابل شناسایی نیست")
+    old_auth = str(panel_client.get("auth") or "")
+    old_private_key = str(panel_client.get("privateKey") or "")
     if protocols.intersection({"wireguard", "amneziawg"}):
-        if not panel_client.get("privateKey") or not panel_client.get("publicKey"):
+        if not old_private_key or not panel_client.get("publicKey"):
             raise RuntimeError("کلیدهای فعلی WireGuard قابل شناسایی نیستند")
 
     old_links = await xui_get_client_links(email)
@@ -2607,6 +2859,7 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
     new_payload["subId"] = new_sub_id
 
     mtproto_targets = [item for item in targets if item["protocol"] == "mtproto"]
+    old_mtproto_secret = str(mtproto_targets[0]["client"].get("secret") or "") if mtproto_targets else ""
     new_mtproto_secret = None
     if mtproto_targets:
         mtproto_settings = mtproto_targets[0]["settings"]
@@ -2616,6 +2869,28 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
         new_mtproto_secret = (
             f"ee{secrets.token_hex(16)}{mtproto_domain.encode('utf-8').hex()}"
         )
+
+    old_secrets_to_clear: List[str] = []
+    if old_uuid and protocols.intersection({"vless", "vmess", "tuic"}):
+        old_secrets_to_clear.append(old_uuid)
+    if old_password and protocols.intersection({"trojan", "shadowsocks", "tuic"}):
+        old_secrets_to_clear.append(old_password)
+    if old_auth and "hysteria" in protocols:
+        old_secrets_to_clear.append(old_auth)
+    if old_mtproto_secret and "mtproto" in protocols:
+        old_secrets_to_clear.append(old_mtproto_secret)
+    if old_private_key and protocols.intersection({"wireguard", "amneziawg"}):
+        old_secrets_to_clear.append(old_private_key)
+
+    old_secrets_seen_in_links = [
+        secret for secret in old_secrets_to_clear
+        if _link_list_contains_secret(old_links, secret)
+    ]
+    old_uris = _extract_proxy_uri_links(old_links)
+    old_secret_uris = [
+        uri for uri in old_uris
+        if any(_link_list_contains_secret([uri], secret) for secret in old_secrets_to_clear)
+    ]
 
     if old_uuid or any(protocol in protocols for protocol in ("vless", "vmess", "tuic")):
         new_payload["id"] = await _panel_generate_uuid()
@@ -2709,10 +2984,29 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
             if protocol == "mtproto" and client.get("secret") != new_mtproto_secret:
                 raise RuntimeError(f"MTProto secret جدید در اینباند {inbound.get('id')} تأیید نشد")
 
-        new_links = await xui_get_client_links(email)
+        new_links = await _fetch_links_with_retry(email, require_nonempty=bool(url_protocols))
         if url_protocols and not new_links:
             raise RuntimeError("لینک‌های جدید از پنل دریافت نشدند")
-        if old_links and new_links and set(old_links).intersection(new_links):
+        new_uris = _extract_proxy_uri_links(new_links)
+        has_stale_secret = any(
+            _link_list_contains_secret(new_links, secret)
+            for secret in old_secrets_seen_in_links
+        )
+        has_stale_uri = bool(
+            old_secret_uris and new_uris and set(old_secret_uris).intersection(new_uris)
+        )
+        if has_stale_secret or has_stale_uri:
+            await asyncio.sleep(0.4)
+            new_links = await xui_get_client_links(email) or new_links
+            new_uris = _extract_proxy_uri_links(new_links)
+            has_stale_secret = any(
+                _link_list_contains_secret(new_links, secret)
+                for secret in old_secrets_seen_in_links
+            )
+            has_stale_uri = bool(
+                old_secret_uris and new_uris and set(old_secret_uris).intersection(new_uris)
+            )
+        if has_stale_secret or has_stale_uri:
             raise RuntimeError("بعضی لینک‌های قبلی هنوز فعال هستند")
 
         new_subscription_link = build_sub_link_from_client(email, verified_client)
@@ -2815,11 +3109,28 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
                         if any(restored.get(field) != expected.get(field) for field in credential_fields):
                             rollback_errors.append(inbound_id)
 
-                restored_links = await xui_get_client_links(email)
-                if old_links and (
-                    not restored_links or set(restored_links) != set(old_links)
-                ):
-                    rollback_errors.append("subscription-links")
+                restored_links = await _fetch_links_with_retry(email, require_nonempty=bool(old_links))
+                if old_links:
+                    new_secrets_generated = [
+                        val for val in (
+                            new_payload.get("id") if new_payload.get("id") != old_payload.get("id") else None,
+                            new_payload.get("password") if new_payload.get("password") != old_payload.get("password") else None,
+                            new_payload.get("auth") if new_payload.get("auth") != old_payload.get("auth") else None,
+                            new_mtproto_secret if new_mtproto_secret and new_mtproto_secret != old_mtproto_secret else None,
+                            new_payload.get("privateKey") if new_payload.get("privateKey") != old_payload.get("privateKey") else None,
+                        )
+                        if val
+                    ]
+                    new_secret_leaked = any(
+                        _link_list_contains_secret(restored_links, secret)
+                        for secret in new_secrets_generated
+                    )
+                    missing_old_secret = any(
+                        not _link_list_contains_secret(restored_links, secret)
+                        for secret in old_secrets_seen_in_links
+                    )
+                    if not restored_links or new_secret_leaked or missing_old_secret:
+                        rollback_errors.append("subscription-links")
             except Exception as rollback_verification_error:
                 logger.error(
                     'Panel restore confirmation failed for client %s: %s',
@@ -2845,6 +3156,424 @@ async def _rotate_panel_client_identity(email: str, user_id: int, order_id: int)
         if any(cached_order is item for item in related_orders):
             CONFIG_LINKS_CACHE.pop(cached_order_id, None)
     return new_subscription_link, new_links or []
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# فاز ۱: وضعیت آنلاین، آخرین اتصال، IPهای متصل، HWID و آپدیت کامل کلاینت
+# ═══════════════════════════════════════════════════════════════════════════
+
+_ONLINE_CLIENTS_CACHE: Dict[str, Any] = {"data": None, "time": 0.0}
+_LAST_ONLINE_CACHE: Dict[str, Any] = {"data": None, "time": 0.0}
+_ONLINE_CACHE_TTL = 8.0
+
+
+def invalidate_panel_caches() -> None:
+    """Clear short-lived panel caches after mutating client/inbound state."""
+    INBOUND_CACHE["loaded"] = False
+    INBOUND_CACHE["time"] = 0.0
+    _ONLINE_CLIENTS_CACHE["time"] = 0.0
+    _LAST_ONLINE_CACHE["time"] = 0.0
+
+
+def _normalize_timestamp_ms(raw: Any) -> int:
+    """Convert raw epoch timestamp (seconds or milliseconds) to milliseconds."""
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        val = int(float(raw))
+    except (TypeError, ValueError):
+        return 0
+    if val <= 0:
+        return 0
+    if val < 10_000_000_000:
+        val *= 1000
+    # Ignore invalid pre-2020 timestamps
+    if val < 1_577_836_800_000:
+        return 0
+    return val
+
+
+async def xui_get_online_clients(force_refresh: bool = False) -> Optional[List[str]]:
+    """Fetch currently active online client emails from 3X-UI."""
+    if not SENAI_PANEL_ENABLED:
+        return None
+    now = time.time()
+    if (
+        not force_refresh
+        and _ONLINE_CLIENTS_CACHE["data"] is not None
+        and (now - _ONLINE_CLIENTS_CACHE["time"]) < _ONLINE_CACHE_TTL
+    ):
+        return list(_ONLINE_CLIENTS_CACHE["data"])
+
+    for path in ("/panel/api/clients/onlines", "/panel/api/inbounds/onlines"):
+        status, data, is_net_err = await _api_request_detailed(
+            "POST",
+            path,
+            timeout=aiohttp.ClientTimeout(total=8),
+        )
+        if is_net_err:
+            continue
+        if status == 200 and isinstance(data, dict) and data.get("success"):
+            obj = data.get("obj")
+            emails: List[str] = []
+            if isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, str) and item.strip():
+                        emails.append(item.strip())
+                    elif isinstance(item, dict):
+                        em = str(item.get("email") or "").strip()
+                        if em:
+                            emails.append(em)
+            _ONLINE_CLIENTS_CACHE["data"] = emails
+            _ONLINE_CLIENTS_CACHE["time"] = time.time()
+            return list(emails)
+        if status not in (404, 405):
+            break
+    return None
+
+
+async def xui_get_last_online_map(force_refresh: bool = False) -> Optional[Dict[str, int]]:
+    """Fetch {email: last_online_ms} map from 3X-UI panel."""
+    if not SENAI_PANEL_ENABLED:
+        return None
+    now = time.time()
+    if (
+        not force_refresh
+        and _LAST_ONLINE_CACHE["data"] is not None
+        and (now - _LAST_ONLINE_CACHE["time"]) < _ONLINE_CACHE_TTL
+    ):
+        return dict(_LAST_ONLINE_CACHE["data"])
+
+    for path in ("/panel/api/inbounds/lastOnline", "/panel/api/clients/lastOnline"):
+        status, data, is_net_err = await _api_request_detailed(
+            "POST",
+            path,
+            timeout=aiohttp.ClientTimeout(total=8),
+        )
+        if is_net_err:
+            continue
+        if status == 200 and isinstance(data, dict) and data.get("success"):
+            obj = data.get("obj")
+            result: Dict[str, int] = {}
+            if isinstance(obj, dict):
+                for em, ts in obj.items():
+                    ms = _normalize_timestamp_ms(ts)
+                    if em and ms > 0:
+                        result[str(em).strip()] = ms
+            elif isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, dict):
+                        em = str(item.get("email") or "").strip()
+                        ms = _normalize_timestamp_ms(item.get("lastOnline") or item.get("last_online"))
+                        if em and ms > 0:
+                            result[em] = ms
+            _LAST_ONLINE_CACHE["data"] = result
+            _LAST_ONLINE_CACHE["time"] = time.time()
+            return dict(result)
+        if status not in (404, 405):
+            break
+    return None
+
+
+async def xui_get_client_online_status(
+    email: str,
+    traffic_data: Optional[dict] = None,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """Return {'is_online': bool, 'last_online_ms': int} without failing callers."""
+    clean_email = str(email or "").strip()
+    if not clean_email or not SENAI_PANEL_ENABLED:
+        return {"is_online": False, "last_online_ms": 0}
+
+    is_online = False
+    last_online_ms = 0
+    if isinstance(traffic_data, dict):
+        last_online_ms = _normalize_timestamp_ms(
+            traffic_data.get("lastOnline") or traffic_data.get("last_online")
+        )
+
+    try:
+        onlines = await xui_get_online_clients(force_refresh=force_refresh)
+        if isinstance(onlines, list):
+            lower_target = clean_email.lower()
+            is_online = any(em.lower() == lower_target for em in onlines)
+    except Exception as e:
+        logger.debug(f"Online client check skipped for {clean_email}: {e}")
+
+    if not is_online and last_online_ms <= 0:
+        try:
+            last_map = await xui_get_last_online_map(force_refresh=force_refresh)
+            if isinstance(last_map, dict):
+                last_online_ms = _normalize_timestamp_ms(last_map.get(clean_email))
+                if last_online_ms <= 0:
+                    lower_target = clean_email.lower()
+                    for k, v in last_map.items():
+                        if k.lower() == lower_target:
+                            last_online_ms = v
+                            break
+        except Exception as e:
+            logger.debug(f"lastOnline check skipped for {clean_email}: {e}")
+
+    return {"is_online": is_online, "last_online_ms": last_online_ms}
+
+
+def _parse_client_ips_obj(obj: Any) -> List[str]:
+    """Normalize clientIps API payload (string, JSON string, or list) into clean unique items."""
+    if obj is None:
+        return []
+    raw_items: List[str] = []
+    if isinstance(obj, str):
+        text = obj.strip()
+        if not text or text.lower() == "no ip record":
+            return []
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                loaded = json.loads(text)
+                if isinstance(loaded, list):
+                    return _parse_client_ips_obj(loaded)
+            except Exception:
+                pass
+        for part in text.replace("\r", "\n").replace(",", "\n").split("\n"):
+            cleaned = part.strip()
+            if cleaned and cleaned.lower() != "no ip record":
+                raw_items.append(cleaned)
+    elif isinstance(obj, list):
+        for entry in obj:
+            if isinstance(entry, str):
+                cleaned = entry.strip()
+                if cleaned and cleaned.lower() != "no ip record":
+                    raw_items.append(cleaned)
+            elif isinstance(entry, dict):
+                ip_val = str(entry.get("ip") or entry.get("addr") or entry.get("address") or "").strip()
+                if ip_val:
+                    raw_items.append(ip_val)
+    elif isinstance(obj, dict):
+        return _parse_client_ips_obj(obj.get("ips") or list(obj.values()))
+
+    seen = set()
+    unique: List[str] = []
+    for item in raw_items:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    return unique
+
+
+async def xui_get_client_ips(email: str) -> Optional[List[str]]:
+    """Fetch logged IP addresses connected to `email`, or None if unsupported/error."""
+    clean_email = str(email or "").strip()
+    if not clean_email or not SENAI_PANEL_ENABLED:
+        return None
+    encoded_email = quote(clean_email, safe="")
+    candidates = (
+        ("POST", f"/panel/api/inbounds/clientIps/{encoded_email}"),
+        ("POST", f"/panel/api/clients/ips/{encoded_email}"),
+        ("GET", f"/panel/api/inbounds/clientIps/{encoded_email}"),
+    )
+    for method, path in candidates:
+        status, data, is_net_err = await _api_request_detailed(
+            method,
+            path,
+            timeout=aiohttp.ClientTimeout(total=10),
+        )
+        if is_net_err:
+            return None
+        if status == 200 and isinstance(data, dict) and data.get("success"):
+            return _parse_client_ips_obj(data.get("obj"))
+        if status not in (404, 405):
+            return None
+    return None
+
+
+async def xui_clear_client_ips(email: str) -> bool:
+    """Clear stored IP connection logs for `email` to unlock IP limit."""
+    clean_email = str(email or "").strip()
+    if not clean_email or not SENAI_PANEL_ENABLED:
+        return False
+    encoded_email = quote(clean_email, safe="")
+    for path in (
+        f"/panel/api/inbounds/clearClientIps/{encoded_email}",
+        f"/panel/api/clients/clearIps/{encoded_email}",
+    ):
+        status, data, is_net_err = await _api_request_detailed(
+            "POST",
+            path,
+            timeout=aiohttp.ClientTimeout(total=10),
+        )
+        if is_net_err:
+            return False
+        if status == 200 and isinstance(data, dict) and data.get("success"):
+            return True
+        if status not in (404, 405):
+            return False
+    return False
+
+
+async def xui_get_client_hwids(email: str) -> Optional[List[dict]]:
+    """List registered HWID devices for a client, or None if panel does not support HWID API."""
+    clean_email = str(email or "").strip()
+    if not clean_email or not SENAI_PANEL_ENABLED:
+        return None
+    encoded_email = quote(clean_email, safe="")
+    status, data, is_net_err = await _api_request_detailed(
+        "POST",
+        f"/panel/api/clients/hwids/{encoded_email}",
+        timeout=aiohttp.ClientTimeout(total=10),
+    )
+    if is_net_err or status in (404, 405) or status != 200:
+        return None
+    if not isinstance(data, dict) or not data.get("success"):
+        return None
+    obj = data.get("obj")
+    if not obj:
+        return []
+    if not isinstance(obj, list):
+        return []
+
+    devices: List[dict] = []
+    for entry in obj:
+        if not isinstance(entry, dict):
+            continue
+        device_id_val = str(
+            entry.get("hwid")
+            or entry.get("fingerprint")
+            or entry.get("deviceId")
+            or entry.get("id")
+            or ""
+        ).strip()
+        devices.append({
+            "id": entry.get("id"),
+            "hwid": device_id_val,
+            "userAgent": str(entry.get("userAgent") or "").strip(),
+            "deviceOs": str(entry.get("deviceOs") or "").strip(),
+            "osVersion": str(entry.get("osVersion") or "").strip(),
+            "deviceModel": str(entry.get("deviceModel") or "").strip(),
+            "firstSeen": _normalize_timestamp_ms(entry.get("firstSeen")),
+            "lastSeen": _normalize_timestamp_ms(entry.get("lastSeen")),
+        })
+    return devices
+
+
+async def xui_delete_client_hwid(email: str, hwid_id: Any) -> bool:
+    """Delete a single registered HWID entry for `email`."""
+    clean_email = str(email or "").strip()
+    if not clean_email or hwid_id is None or not SENAI_PANEL_ENABLED:
+        return False
+    encoded_email = quote(clean_email, safe="")
+    safe_hwid = quote(str(hwid_id), safe="")
+    status, data, is_net_err = await _api_request_detailed(
+        "DELETE",
+        f"/panel/api/clients/hwids/{encoded_email}/{safe_hwid}",
+        timeout=aiohttp.ClientTimeout(total=10),
+    )
+    if is_net_err or status != 200:
+        return False
+    return bool(isinstance(data, dict) and data.get("success"))
+
+
+async def xui_clear_client_hwids(email: str) -> bool:
+    """Clear all registered HWID device bindings for `email`."""
+    clean_email = str(email or "").strip()
+    if not clean_email or not SENAI_PANEL_ENABLED:
+        return False
+    encoded_email = quote(clean_email, safe="")
+    status, data, is_net_err = await _api_request_detailed(
+        "DELETE",
+        f"/panel/api/clients/hwids/{encoded_email}",
+        timeout=aiohttp.ClientTimeout(total=10),
+    )
+    if is_net_err or status != 200:
+        return False
+    return bool(isinstance(data, dict) and data.get("success"))
+
+
+def _build_resilient_client_payload(client: dict, email: str) -> dict:
+    """Build complete client update payload while tolerating older 3X-UI schemas."""
+    try:
+        return _build_panel_client_update_payload(client, email)
+    except RuntimeError:
+        uuid_value = client.get("uuid")
+        if not isinstance(uuid_value, str) or not uuid_value:
+            candidate = client.get("id")
+            uuid_value = candidate if isinstance(candidate, str) else ""
+        payload = {
+            "id": uuid_value,
+            "security": client.get("security", ""),
+            "password": client.get("password", ""),
+            "flow": client.get("flow", ""),
+            "auth": client.get("auth", ""),
+            "privateKey": client.get("privateKey", ""),
+            "publicKey": client.get("publicKey", ""),
+            "allowedIPs": _as_allowed_ips(client.get("allowedIPs")),
+            "preSharedKey": client.get("preSharedKey", ""),
+            "keepAlive": client.get("keepAlive", 0),
+            "forwardedPorts": client.get("forwardedPorts", ""),
+            "secret": client.get("secret", ""),
+            "adTag": client.get("adTag", ""),
+            "email": email,
+            "limitIp": client.get("limitIp", 0),
+            "limitHwid": client.get("limitHwid", 0),
+            "totalGB": client.get("totalGB", 0),
+            "expiryTime": client.get("expiryTime", 0),
+            "enable": client.get("enable", True),
+            "tgId": client.get("tgId", 0),
+            "subId": client.get("subId", "") or email,
+            "group": client.get("group", ""),
+            "comment": client.get("comment", ""),
+            "reset": client.get("reset", 0),
+            "resetDay": client.get("resetDay", 0),
+            "resetWeekday": client.get("resetWeekday", 0),
+            "resetMax": client.get("resetMax", 0),
+            "trafficReset": client.get("trafficReset", "never"),
+            "trafficResetDay": client.get("trafficResetDay", 1),
+            "resetStrategy": client.get("resetStrategy", "no_reset"),
+        }
+        if "created_at" in client or "createdAt" in client:
+            payload["created_at"] = client.get("created_at", client.get("createdAt", 0))
+        reverse = client.get("reverse")
+        if isinstance(reverse, str):
+            try:
+                reverse = json.loads(reverse)
+            except Exception:
+                reverse = None
+        if isinstance(reverse, dict):
+            payload["reverse"] = reverse
+        return payload
+
+
+async def xui_update_client_fields(email: str, updates: Dict[str, Any]) -> Tuple[bool, str]:
+    """Safely update specific client fields while preserving all existing panel credentials."""
+    clean_email = str(email or "").strip()
+    if not clean_email or not SENAI_PANEL_ENABLED:
+        return False, "Panel is disabled or email is empty"
+
+    try:
+        try:
+            obj = await _fetch_panel_client(clean_email)
+            client = obj["client"]
+        except RuntimeError:
+            client = await xui_get_client_info(clean_email)
+            if not isinstance(client, dict) or not client:
+                return False, "کلاینت در پنل یافت نشد"
+
+        payload = _build_resilient_client_payload(client, clean_email)
+        for key, value in (updates or {}).items():
+            payload[key] = value
+
+        response = await _api_request(
+            "POST",
+            f"/panel/api/clients/update/{quote(clean_email, safe='')}",
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=15),
+        )
+        if _panel_success(response):
+            invalidate_panel_caches()
+            return True, ""
+        err_msg = str((response or {}).get("msg") or "پاسخ نامعتبر از پنل")
+        return False, err_msg
+    except Exception as e:
+        logger.error(f"❌ Error in xui_update_client_fields for {clean_email}: {e}")
+        return False, str(e)
 
 
 __all__ = [
@@ -2889,6 +3618,12 @@ __all__ = [
     "get_inbound_display_names",
     "get_user_inbound",
     "filter_valid_inbounds",
+    "normalize_inbound_ids",
+    "resolve_order_inbounds",
+    "get_order_admin_ip_cap",
+    "get_order_admin_hwid_cap",
+    "match_order_category_by_inbounds",
+    "invalidate_panel_caches",
     "reset_panel_rate_limits",
     # Client CRUD & Traffic
     "xui_create_client_with_inbound",
@@ -2903,6 +3638,15 @@ __all__ = [
     "xui_detach_inbounds",
     "xui_attach_inbounds",
     "xui_reset_client_traffic",
+    "xui_get_online_clients",
+    "xui_get_last_online_map",
+    "xui_get_client_online_status",
+    "xui_get_client_ips",
+    "xui_clear_client_ips",
+    "xui_get_client_hwids",
+    "xui_delete_client_hwid",
+    "xui_clear_client_hwids",
+    "xui_update_client_fields",
     "test_panel_connection",
     "get_panel_status",
     "xui_get_client_links",

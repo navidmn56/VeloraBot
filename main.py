@@ -114,6 +114,8 @@ from daily_usage_system import (
 from text_utils import (
     clean_username,
     extract_numeric_id,
+    format_jalali_datetime,
+    format_online_status_line,
     format_size,
     format_traffic_info as _format_traffic_info,
     normalize_text,
@@ -614,8 +616,8 @@ from database import save_all_async
 _save_task = None
 
 
-def format_traffic_info(client: dict, traffic: dict = None, lang: str = "fa") -> str:
-    return _format_traffic_info(client, traffic, lang, premium_emoji)
+def format_traffic_info(client: dict, traffic: dict = None, lang: str = "fa", online_status: dict = None) -> str:
+    return _format_traffic_info(client, traffic, lang, premium_emoji, online_status=online_status)
 
 
 async def get_config_from_pool_safe(volume: int, days: int):
@@ -6466,6 +6468,17 @@ async def handle_admin_special_states(message: Message, user_state: dict):
             user_states.pop(admin_id, None)
             await message.reply(t('i18n_cancel_create_coupon', lang))
             return
+        elif user_state.get('admin_edit_svc'):
+            edit_oid = user_state['admin_edit_svc'].get('order_id')
+            user_states.pop(admin_id, None)
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text=t('back_to_order_756d7fac90', lang),
+                    callback_data=f"view_order_{edit_oid}" if edit_oid else "admin_panel"
+                )
+            ]])
+            await message.reply(t('cancelled_68c51319f6', lang), reply_markup=kb)
+            return
         elif user_state.get('awaiting_coupon_cat_discount'):
             code = user_state.get('edit_coupon_code') or user_state.get('coupon_code')
             user_states.pop(admin_id, None)
@@ -6519,7 +6532,7 @@ async def handle_admin_special_states(message: Message, user_state: dict):
 @dp.callback_query(F.data == "admin_panel")
 @admin_only(message='⛔ دسترسی محدود!', return_answer=False, on_denied=lambda callback: logger.warning(f"Unauthorized access to the admin panel by user {callback.from_user.id}"))
 async def admin_panel(callback: CallbackQuery):
-    version = "v1.9.1"
+    version = "v1.9.2"
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     logger.info('admin entered panel management')
@@ -6744,39 +6757,66 @@ async def admin_view_config_detail(callback: CallbackQuery):
             text += f"⬇️ باقی‌مانده: {remaining:.2f} GB\n"
             text += f"⏳ زمان باقی‌مانده: {days_left}\n"
     elif is_senai_panel_enabled():
+        from services.panel_api import xui_get_client_online_status, get_order_admin_ip_cap
         client = await xui_get_client_info(email)
         if client:
             traffic = await xui_get_client_traffic(email)
-            total = client.get('totalGB', 0) / (1024**3)
+            online_status = await xui_get_client_online_status(email, traffic)
+            total_bytes = client.get('totalGB', 0) or 0
+            total = total_bytes / (1024**3)
             up = (traffic.get('up', 0) if traffic else 0) / (1024**3)
             down = (traffic.get('down', 0) if traffic else 0) / (1024**3)
             used = up + down
-            remaining = max(0, total - used)
+            remaining = max(0, total - used) if total_bytes > 0 else 0
             enable = client.get('enable', False)
             exp = client.get('expiryTime', 0)
             days_left = max(0, (datetime.fromtimestamp(exp/1000) - datetime.now()).days) if exp > 0 else "∞"
+            exp_jalali = format_jalali_datetime(exp, lang=lang) if exp > 0 else ("نامحدود" if lang == "fa" else "Unlimited")
             ip_limit_panel = client.get('limitIp', 0)
-            
+            admin_ip_cap = get_order_admin_ip_cap(order, client)
+
             if ip_limit_panel == 0:
                 ip_panel_display = "نامحدود"
             elif ip_limit_panel == 1:
                 ip_panel_display = "۱ دستگاه"
             else:
                 ip_panel_display = f"{ip_limit_panel} دستگاه"
-            
+            if admin_ip_cap > 0 and admin_ip_cap != ip_limit_panel:
+                ip_panel_display += f" (سقف ادمین: {admin_ip_cap})"
+
+            vol_hdr = "♾️ نامحدود" if total_bytes == 0 else f"{total:.0f} GB"
+            rem_hdr = "♾️ نامحدود" if total_bytes == 0 else f"{remaining:.2f} GB"
+            online_txt = format_online_status_line(online_status, lang=lang).strip()
+
             text += f"\n📊 <b>وضعیت:</b> {'🟢 فعال' if enable else '🔴 غیرفعال'}\n"
-            text += f"📦 حجم کل: {total:.0f} GB\n"
+            if online_txt:
+                text += f"{online_txt}\n"
+            text += f"📦 حجم کل: {vol_hdr}\n"
             text += f"📤 آپلود: {up:.2f} GB\n"
             text += f"📥 دانلود: {down:.2f} GB\n"
             text += f"📊 مصرف: {used:.2f} GB\n"
-            text += f"⬇️ باقی‌مانده: {remaining:.2f} GB\n"
-            text += f"⏳ روزهای باقی‌مانده: {days_left}\n"
+            text += f"⬇️ باقی‌مانده: {rem_hdr}\n"
+            text += f"⏳ انقضا: {exp_jalali} ({days_left} روز)\n"
             text += f"👤 تعداد کاربر در پنل: {ip_panel_display}\n"
-            text += f"\n🔗 <code>{order['config_link']}</code>"
-    
+            text += f"\n🔗 <code>{html.escape(str(order.get('config_link') or ''))}</code>"
+
     text += f"\n<code>🕐 {now_tehran().strftime('%H:%M:%S')}</code>"
-    
+
     keyboard_buttons = []
+    if order.get('status') in ('approved', 'inactive'):
+        keyboard_buttons.append([
+            InlineKeyboardButton(text=t('admin_ord_extend_btn', lang), callback_data=f"admin_ord_ext_{order_id}", style="success"),
+        ])
+        is_panel_on = bool(order.get('is_active_in_panel', order.get('status') == 'approved'))
+        toggle_lbl = t('admin_ord_toggle_disable_btn' if is_panel_on else 'admin_ord_toggle_enable_btn', lang)
+        keyboard_buttons.append([
+            InlineKeyboardButton(text=toggle_lbl, callback_data=f"admin_ord_toggle_{order_id}"),
+            InlineKeyboardButton(text=t('admin_ord_reset_traffic_btn', lang), callback_data=f"admin_ord_reset_{order_id}"),
+        ])
+        if not _is_wg_detail_order:
+            keyboard_buttons.append([
+                InlineKeyboardButton(text=t('admin_ord_net_btn', lang), callback_data=f"admin_ord_net_{order_id}", style="primary"),
+            ])
     has_cat = bool(order.get('category_id') or order.get('category_name'))
     cat_btn_label = t('i18n_change_order_category', lang) if has_cat else t('i18n_set_order_category', lang)
     keyboard_buttons.append([
@@ -6787,57 +6827,133 @@ async def admin_view_config_detail(callback: CallbackQuery):
         InlineKeyboardButton(text=t('user_e7c760b3e4', lang), callback_data=f"admin_user_{order.get('user_id')}")
     ])
     keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
-    
-    await callback.message.edit_text(text, reply_markup=keyboard)
+
+    await safe_edit_or_send_text(callback, text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
 
 
 @dp.callback_query(F.data.startswith("admin_set_order_cat_"))
 @admin_only
 async def admin_set_order_category_prompt(callback: CallbackQuery):
-    """نمایش لیست دسته‌بندی‌ها برای تعیین/تغییر دسته‌بندی سفارش توسط ادمین"""
-    
+    """تطبیق خودکار اینباندهای سفارش با دسته‌بندی‌ها و نمایش لیست دسته‌ها (در صورت عدم تطبیق، تغییری نمی‌دهد)."""
+    from services.panel_api import (
+        match_order_category_by_inbounds,
+        normalize_inbound_ids,
+    )
+    from services.wg_panel_service import is_wg_panel_order
+
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     raw_id = callback.data.replace("admin_set_order_cat_", "")
     try:
         order_id = int(raw_id)
     except (IndexError, ValueError):
         return await callback.answer(t('i18n_invalid_order_id_alert', lang), show_alert=True)
-    
+
     order = orders.get(str(order_id))
     if not order:
-        return await callback.answer(t('i18n_order_not_found', get_user(callback.from_user.id).get('lang', 'fa')), show_alert=True)
-    
+        return await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
+
     categories = READY_PACKAGES.get('categories', [])
     if not categories:
         return await callback.answer(t('i18n_no_categories_defined', lang), show_alert=True)
-    
+
+    # دریافت اینباندهای واقعی از پنل در صورت اتصال (در غیر این صورت از اطلاعات ذخیره شده روی سفارش)
+    panel_inbounds = None
+    if not is_wg_panel_order(order) and is_senai_panel_enabled() and order.get('email'):
+        try:
+            live_ids = normalize_inbound_ids(await get_client_inbounds(order['email']))
+            if live_ids:
+                panel_inbounds = live_ids
+                if normalize_inbound_ids(order.get('inbound_id')) != live_ids:
+                    update_order(order_id, inbound_id=live_ids, updated_at=now_tehran_iso())
+        except Exception as e:
+            logger.debug(f"Could not fetch live client inbounds for order #{order_id}: {e}")
+
+    match_res = match_order_category_by_inbounds(
+        order,
+        panel_inbound_ids=panel_inbounds,
+        allow_volume_disambiguation=True,
+    )
+    status_note = ""
+    candidate_ids = {c.get('id') for c in (match_res.get('candidates') or []) if c.get('id') is not None}
+
+    if match_res.get('status') == 'matched_unique' and match_res.get('matched_category'):
+        mcat = match_res['matched_category']
+        mcat_id = mcat.get('id')
+        mcat_name = mcat.get('name', '')
+        mcat_name_en = mcat.get('name_en') or mcat_name
+        if order.get('category_id') != mcat_id:
+            cat_updates = {
+                'category_id': mcat_id,
+                'category_name': mcat_name,
+                'category_name_en': mcat_name_en,
+                'updated_at': now_tehran_iso(),
+            }
+            if order.get('type') in ['purchase', 'custom', None, '']:
+                cat_updates['type'] = 'ready_package'
+            update_order(order_id, **cat_updates)
+            order = orders.get(str(order_id), order)
+            shown = mcat_name if lang == "fa" else mcat_name_en
+            status_note = (
+                f"\n\n✅ <b>تطبیق خودکار انجام شد:</b> اینباندهای سفارش با دسته «<b>{html.escape(shown)}</b>» مطابقت داشت و ذخیره گردید."
+                if lang == "fa"
+                else f"\n\n✅ <b>Auto-matched:</b> Order inbounds matched category «<b>{html.escape(shown)}</b>» and updated automatically."
+            )
+            await callback.answer(
+                f"✅ دسته خودکار روی «{shown}» تنظیم شد" if lang == "fa" else f"✅ Auto-matched to {shown}",
+                show_alert=True,
+            )
+        else:
+            shown = mcat_name if lang == "fa" else mcat_name_en
+            status_note = (
+                f"\n\n✅ <i>اینباندهای فعلی دقیقاً با دسته «{html.escape(shown)}» مطابقت دارد.</i>"
+                if lang == "fa"
+                else f"\n\n✅ <i>Current category «{html.escape(shown)}» matches the order's inbounds.</i>"
+            )
+            await callback.answer()
+    elif match_res.get('status') == 'matched_multiple':
+        status_note = (
+            "\n\n🎯 <i>چند دسته دارای اینباندهای یکسان هستند (با 🎯 مشخص شده‌اند)؛ به‌صورت خودکار تغییر داده نشد تا خودتان انتخاب کنید.</i>"
+            if lang == "fa"
+            else "\n\n🎯 <i>Multiple categories share the exact same inbounds (marked with 🎯); please select one manually.</i>"
+        )
+        await callback.answer()
+    else:
+        # در هیچ دسته‌ای نبود → هیچ تغییری نمی‌دهد چون ادمین باید حواسش باشد
+        status_note = (
+            "\n\n⚠️ <b>تغییری اعمال نشد:</b> ترکیب اینباندهای این سرویس با هیچ‌کدام از دسته‌های تعریف‌شده مطابقت ندارد. لطفاً اینباندهای سرویس یا دسته را بررسی کنید."
+            if lang == "fa"
+            else "\n\n⚠️ <b>No automatic change made:</b> Order inbounds do not match any defined category. Please verify manually."
+        )
+        await callback.answer()
+
     current_cat_name = order.get('category_name') or get_order_category_name(order, lang) or (t('unknown_e68c579791', lang))
-    
-    text = t('b_set_category_for_order_b_c_2c1a4adb68', lang, fa_parts=lambda: (f'{order_id}', f'{current_cat_name}'), en_parts=lambda: (f'{order_id}', f'{current_cat_name}'))
-    
+    text = t('b_set_category_for_order_b_c_2c1a4adb68', lang, fa_parts=lambda: (f'{order_id}', f'{html.escape(str(current_cat_name))}'), en_parts=lambda: (f'{order_id}', f'{html.escape(str(current_cat_name))}'))
+    text += status_note
+
     cat_buttons = []
     for cat in categories:
         icon = cat.get('icon', '📦')
         name = cat.get('name') if lang == "fa" else cat.get('name_en', cat.get('name'))
         is_current = (order.get('category_id') == cat.get('id'))
-        mark = t('i18n_current_category_marker', lang) if is_current else ''
+        is_candidate = (cat.get('id') in candidate_ids) and not is_current
+        mark = t('i18n_current_category_marker', lang) if is_current else (' 🎯' if is_candidate else '')
         cat_buttons.append([InlineKeyboardButton(
             text=f"{icon} {name}{mark}",
             callback_data=f"admin_apply_order_cat_{order_id}_{cat.get('id')}"
         )])
-    
+
     back_text = t('back_to_order_6608ba1910', lang)
     cat_buttons.append([InlineKeyboardButton(
         text=back_text,
         callback_data=f"view_order_{order_id}"
     )])
-    
-    await callback.message.edit_text(
+
+    await safe_edit_or_send_text(
+        callback,
         text,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=cat_buttons),
-        parse_mode=ParseMode.HTML
+        parse_mode=ParseMode.HTML,
     )
-    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("admin_apply_order_cat_"))
@@ -7131,11 +7247,13 @@ async def admin_user_detail(callback: CallbackQuery):
                 detail = f"{volume}GB/{days}روز"
             status_icons = {
                 'approved': '✅',
+                'inactive': '⏸️',
                 'pending': '📸',
                 'pending_balance_charge': '📸',
                 'awaiting_payment': '⏳',
                 'rejected': '❌',
-                'cancelled': '🚫'
+                'cancelled': '🚫',
+                'deleted': '🗑',
             }
             status_icon = status_icons.get(order_status, '❓')
             label = f"{status_icon} #{order_id} {type_icon}{type_name} - {detail} - {price:,}T"

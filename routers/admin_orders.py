@@ -14,7 +14,7 @@ routers/admin_orders.py
 
 import html
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 
 from aiogram import Bot, Router, F
@@ -22,7 +22,7 @@ from aiogram.enums import ParseMode
 from aiogram.types import CallbackQuery, Message, InlineKeyboardButton, InlineKeyboardMarkup
 
 from config import SENAI_PANEL_ENABLED, is_senai_panel_enabled
-from core.state_stores import user_states
+from core.state_stores import CONFIG_LINKS_CACHE, user_states
 from database import (
     orders,
     configs_pool,
@@ -51,6 +51,19 @@ from routers.support import handle_chat_message
 from routers.admin_tools import admin_chat_reply
 from services.panel_api import (
     xui_create_client_with_inbound,
+    xui_get_client_info,
+    xui_get_client_traffic,
+    xui_reset_client_traffic,
+    xui_update_client_fields,
+    xui_get_client_online_status,
+    xui_get_client_ips,
+    xui_clear_client_ips,
+    xui_get_client_hwids,
+    xui_delete_client_hwid,
+    xui_clear_client_hwids,
+    get_order_admin_ip_cap,
+    get_order_admin_hwid_cap,
+    get_order_client_email,
     get_user_inbound,
     filter_valid_inbounds,
     get_client_inbounds,
@@ -58,8 +71,21 @@ from services.panel_api import (
     resolve_order_inbounds,
 )
 from strings import t
+from text_utils import (
+    format_jalali_datetime,
+    format_online_status_line,
+    normalize_text,
+    parse_tehran_datetime,
+)
+from utils.filters import IsAdmin
 from utils.guards import admin_only
-from utils.helpers import premium_emoji, safe_answer, safe_html, safe_edit_message
+from utils.helpers import (
+    premium_emoji,
+    safe_answer,
+    safe_html,
+    safe_edit_message,
+    safe_edit_or_send_text,
+)
 from utils.payment_guard import order_guard, PaymentInProgressError
 
 logger = logging.getLogger(__name__)
@@ -1643,8 +1669,19 @@ async def view_order(callback: CallbackQuery):
     logger.info(f"admin viewing order #{order_id}")
 
     # ✅ اطلاعات پایه
-    ip_limit = order.get('ip_limit', 0)
-    ip_display = t('i18n_ip_limit_display', lang, fa_parts=lambda: (f'{ip_limit}',), en_parts=lambda: (f'{ip_limit}',)) if ip_limit > 0 else t('i18n_ip_limit_unlimited', lang)
+    admin_ip_cap = order.get('admin_ip_limit')
+    if admin_ip_cap is None:
+        admin_ip_cap = order.get('ip_limit', 0)
+    user_ip_val = order.get('user_ip_limit')
+    if user_ip_val is not None and admin_ip_cap and int(user_ip_val) != int(admin_ip_cap):
+        ip_display = (
+            f"👤 محدودیت IP: {user_ip_val} (سقف ادمین: {admin_ip_cap})"
+            if lang == "fa"
+            else f"👤 IP limit: {user_ip_val} (admin cap: {admin_ip_cap})"
+        )
+    else:
+        ip_limit = admin_ip_cap or 0
+        ip_display = t('i18n_ip_limit_display', lang, fa_parts=lambda: (f'{ip_limit}',), en_parts=lambda: (f'{ip_limit}',)) if ip_limit > 0 else t('i18n_ip_limit_unlimited', lang)
     order_type = order.get('type', 'purchase')
     order_status = order.get('status', t('i18n_unknown', lang))
     category_name = order.get('category_name')
@@ -1763,17 +1800,32 @@ async def view_order(callback: CallbackQuery):
         if payment_method:
             text += t('b_payment_method_b_code_code_a57edcc61a', lang, fa_parts=lambda: (f'{payment_method}',))
         
-        # ✅ اطلاعات زمانی
-        text += t('b_date_b_079c921011', lang, fa_parts=lambda: (f"{order.get('date', t('i18n_unknown', lang))}",))
-        
+        # ✅ اطلاعات زمانی (شمسی‌سازی کامل و حذف تاریخ تکراری)
+        raw_date = order.get('date')
+        dt_date = parse_tehran_datetime(raw_date)
+        dt_created = parse_tehran_datetime(created_at)
+        date_fmt = format_jalali_datetime(raw_date or created_at, lang=lang)
+        text += t('b_date_b_079c921011', lang, fa_parts=lambda: (f'{date_fmt}',))
+
         if approved_date:
-            text += t('b_approved_date_b_36134c745a', lang, fa_parts=lambda: (f'{approved_date}',))
-        
+            approved_fmt = format_jalali_datetime(approved_date, lang=lang)
+            text += t('b_approved_date_b_36134c745a', lang, fa_parts=lambda: (f'{approved_fmt}',))
+
         if created_at:
-            text += t('b_created_b_776cd6d21d', lang, fa_parts=lambda: (f'{created_at}',))
-        
+            is_duplicate_created = bool(
+                dt_date and dt_created and abs((dt_date - dt_created).total_seconds()) < 120
+            )
+            if not is_duplicate_created:
+                created_fmt = format_jalali_datetime(created_at, lang=lang)
+                text += t('b_created_b_776cd6d21d', lang, fa_parts=lambda: (f'{created_fmt}',))
+
         if updated_at and updated_at != created_at:
-            text += t('b_last_updated_b_977d9738be', lang, fa_parts=lambda: (f'{updated_at}',))
+            dt_updated = parse_tehran_datetime(updated_at)
+            ref_dt = dt_created or dt_date
+            is_dup_upd = bool(ref_dt and dt_updated and abs((dt_updated - ref_dt).total_seconds()) < 120)
+            if not is_dup_upd:
+                updated_fmt = format_jalali_datetime(updated_at, lang=lang)
+                text += t('b_last_updated_b_977d9738be', lang, fa_parts=lambda: (f'{updated_fmt}',))
         
         # ✅ وضعیت
         text += t('b_status_b_6bee95825a', lang, fa_parts=lambda: (f'{status_text}',))
@@ -1859,16 +1911,31 @@ async def view_order(callback: CallbackQuery):
         if payment_method:
             text += t('b_payment_method_b_code_code_a57edcc61a', lang, en_parts=lambda: (f'{payment_method}',))
         
-        text += t('b_date_b_079c921011', lang, en_parts=lambda: (f"{order.get('date', t('i18n_unknown', lang))}",))
-        
+        raw_date = order.get('date')
+        dt_date = parse_tehran_datetime(raw_date)
+        dt_created = parse_tehran_datetime(created_at)
+        date_fmt = format_jalali_datetime(raw_date or created_at, lang=lang)
+        text += t('b_date_b_079c921011', lang, en_parts=lambda: (f'{date_fmt}',))
+
         if approved_date:
-            text += t('b_approved_date_b_36134c745a', lang, en_parts=lambda: (f'{approved_date}',))
-        
+            approved_fmt = format_jalali_datetime(approved_date, lang=lang)
+            text += t('b_approved_date_b_36134c745a', lang, en_parts=lambda: (f'{approved_fmt}',))
+
         if created_at:
-            text += t('b_created_b_776cd6d21d', lang, en_parts=lambda: (f'{created_at}',))
-        
+            is_duplicate_created = bool(
+                dt_date and dt_created and abs((dt_date - dt_created).total_seconds()) < 120
+            )
+            if not is_duplicate_created:
+                created_fmt = format_jalali_datetime(created_at, lang=lang)
+                text += t('b_created_b_776cd6d21d', lang, en_parts=lambda: (f'{created_fmt}',))
+
         if updated_at and updated_at != created_at:
-            text += t('b_last_updated_b_977d9738be', lang, en_parts=lambda: (f'{updated_at}',))
+            dt_updated = parse_tehran_datetime(updated_at)
+            ref_dt = dt_created or dt_date
+            is_dup_upd = bool(ref_dt and dt_updated and abs((dt_updated - ref_dt).total_seconds()) < 120)
+            if not is_dup_upd:
+                updated_fmt = format_jalali_datetime(updated_at, lang=lang)
+                text += t('b_last_updated_b_977d9738be', lang, en_parts=lambda: (f'{updated_fmt}',))
         
         text += t('b_status_b_6bee95825a', lang, en_parts=lambda: (f'{status_text}',))
         
@@ -1958,26 +2025,51 @@ async def view_order(callback: CallbackQuery):
                     callback_data=f"view_receipt_{order_id}"
                 )
             ])
-    elif order_status == 'approved':
-        if order_type != 'balance_charge' and order.get('config_link'):
-            buttons.append([
-                InlineKeyboardButton(
-                    text=t('view_config_ad93d47d82', lang),
-                    callback_data=f"admin_view_config_{order_id}"
-                )
-            ])
+    elif order_status in ('approved', 'inactive'):
+        from services.wg_panel_service import is_wg_panel_order as _is_wg_vo
+        is_wg_vo = _is_wg_vo(order)
         if order_type != 'balance_charge':
+            row1 = []
+            if order.get('config_link') or order.get('wg_config_text') or is_wg_vo:
+                row1.append(InlineKeyboardButton(
+                    text=t('view_config_ad93d47d82', lang),
+                    callback_data=f"admin_view_config_{order_id}",
+                    style="primary",
+                ))
+            row1.append(InlineKeyboardButton(
+                text=t('admin_ord_extend_btn', lang),
+                callback_data=f"admin_ord_ext_{order_id}",
+                style="success",
+            ))
+            buttons.append(row1)
+
+            if email or is_wg_vo:
+                toggle_key = 'admin_ord_toggle_disable_btn' if is_active_in_panel else 'admin_ord_toggle_enable_btn'
+                buttons.append([
+                    InlineKeyboardButton(
+                        text=t(toggle_key, lang),
+                        callback_data=f"admin_ord_toggle_{order_id}",
+                    ),
+                    InlineKeyboardButton(
+                        text=t('admin_ord_reset_traffic_btn', lang),
+                        callback_data=f"admin_ord_reset_{order_id}",
+                    ),
+                ])
+
             has_cat = bool(order.get('category_id') or order.get('category_name'))
             cat_btn_label = t('i18n_change_order_category', lang) if has_cat else t('i18n_set_order_category', lang)
-            buttons.append([
-                InlineKeyboardButton(
-                    text=cat_btn_label,
-                    callback_data=f"admin_set_order_cat_{order_id}"
-                )
-            ])
-        
-        
-        
+            row3 = []
+            if not is_wg_vo and email:
+                row3.append(InlineKeyboardButton(
+                    text=t('admin_ord_net_btn', lang),
+                    callback_data=f"admin_ord_net_{order_id}",
+                ))
+            row3.append(InlineKeyboardButton(
+                text=cat_btn_label,
+                callback_data=f"admin_set_order_cat_{order_id}",
+            ))
+            buttons.append(row3)
+
         buttons.append([
             InlineKeyboardButton(
                 text=f"🔙 {t('back_to_user_1b3158f6df', lang)}",
@@ -2524,5 +2616,1058 @@ async def reject_order(callback: CallbackQuery):
             logger.error(f"Error sending order rejection message: {e}")
         await callback.answer(t('order_rejected_4e32e0cc33', lang), show_alert=True)
     await admin_orders(callback)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 👑 مدیریت کامل سفارش توسط ادمین (قطع/وصل، ریست ترافیک، IP/HWID، تمدید دلخواه)
+# ═══════════════════════════════════════════════════════════════════════════
+
+async def _rerender_view_order(callback: CallbackQuery, order_id: int) -> None:
+    """Re-render `view_order_{order_id}` consistently after an admin mutation."""
+    try:
+        updated_cb = callback.model_copy(update={"data": f"view_order_{order_id}"})
+        await view_order(updated_cb)
+    except Exception as exc:
+        logger.error(f"Error refreshing view_order_{order_id}: {exc}")
+
+
+@router.callback_query(F.data.regexp(r"^admin_ord_toggle_\d+$"))
+@admin_only
+async def admin_order_toggle_enable(callback: CallbackQuery):
+    """فعال یا غیرفعال کردن فوری سرویس در پنل (سنایی و وایرگارد)."""
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id = int(callback.data.split("_")[-1])
+    order = orders.get(str(order_id))
+    if not order:
+        await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
+        return
+
+    from services.wg_panel_api import wg_block_peer, wg_is_enabled, wg_unblock_peer
+    from services.wg_panel_service import get_order_wg_config_file, get_order_wg_peer_name, is_wg_panel_order
+
+    if is_wg_panel_order(order):
+        if not wg_is_enabled():
+            await callback.answer(t('i18n_admin_panel_disconnected', lang), show_alert=True)
+            return
+        peer_name = get_order_wg_peer_name(order)
+        cfg_file = get_order_wg_config_file(order)
+        if not peer_name:
+            await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+            return
+        currently_active = bool(order.get("is_active_in_panel", order.get("status") == "approved"))
+        if currently_active:
+            ok, err = await wg_block_peer(peer_name, cfg_file)
+            new_enable = False
+        else:
+            ok, err = await wg_unblock_peer(peer_name, cfg_file)
+            new_enable = True
+        if not ok:
+            await callback.answer(f"❌ {err or 'WG error'}", show_alert=True)
+            return
+    else:
+        if not is_senai_panel_enabled():
+            await callback.answer(t('i18n_admin_panel_disconnected', lang), show_alert=True)
+            return
+        email = get_order_client_email(order)
+        if not email:
+            await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+            return
+        client_info = await xui_get_client_info(email)
+        if not client_info:
+            await callback.answer("❌ کلاینت در پنل پیدا نشد" if lang == "fa" else "❌ Client not found in panel", show_alert=True)
+            return
+        new_enable = not bool(client_info.get("enable", True))
+        ok, err = await xui_update_client_fields(email, {"enable": new_enable})
+        if not ok:
+            await callback.answer(f"❌ {err}", show_alert=True)
+            return
+
+    new_status = "approved" if new_enable else "inactive"
+    update_order(
+        order_id,
+        is_active_in_panel=new_enable,
+        status=new_status,
+        updated_at=now_tehran_iso(),
+    )
+    msg = (
+        ("🟢 سرویس در پنل فعال شد." if new_enable else "🔴 سرویس در پنل غیرفعال شد.")
+        if lang == "fa"
+        else ("🟢 Service enabled in panel." if new_enable else "🔴 Service disabled in panel.")
+    )
+    await callback.answer(msg, show_alert=True)
+    await _rerender_view_order(callback, order_id)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ord_reset_\d+$"))
+@admin_only
+async def admin_order_reset_prompt(callback: CallbackQuery):
+    """تاییدیه ریست ترافیک مصرفی سرویس توسط ادمین."""
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id = int(callback.data.split("_")[-1])
+    order = orders.get(str(order_id))
+    if not order:
+        await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
+        return
+
+    text = (
+        f"⚠️ <b>تأیید ریست ترافیک سفارش #{order_id}</b>\n\n"
+        f"آیا مطمئن هستید که حجم مصرف‌شده این سرویس در پنل صفر شود؟\n"
+        f"<i>(مدت اعتبار و حجم کل دست‌نخورده باقی می‌مانند.)</i>"
+        if lang == "fa"
+        else
+        f"⚠️ <b>Confirm Traffic Reset · Order #{order_id}</b>\n\n"
+        f"Reset this client's used traffic counters back to zero?\n"
+        f"<i>(Expiry time and total volume remain unchanged.)</i>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="✅ بله، صفر شود" if lang == "fa" else "✅ Yes, Reset",
+            callback_data=f"admin_ord_reset_ok_{order_id}",
+            style="danger",
+        ),
+        InlineKeyboardButton(
+            text=t('back_to_order_756d7fac90', lang),
+            callback_data=f"view_order_{order_id}",
+        ),
+    ]])
+    await safe_edit_or_send_text(callback, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ord_reset_ok_\d+$"))
+@admin_only
+async def admin_order_reset_confirm(callback: CallbackQuery):
+    """اجرای ریست ترافیک سفارش روی پنل."""
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id = int(callback.data.split("_")[-1])
+    order = orders.get(str(order_id))
+    if not order:
+        await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
+        return
+
+    from services.wg_panel_api import wg_reset_traffic
+    from services.wg_panel_service import get_order_wg_config_file, get_order_wg_peer_name, is_wg_panel_order
+
+    if is_wg_panel_order(order):
+        peer_name = get_order_wg_peer_name(order)
+        cfg_file = get_order_wg_config_file(order)
+        ok, err = await wg_reset_traffic(peer_name or "", cfg_file)
+        if not ok:
+            await callback.answer(f"❌ {err or 'Reset failed'}", show_alert=True)
+            return
+    else:
+        email = get_order_client_email(order)
+        if not email or not is_senai_panel_enabled():
+            await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+            return
+        ok = await xui_reset_client_traffic(email, normalize_inbound_ids(order.get("inbound_id")))
+        if not ok:
+            await callback.answer("❌ خطا در ریست ترافیک روی پنل" if lang == "fa" else "❌ Traffic reset failed", show_alert=True)
+            return
+
+    update_order(order_id, updated_at=now_tehran_iso())
+    await callback.answer("✅ ترافیک مصرفی با موفقیت صفر شد!" if lang == "fa" else "✅ Traffic reset successfully!", show_alert=True)
+    await _rerender_view_order(callback, order_id)
+
+
+async def _render_admin_order_net_panel(callback: CallbackQuery, order_id: int, lang: str) -> None:
+    """نمایش کنترل کامل IP و Device ID (HWID) سرویس برای ادمین."""
+    order = orders.get(str(order_id))
+    if not order:
+        await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
+        return
+    email = get_order_client_email(order)
+    if not email or not is_senai_panel_enabled():
+        await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+        return
+
+    client_info = await xui_get_client_info(email)
+    if not client_info:
+        await callback.answer("❌ کلاینت در پنل یافت نشد" if lang == "fa" else "❌ Client not found", show_alert=True)
+        return
+
+    traffic = await xui_get_client_traffic(email)
+    online_status = await xui_get_client_online_status(email, traffic, force_refresh=True)
+    ips = await xui_get_client_ips(email)
+    hwids = await xui_get_client_hwids(email)
+
+    cur_ip = int(client_info.get("limitIp") or 0)
+    cur_hwid = int(client_info.get("limitHwid") or 0)
+    admin_ip_cap = get_order_admin_ip_cap(order, client_info)
+    admin_hwid_cap = get_order_admin_hwid_cap(order, client_info)
+
+    online_txt = format_online_status_line(online_status, lang=lang).strip()
+    if not online_txt:
+        online_txt = "⚪ وضعیت اتصال: هنوز اتصالی ثبت نشده" if lang == "fa" else "⚪ Connection: No activity logged"
+
+    if ips is None:
+        ip_lines = "<i>پشتیبانی نشد یا خطا در دریافت</i>" if lang == "fa" else "<i>Unavailable</i>"
+    elif not ips:
+        ip_lines = "<i>خالی</i>" if lang == "fa" else "<i>Empty</i>"
+    else:
+        ip_lines = "\n".join(f"  • <code>{html.escape(x)}</code>" for x in ips[:15])
+
+    if hwids is None:
+        hwid_lines = "<i>این نسخه از پنل از HWID پشتیبانی نمی‌کند</i>" if lang == "fa" else "<i>HWID API unsupported</i>"
+    elif not hwids:
+        hwid_lines = "<i>هیچ دستگاهی ثبت نشده</i>" if lang == "fa" else "<i>None</i>"
+    else:
+        hwid_parts = []
+        for idx, dev in enumerate(hwids[:8], 1):
+            dev_id = dev.get("hwid") or str(dev.get("id") or "-")
+            model = " · ".join(p for p in (dev.get("deviceModel"), dev.get("deviceOs")) if p)
+            seen = format_jalali_datetime(dev.get("lastSeen") or dev.get("firstSeen"), lang=lang) if (dev.get("lastSeen") or dev.get("firstSeen")) else "-"
+            hwid_parts.append(f"  {idx}. {html.escape(model) + ' ' if model else ''}<code>{html.escape(dev_id)}</code> ({seen})")
+        hwid_lines = "\n".join(hwid_parts)
+
+    if lang == "fa":
+        text = (
+            f"📱 <b>مدیریت IP و دستگاه‌ها · سفارش #{order_id}</b>\n"
+            f"📧 <code>{html.escape(email)}</code>\n"
+            f"{online_txt}\n\n"
+            f"👤 <b>محدودیت IP پنل:</b> {'♾️ نامحدود' if cur_ip == 0 else cur_ip} | <b>سقف ادمین:</b> {'♾️ نامحدود' if admin_ip_cap == 0 else admin_ip_cap}\n"
+            f"📱 <b>محدودیت HWID پنل:</b> {'غیرفعال' if cur_hwid == 0 else cur_hwid} | <b>سقف ادمین:</b> {'آزاد' if admin_hwid_cap == 0 else admin_hwid_cap}\n\n"
+            f"🌐 <b>IPهای متصل:</b>\n{ip_lines}\n\n"
+            f"🔐 <b>دستگاه‌های HWID ثبت‌شده:</b>\n{hwid_lines}"
+        )
+    else:
+        text = (
+            f"📱 <b>IP & Device Manager · Order #{order_id}</b>\n"
+            f"📧 <code>{html.escape(email)}</code>\n"
+            f"{online_txt}\n\n"
+            f"👤 <b>Panel IP Limit:</b> {'♾️ Unlimited' if cur_ip == 0 else cur_ip} | <b>Admin Cap:</b> {'♾️ Unlimited' if admin_ip_cap == 0 else admin_ip_cap}\n"
+            f"📱 <b>Panel HWID Limit:</b> {'Off' if cur_hwid == 0 else cur_hwid} | <b>Admin Cap:</b> {'Unlocked' if admin_hwid_cap == 0 else admin_hwid_cap}\n\n"
+            f"🌐 <b>Connected IPs:</b>\n{ip_lines}\n\n"
+            f"🔐 <b>Registered HWIDs:</b>\n{hwid_lines}"
+        )
+
+    rows: List[List[InlineKeyboardButton]] = []
+    # Admin IP cap presets
+    ip_presets = [0, 1, 2, 3, 4, 5, 10]
+    rows.append([
+        InlineKeyboardButton(
+            text=("✅ " if v == admin_ip_cap else "") + ("IP:∞" if v == 0 else f"IP:{v}"),
+            callback_data=f"admin_ord_ipcap_{order_id}_{v}",
+        )
+        for v in ip_presets[:4]
+    ])
+    rows.append([
+        InlineKeyboardButton(
+            text=("✅ " if v == admin_ip_cap else "") + f"IP:{v}",
+            callback_data=f"admin_ord_ipcap_{order_id}_{v}",
+        )
+        for v in ip_presets[4:]
+    ])
+
+    rows.append([InlineKeyboardButton(
+        text="🔓 پاک‌سازی IPهای متصل" if lang == "fa" else "🔓 Clear Client IPs",
+        callback_data=f"admin_ord_ipclear_{order_id}",
+        style="primary",
+    )])
+
+    if hwids is not None:
+        hwid_presets = [0, 1, 2, 3, 4]
+        rows.append([
+            InlineKeyboardButton(
+                text=("✅ " if v == cur_hwid else "") + ("HWID:0" if v == 0 else f"HWID:{v}"),
+                callback_data=f"admin_ord_hwidcap_{order_id}_{v}",
+            )
+            for v in hwid_presets
+        ])
+        del_row = [
+            InlineKeyboardButton(
+                text=f"🗑 حذف HWID #{idx}",
+                callback_data=f"admin_ord_hwidd_{order_id}_{dev.get('id')}",
+            )
+            for idx, dev in enumerate(hwids[:6], 1)
+            if dev.get("id") is not None
+        ]
+        for i in range(0, len(del_row), 2):
+            rows.append(del_row[i:i + 2])
+        if hwids:
+            rows.append([InlineKeyboardButton(
+                text="🗑 ریست همه HWIDها" if lang == "fa" else "🗑 Clear All HWIDs",
+                callback_data=f"admin_ord_hwidclr_{order_id}",
+                style="danger",
+            )])
+
+    rows.append([
+        InlineKeyboardButton(text=t('refresh_cda5094083', lang), callback_data=f"admin_ord_net_{order_id}", style="primary"),
+        InlineKeyboardButton(text=t('back_to_order_756d7fac90', lang), callback_data=f"view_order_{order_id}"),
+    ])
+    await safe_edit_or_send_text(callback, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode=ParseMode.HTML)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ord_net_\d+$"))
+@admin_only
+async def admin_order_net_panel(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id = int(callback.data.split("_")[-1])
+    await _render_admin_order_net_panel(callback, order_id, lang)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ord_ipcap_\d+_\d+$"))
+@admin_only
+async def admin_order_set_ip_cap(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    parts = callback.data.split("_")
+    order_id, new_val = int(parts[3]), int(parts[4])
+    order = orders.get(str(order_id))
+    email = get_order_client_email(order) if order else None
+    if not order or not email:
+        await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
+        return
+    ok, err = await xui_update_client_fields(email, {"limitIp": new_val})
+    if not ok:
+        await callback.answer(f"❌ {err}", show_alert=True)
+        return
+    update_order(order_id, ip_limit=new_val, admin_ip_limit=new_val, user_ip_limit=new_val, updated_at=now_tehran_iso())
+    await callback.answer(f"✅ سقف IP روی {'نامحدود' if new_val == 0 else new_val} تنظیم شد", show_alert=True)
+    await _render_admin_order_net_panel(callback, order_id, lang)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ord_ipclear_\d+$"))
+@admin_only
+async def admin_order_ip_clear(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id = int(callback.data.split("_")[-1])
+    order = orders.get(str(order_id))
+    email = get_order_client_email(order) if order else None
+    if not email:
+        await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+        return
+    ok = await xui_clear_client_ips(email)
+    await callback.answer("✅ IPهای متصل پاک شدند" if ok else "❌ خطا در پاک‌سازی IP", show_alert=True)
+    await _render_admin_order_net_panel(callback, order_id, lang)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ord_hwidcap_\d+_\d+$"))
+@admin_only
+async def admin_order_set_hwid_cap(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    parts = callback.data.split("_")
+    order_id, new_val = int(parts[3]), int(parts[4])
+    order = orders.get(str(order_id))
+    email = get_order_client_email(order) if order else None
+    if not order or not email:
+        await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
+        return
+    ok, err = await xui_update_client_fields(email, {"limitHwid": new_val})
+    if not ok:
+        await callback.answer(f"❌ {err}", show_alert=True)
+        return
+    update_order(order_id, admin_hwid_limit=new_val, updated_at=now_tehran_iso())
+    await callback.answer(f"✅ سقف HWID روی {new_val} تنظیم شد", show_alert=True)
+    await _render_admin_order_net_panel(callback, order_id, lang)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ord_hwidd_\d+_.+$"))
+@admin_only
+async def admin_order_hwid_delete(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    raw = callback.data[len("admin_ord_hwidd_"):]
+    oid_s, hwid_id = raw.split("_", 1)
+    order_id = int(oid_s)
+    order = orders.get(str(order_id))
+    email = get_order_client_email(order) if order else None
+    if not email:
+        await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+        return
+    ok = await xui_delete_client_hwid(email, hwid_id)
+    await callback.answer("✅ HWID حذف شد" if ok else "❌ خطا در حذف HWID", show_alert=True)
+    await _render_admin_order_net_panel(callback, order_id, lang)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ord_hwidclr_\d+$"))
+@admin_only
+async def admin_order_hwid_clear(callback: CallbackQuery):
+    lang = get_user(callback.from_user.id).get("lang", "fa")
+    order_id = int(callback.data.split("_")[-1])
+    order = orders.get(str(order_id))
+    email = get_order_client_email(order) if order else None
+    if not email:
+        await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
+        return
+    ok = await xui_clear_client_hwids(email)
+    await callback.answer("✅ همه HWIDها پاک شدند" if ok else "❌ خطا در پاک‌سازی HWIDها", show_alert=True)
+    await _render_admin_order_net_panel(callback, order_id, lang)
+
+
+# ─── ویزارد تمدید / ویرایش دلخواه سفارش توسط ادمین (سنایی و وایرگارد) ───
+
+async def _fetch_order_live_summary(order: dict, lang: str) -> Dict[str, Any]:
+    """Fetch current live panel snapshot for admin custom extend wizard."""
+    from services.wg_panel_service import is_wg_panel_order, wg_fetch_order_models
+    if is_wg_panel_order(order):
+        wg_client, wg_traffic, _ = await wg_fetch_order_models(order)
+        if not wg_client:
+            return {"ok": False, "is_wg": True, "error": "پیر در پنل وایرگارد پیدا نشد"}
+        tot_b = int(wg_client.get("totalGB") or 0)
+        used_b = int((wg_traffic or {}).get("total") or 0)
+        rem_mins = int(wg_client.get("wg_remaining_minutes") or 0)
+        return {
+            "ok": True,
+            "is_wg": True,
+            "total_gb": tot_b / (1024 ** 3),
+            "used_gb": used_b / (1024 ** 3),
+            "is_unlimited": False,
+            "expiry_ms": int(wg_client.get("expiryTime") or 0),
+            "remaining_days": round(rem_mins / 1440.0, 1),
+            "limit_ip": 0,
+            "enable": bool(wg_client.get("enable", True)),
+        }
+
+    email = get_order_client_email(order)
+    if not email or not is_senai_panel_enabled():
+        return {"ok": False, "is_wg": False, "error": "پنل سنایی متصل نیست یا ایمیل نامعتبر است"}
+    client_info = await xui_get_client_info(email)
+    if not client_info:
+        return {"ok": False, "is_wg": False, "error": "کلاینت در پنل پیدا نشد"}
+    traffic = await xui_get_client_traffic(email)
+    tot_b = int(client_info.get("totalGB") or 0)
+    up_b = int((traffic or {}).get("up") or 0)
+    down_b = int((traffic or {}).get("down") or 0)
+    return {
+        "ok": True,
+        "is_wg": False,
+        "email": email,
+        "client": client_info,
+        "total_gb": tot_b / (1024 ** 3) if tot_b > 0 else 0.0,
+        "used_gb": (up_b + down_b) / (1024 ** 3),
+        "is_unlimited": (tot_b == 0),
+        "expiry_ms": int(client_info.get("expiryTime") or 0),
+        "limit_ip": int(client_info.get("limitIp") or 0),
+        "enable": bool(client_info.get("enable", True)),
+    }
+
+
+def _build_admin_ext_prompt(order_id: int, draft: dict, live: dict, lang: str) -> Tuple[str, InlineKeyboardMarkup]:
+    """Build step prompt card for admin custom extend/edit."""
+    is_wg = bool(live.get("is_wg"))
+    mode = draft.get("mode", "add")
+    mode_label = (
+        ("➕ افزودن به سرویس فعلی (تجمعی)" if mode == "add" else "🔄 جایگزینی از صفر (تنظیم جدید)")
+        if lang == "fa"
+        else ("➕ Add to Current (Cumulative)" if mode == "add" else "🔄 Replace From Scratch")
+    )
+    cur_vol_str = "♾️ نامحدود" if live.get("is_unlimited") else f"{live.get('total_gb', 0):.1f} GB"
+    cur_used_str = f"{live.get('used_gb', 0):.2f} GB"
+    exp_ms = int(live.get("expiry_ms") or 0)
+    cur_exp_str = format_jalali_datetime(exp_ms, lang=lang) if exp_ms > 0 else ("نامحدود" if lang == "fa" else "Unlimited")
+    cur_ip = int(live.get("limit_ip") or 0)
+    step = draft.get("step", "input")
+
+    if lang == "fa":
+        step_hint = (
+            "📝 <b>تعداد روز تمدید</b> را وارد کنید (مثلاً <code>30</code>):"
+            if step == "days"
+            else (
+                "📝 <b>تعداد IP مجاز جدید</b> را بفرستید (<code>0</code> = نامحدود):"
+                if step == "ip"
+                else (
+                    "📝 مقدار <b>حجم (GB)</b> و <b>زمان (روز)</b> دلخواه خود را بفرستید:\n"
+                    "• <b>یکجا:</b> <code>50 30</code> (۵۰ گیگ / ۳۰ روز)"
+                    + ("" if is_wg else " یا <code>0 30</code> (نامحدود / ۳۰ روز) یا <code>0 30 4</code> (همراه ۴ کاربره)")
+                    + "\n• <b>گام‌به‌گام:</b> ابتدا فقط حجم را بفرستید، سپس تعداد روز را وارد کنید."
+                    + ("\n<i>(در وایرگارد حجم باید بین ۰.۱ تا ۱۰۲۴ گیگ باشد.)</i>" if is_wg else "\n<i>(عدد 0 برای حجم به معنی نامحدود است.)</i>")
+                )
+            )
+        )
+        vol_entered = ""
+        if draft.get("volume") is not None and step == "days":
+            v_disp = "♾️ نامحدود" if draft["volume"] == 0 else f"{draft['volume']:g} GB"
+            vol_entered = f"\n✅ <b>حجم انتخابی:</b> {v_disp}"
+        text = (
+            f"🔄 <b>تمدید / ویرایش دلخواه سفارش #{order_id}</b>\n\n"
+            f"⚙️ <b>حالت فعلی:</b> {mode_label}\n"
+            f"📦 <b>حجم فعلی پنل:</b> {cur_vol_str} (مصرف: {cur_used_str})\n"
+            f"⏳ <b>انقضای فعلی:</b> {cur_exp_str}\n"
+            + ("" if is_wg else f"👤 <b>IP Limit فعلی:</b> {'♾️ نامحدود' if cur_ip == 0 else cur_ip}\n")
+            + f"{vol_entered}\n\n{step_hint}"
+        )
+    else:
+        step_hint = (
+            "📝 Enter <b>days</b> to add/set (e.g. <code>30</code>):"
+            if step == "days"
+            else (
+                "📝 Enter new <b>IP limit</b> (<code>0</code> = unlimited):"
+                if step == "ip"
+                else (
+                    "📝 Send custom <b>volume (GB)</b> and <b>days</b>:\n"
+                    "• <b>One-line:</b> <code>50 30</code>"
+                    + ("" if is_wg else " or <code>0 30</code> (unlimited) or <code>0 30 4</code> (with IP cap)")
+                    + "\n• <b>Step-by-step:</b> send volume first, then days."
+                )
+            )
+        )
+        text = (
+            f"🔄 <b>Custom Extend / Edit · Order #{order_id}</b>\n\n"
+            f"⚙️ <b>Mode:</b> {mode_label}\n"
+            f"📦 <b>Current Volume:</b> {cur_vol_str} (Used: {cur_used_str})\n"
+            f"⏳ <b>Current Expiry:</b> {cur_exp_str}\n\n{step_hint}"
+        )
+
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=("✅ " if mode == "add" else "") + ("➕ افزودن (تجمعی)" if lang == "fa" else "➕ Add (Cumulative)"),
+                callback_data=f"admin_ext_mode_{order_id}_add",
+                style="primary" if mode == "add" else None,
+            ),
+            InlineKeyboardButton(
+                text=("✅ " if mode == "replace" else "") + ("🔄 جایگزینی از صفر" if lang == "fa" else "🔄 Replace New"),
+                callback_data=f"admin_ext_mode_{order_id}_replace",
+                style="primary" if mode == "replace" else None,
+            ),
+        ],
+    ]
+    if step == "input":
+        presets = [(30, 30), (50, 30), (100, 30), (200, 30)] if is_wg else [(0, 30), (20, 30), (50, 30), (100, 30)]
+        rows.append([
+            InlineKeyboardButton(
+                text=("♾️ 30d" if v == 0 else f"{v}G/{d}d"),
+                callback_data=f"admin_ext_preset_{order_id}_{v}_{d}",
+            )
+            for v, d in presets
+        ])
+    rows.append([InlineKeyboardButton(
+        text="❌ انصراف" if lang == "fa" else "❌ Cancel",
+        callback_data=f"admin_ext_cancel_{order_id}",
+        style="danger",
+    )])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _build_admin_ext_preview(order_id: int, draft: dict, live: dict, lang: str) -> Tuple[str, InlineKeyboardMarkup]:
+    """Build confirmation preview showing exact before/after metrics."""
+    is_wg = bool(live.get("is_wg"))
+    mode = draft.get("mode", "add")
+    vol = float(draft.get("volume") or 0.0)
+    days = int(draft.get("days") or 30)
+    reset_traffic = bool(draft.get("reset_traffic", False))
+    notify_user = bool(draft.get("notify_user", True))
+
+    cur_exp_ms = int(live.get("expiry_ms") or 0)
+    now_dt = datetime.now()
+    if mode == "replace":
+        target_vol = vol
+        target_exp_dt = now_dt + timedelta(days=days)
+    else:
+        if vol == 0 or live.get("is_unlimited"):
+            target_vol = 0.0
+        else:
+            target_vol = float(live.get("total_gb") or 0.0) + vol
+        base_dt = datetime.fromtimestamp(cur_exp_ms / 1000) if cur_exp_ms > 0 else now_dt
+        if base_dt < now_dt:
+            base_dt = now_dt
+        target_exp_dt = base_dt + timedelta(days=days)
+
+    vol_txt = "♾️ نامحدود" if target_vol == 0 else f"{target_vol:g} GB"
+    exp_txt = format_jalali_datetime(target_exp_dt, lang=lang)
+    cur_ip = int(live.get("limit_ip") or 0)
+    new_ip = draft.get("ip_limit")
+    final_ip = cur_ip if new_ip is None else int(new_ip)
+    ip_txt = "♾️ نامحدود" if final_ip == 0 else f"{final_ip} کاربر"
+
+    if lang == "fa":
+        text = (
+            f"📋 <b>پیش‌نمایش تمدید / ویرایش سفارش #{order_id}</b>\n\n"
+            f"⚙️ <b>حالت:</b> {'➕ تمدید تجمعی' if mode == 'add' else '🔄 جایگزینی از صفر'}\n"
+            f"📦 <b>حجم نهایی پنل:</b> {vol_txt}\n"
+            f"⏳ <b>انقضای نهایی:</b> {exp_txt}\n"
+            + ("" if is_wg else f"👤 <b>محدودیت IP:</b> {ip_txt}\n")
+            + f"🔄 <b>ریست مصرف فعلی:</b> {'✅ بله' if reset_traffic else '❌ خیر'}\n"
+            + f"📢 <b>اطلاع به کاربر:</b> {'✅ ارسال پیام' if notify_user else '🔕 اعمال بی‌صدا'}\n\n"
+            f"آیا اعمال شود؟"
+        )
+    else:
+        text = (
+            f"📋 <b>Preview Custom Extend · Order #{order_id}</b>\n\n"
+            f"⚙️ <b>Mode:</b> {'➕ Cumulative' if mode == 'add' else '🔄 Replace'}\n"
+            f"📦 <b>Final Volume:</b> {'♾️ Unlimited' if target_vol == 0 else f'{target_vol:g} GB'}\n"
+            f"⏳ <b>Final Expiry:</b> {exp_txt}\n"
+            + ("" if is_wg else f"👤 <b>IP Limit:</b> {'♾️ Unlimited' if final_ip == 0 else final_ip}\n")
+            + f"🔄 <b>Reset Traffic:</b> {'✅ Yes' if reset_traffic else '❌ No'}\n"
+            + f"📢 <b>Notify User:</b> {'✅ Yes' if notify_user else '🔕 Silent'}\n\n"
+            f"Proceed?"
+        )
+
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=("🔄 ریست مصرف: ✅" if reset_traffic else "🔄 ریست مصرف: ❌") if lang == "fa" else ("🔄 Reset: ✅" if reset_traffic else "🔄 Reset: ❌"),
+                callback_data=f"admin_ext_tog_{order_id}_reset",
+            ),
+            InlineKeyboardButton(
+                text=("📢 پیام کاربر: ✅" if notify_user else "🔕 بی‌صدا") if lang == "fa" else ("📢 Notify: ✅" if notify_user else "🔕 Silent"),
+                callback_data=f"admin_ext_tog_{order_id}_notify",
+            ),
+        ],
+    ]
+    if not is_wg:
+        rows.append([InlineKeyboardButton(
+            text="👤 تغییر سقف IP" if lang == "fa" else "👤 Edit IP Limit",
+            callback_data=f"admin_ext_ip_{order_id}",
+        )])
+    rows.append([
+        InlineKeyboardButton(
+            text="✅ تایید و اعمال روی پنل" if lang == "fa" else "✅ Apply to Panel",
+            callback_data=f"admin_ext_apply_{order_id}",
+            style="success",
+        ),
+        InlineKeyboardButton(
+            text="❌ انصراف" if lang == "fa" else "❌ Cancel",
+            callback_data=f"admin_ext_cancel_{order_id}",
+            style="danger",
+        ),
+    ])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ord_ext_\d+$"))
+@admin_only
+async def admin_order_extend_start(callback: CallbackQuery):
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get("lang", "fa")
+    order_id = int(callback.data.split("_")[-1])
+    order = orders.get(str(order_id))
+    if not order:
+        await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
+        return
+
+    live = await _fetch_order_live_summary(order, lang)
+    if not live.get("ok"):
+        await callback.answer(f"❌ {live.get('error', 'Panel error')}", show_alert=True)
+        return
+
+    draft = {
+        "order_id": order_id,
+        "step": "input",
+        "mode": "add",
+        "volume": None,
+        "days": None,
+        "ip_limit": None,
+        "reset_traffic": False,
+        "notify_user": True,
+    }
+    user_states[admin_id] = {"admin_edit_svc": draft}
+    text, kb = _build_admin_ext_prompt(order_id, draft, live, lang)
+    await safe_edit_or_send_text(callback, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ext_mode_\d+_(add|replace)$"))
+@admin_only
+async def admin_order_extend_mode(callback: CallbackQuery):
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get("lang", "fa")
+    parts = callback.data.split("_")
+    order_id, mode = int(parts[3]), parts[4]
+    order = orders.get(str(order_id))
+    if not order:
+        await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
+        return
+    draft = (user_states.get(admin_id) or {}).get("admin_edit_svc")
+    if not draft or draft.get("order_id") != order_id:
+        draft = {"order_id": order_id, "step": "input", "volume": None, "days": None, "ip_limit": None, "notify_user": True}
+    draft["mode"] = mode
+    draft["reset_traffic"] = (mode == "replace")
+    user_states[admin_id] = {"admin_edit_svc": draft}
+    live = await _fetch_order_live_summary(order, lang)
+    if not live.get("ok"):
+        await callback.answer(f"❌ {live.get('error')}", show_alert=True)
+        return
+    if draft.get("step") == "confirm":
+        text, kb = _build_admin_ext_preview(order_id, draft, live, lang)
+    else:
+        text, kb = _build_admin_ext_prompt(order_id, draft, live, lang)
+    await safe_edit_or_send_text(callback, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ext_preset_\d+_\d+_\d+$"))
+@admin_only
+async def admin_order_extend_preset(callback: CallbackQuery):
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get("lang", "fa")
+    parts = callback.data.split("_")
+    order_id, vol, days = int(parts[3]), float(parts[4]), int(parts[5])
+    order = orders.get(str(order_id))
+    if not order:
+        await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
+        return
+    draft = (user_states.get(admin_id) or {}).get("admin_edit_svc")
+    if not draft or draft.get("order_id") != order_id:
+        draft = {"order_id": order_id, "mode": "add", "ip_limit": None, "reset_traffic": False, "notify_user": True}
+    draft["volume"] = vol
+    draft["days"] = days
+    draft["step"] = "confirm"
+    if vol == 0:
+        draft["reset_traffic"] = True
+    user_states[admin_id] = {"admin_edit_svc": draft}
+    live = await _fetch_order_live_summary(order, lang)
+    if not live.get("ok"):
+        await callback.answer(f"❌ {live.get('error')}", show_alert=True)
+        return
+    text, kb = _build_admin_ext_preview(order_id, draft, live, lang)
+    await safe_edit_or_send_text(callback, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ext_tog_\d+_(reset|notify)$"))
+@admin_only
+async def admin_order_extend_toggle_opt(callback: CallbackQuery):
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get("lang", "fa")
+    parts = callback.data.split("_")
+    order_id, opt = int(parts[3]), parts[4]
+    draft = (user_states.get(admin_id) or {}).get("admin_edit_svc")
+    if not draft or draft.get("order_id") != order_id:
+        await callback.answer(t('i18n_order_process_error', lang), show_alert=True)
+        return
+    if opt == "reset":
+        draft["reset_traffic"] = not bool(draft.get("reset_traffic"))
+    else:
+        draft["notify_user"] = not bool(draft.get("notify_user"))
+    live = await _fetch_order_live_summary(orders[str(order_id)], lang)
+    if not live.get("ok"):
+        await callback.answer(f"❌ {live.get('error')}", show_alert=True)
+        return
+    text, kb = _build_admin_ext_preview(order_id, draft, live, lang)
+    await safe_edit_or_send_text(callback, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ext_ip_\d+$"))
+@admin_only
+async def admin_order_extend_ip_prompt(callback: CallbackQuery):
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get("lang", "fa")
+    order_id = int(callback.data.split("_")[-1])
+    draft = (user_states.get(admin_id) or {}).get("admin_edit_svc")
+    if not draft or draft.get("order_id") != order_id:
+        await callback.answer(t('i18n_order_process_error', lang), show_alert=True)
+        return
+    draft["step"] = "ip"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="♾️ 0", callback_data=f"admin_ext_ipset_{order_id}_0"),
+            InlineKeyboardButton(text="1", callback_data=f"admin_ext_ipset_{order_id}_1"),
+            InlineKeyboardButton(text="2", callback_data=f"admin_ext_ipset_{order_id}_2"),
+            InlineKeyboardButton(text="3", callback_data=f"admin_ext_ipset_{order_id}_3"),
+        ],
+        [
+            InlineKeyboardButton(text="4", callback_data=f"admin_ext_ipset_{order_id}_4"),
+            InlineKeyboardButton(text="5", callback_data=f"admin_ext_ipset_{order_id}_5"),
+            InlineKeyboardButton(text="10", callback_data=f"admin_ext_ipset_{order_id}_10"),
+        ],
+        [InlineKeyboardButton(text="🔙 بازگشت" if lang == "fa" else "🔙 Back", callback_data=f"admin_ext_ipset_{order_id}_keep")],
+    ])
+    msg_txt = (
+        "👤 <b>تنظیم تعداد IP مجاز (سقف ادمین)</b>\n\nیک عدد انتخاب کنید یا عدد دلخواه بفرستید (<code>0</code> = نامحدود):"
+        if lang == "fa"
+        else "👤 <b>Set Concurrent IP Limit</b>\n\nChoose a preset or send an integer (<code>0</code> = unlimited):"
+    )
+    await safe_edit_or_send_text(callback, msg_txt, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ext_ipset_\d+_(\d+|keep)$"))
+@admin_only
+async def admin_order_extend_ip_set(callback: CallbackQuery):
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get("lang", "fa")
+    parts = callback.data.split("_")
+    order_id, raw_val = int(parts[3]), parts[4]
+    draft = (user_states.get(admin_id) or {}).get("admin_edit_svc")
+    if not draft or draft.get("order_id") != order_id:
+        await callback.answer(t('i18n_order_process_error', lang), show_alert=True)
+        return
+    if raw_val != "keep":
+        draft["ip_limit"] = int(raw_val)
+    draft["step"] = "confirm"
+    live = await _fetch_order_live_summary(orders[str(order_id)], lang)
+    if not live.get("ok"):
+        await callback.answer(f"❌ {live.get('error')}", show_alert=True)
+        return
+    text, kb = _build_admin_ext_preview(order_id, draft, live, lang)
+    await safe_edit_or_send_text(callback, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ext_cancel_\d+$"))
+@admin_only
+async def admin_order_extend_cancel(callback: CallbackQuery):
+    admin_id = callback.from_user.id
+    order_id = int(callback.data.split("_")[-1])
+    if admin_id in user_states:
+        user_states[admin_id].pop("admin_edit_svc", None)
+    await callback.answer("❌ لغو شد", show_alert=False)
+    await _rerender_view_order(callback, order_id)
+
+
+@router.message(IsAdmin(), lambda m: bool(user_states.get(m.from_user.id, {}).get("admin_edit_svc")))
+async def admin_order_extend_text_input(message: Message):
+    """پردازش ورود متنی حجم/روز/IP توسط ادمین در ویزارد تمدید دلخواه."""
+    admin_id = message.from_user.id
+    lang = get_user(admin_id).get("lang", "fa")
+    state = user_states.get(admin_id, {})
+    draft = state.get("admin_edit_svc")
+    if not draft:
+        return
+    order_id = int(draft["order_id"])
+    order = orders.get(str(order_id))
+    if not order:
+        user_states.pop(admin_id, None)
+        await message.reply(t('i18n_order_not_found', lang))
+        return
+
+    raw_text = normalize_text(message.text or "")
+    if raw_text == "/cancel":
+        state.pop("admin_edit_svc", None)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=t('back_to_order_756d7fac90', lang), callback_data=f"view_order_{order_id}")
+        ]])
+        await message.reply(t('cancelled_68c51319f6', lang), reply_markup=kb)
+        return
+
+    from services.wg_panel_service import is_wg_panel_order
+    is_wg = is_wg_panel_order(order)
+    tokens = [tok for tok in raw_text.replace(",", " ").replace("/", " ").split() if tok]
+    step = draft.get("step", "input")
+
+    if step == "ip":
+        try:
+            ip_val = int(tokens[0])
+            if ip_val < 0:
+                raise ValueError
+        except Exception:
+            await message.reply("❌ لطفاً یک عدد صحیح `>= 0` برای محدودیت IP وارد کنید:" if lang == "fa" else "❌ Enter integer >= 0:")
+            return
+        draft["ip_limit"] = ip_val
+        draft["step"] = "confirm"
+    elif step == "days":
+        try:
+            days_val = int(tokens[0])
+            if days_val <= 0 or days_val > 3650:
+                raise ValueError
+        except Exception:
+            await message.reply("❌ تعداد روز باید عدد صحیح بین ۱ تا ۳۶۵۰ باشد:" if lang == "fa" else "❌ Days must be between 1 and 3650:")
+            return
+        draft["days"] = days_val
+        draft["step"] = "confirm"
+    else:
+        if len(tokens) == 1:
+            try:
+                vol_val = float(tokens[0])
+                if vol_val < 0 or (is_wg and (vol_val <= 0 or vol_val > 1024)):
+                    raise ValueError
+            except Exception:
+                err_txt = (
+                    "❌ حجم در وایرگارد باید بین ۰.۱ تا ۱۰۲۴ گیگ باشد:"
+                    if is_wg
+                    else "❌ لطفاً حجم معتبر (`0` برای نامحدود یا عدد مثبت گیگابایت) وارد کنید:"
+                )
+                await message.reply(err_txt)
+                return
+            draft["volume"] = vol_val
+            if vol_val == 0:
+                draft["reset_traffic"] = True
+            draft["step"] = "days"
+            live = await _fetch_order_live_summary(order, lang)
+            if not live.get("ok"):
+                await message.reply(f"❌ {live.get('error')}")
+                return
+            text, kb = _build_admin_ext_prompt(order_id, draft, live, lang)
+            await message.reply(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            return
+        elif len(tokens) in (2, 3):
+            try:
+                vol_val = float(tokens[0])
+                days_val = int(tokens[1])
+                ip_val = int(tokens[2]) if len(tokens) == 3 else None
+                if vol_val < 0 or days_val <= 0 or days_val > 3650:
+                    raise ValueError
+                if is_wg and (vol_val <= 0 or vol_val > 1024):
+                    raise ValueError
+                if ip_val is not None and ip_val < 0:
+                    raise ValueError
+            except Exception:
+                await message.reply(
+                    "❌ فرمت نامعتبر! مثال صحیح: `50 30` (حجم و روز)" + ("" if is_wg else " یا `0 30` یا `0 30 4`")
+                    if lang == "fa"
+                    else "❌ Invalid input! Example: `50 30`",
+                )
+                return
+            draft["volume"] = vol_val
+            draft["days"] = days_val
+            if ip_val is not None and not is_wg:
+                draft["ip_limit"] = ip_val
+            if vol_val == 0:
+                draft["reset_traffic"] = True
+            draft["step"] = "confirm"
+        else:
+            await message.reply("❌ لطفاً فقط حجم و روز را ارسال کنید (مثال: `50 30`)" if lang == "fa" else "❌ Send volume and days (e.g. `50 30`).")
+            return
+
+    live = await _fetch_order_live_summary(order, lang)
+    if not live.get("ok"):
+        await message.reply(f"❌ {live.get('error')}")
+        return
+    text, kb = _build_admin_ext_preview(order_id, draft, live, lang)
+    await message.reply(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+@router.callback_query(F.data.regexp(r"^admin_ext_apply_\d+$"))
+@admin_only
+async def admin_order_extend_apply(callback: CallbackQuery):
+    """اعمال نهایی تمدید/ویرایش دلخواه روی پنل سنایی یا وایرگارد."""
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get("lang", "fa")
+    order_id = int(callback.data.split("_")[-1])
+    order = orders.get(str(order_id))
+    draft = (user_states.get(admin_id) or {}).get("admin_edit_svc")
+    if not order or not draft or draft.get("order_id") != order_id:
+        await callback.answer(t('i18n_order_process_error', lang), show_alert=True)
+        return
+
+    mode = draft.get("mode", "add")
+    vol_gb = float(draft.get("volume") or 0.0)
+    days = int(draft.get("days") or 30)
+    new_ip_opt = draft.get("ip_limit")
+    reset_traffic = bool(draft.get("reset_traffic", False))
+    notify_user = bool(draft.get("notify_user", True))
+
+    from services.wg_panel_service import is_wg_panel_order, wg_extend_order_peer
+
+    if is_wg_panel_order(order):
+        ok_wg, err_wg = await wg_extend_order_peer(
+            order_id,
+            vol_gb,
+            days,
+            is_same_category=(mode == "add"),
+            reset_on_category_change=(mode == "replace" or reset_traffic),
+        )
+        if not ok_wg:
+            await callback.answer(f"❌ {err_wg or 'WG update failed'}", show_alert=True)
+            return
+        update_order(order_id, is_active_in_panel=True, status="approved", updated_at=now_tehran_iso())
+        final_vol_disp = float(orders[str(order_id)].get("volume", vol_gb))
+        final_days_disp = int(orders[str(order_id)].get("days", days))
+    else:
+        email = get_order_client_email(order)
+        if not email or not is_senai_panel_enabled():
+            await callback.answer(t('i18n_admin_panel_disconnected', lang), show_alert=True)
+            return
+        client_info = await xui_get_client_info(email)
+        if not client_info:
+            await callback.answer("❌ کلاینت در پنل پیدا نشد", show_alert=True)
+            return
+
+        cur_tot_bytes = int(client_info.get("totalGB") or 0)
+        cur_tot_gb = cur_tot_bytes / (1024 ** 3)
+        cur_exp_ms = int(client_info.get("expiryTime") or 0)
+        cur_ip = int(client_info.get("limitIp") or 0)
+        now_dt = datetime.now()
+
+        if mode == "replace":
+            final_vol = vol_gb
+            final_exp_dt = now_dt + timedelta(days=days)
+            final_days_disp = days
+        else:
+            if vol_gb == 0 or cur_tot_bytes == 0:
+                final_vol = 0.0
+            else:
+                final_vol = cur_tot_gb + vol_gb
+            base_dt = datetime.fromtimestamp(cur_exp_ms / 1000) if cur_exp_ms > 0 else now_dt
+            if base_dt < now_dt:
+                base_dt = now_dt
+            final_exp_dt = base_dt + timedelta(days=days)
+            final_days_disp = int(order.get("days") or 0) + days
+
+        final_vol_bytes = 0 if final_vol == 0 else int(round(final_vol * (1024 ** 3)))
+        final_exp_ms = int(final_exp_dt.timestamp() * 1000)
+        final_ip = cur_ip if new_ip_opt is None else int(new_ip_opt)
+
+        ok_upd, err_upd = await xui_update_client_fields(
+            email,
+            {
+                "totalGB": final_vol_bytes,
+                "expiryTime": final_exp_ms,
+                "limitIp": final_ip,
+                "enable": True,
+            },
+        )
+        if not ok_upd:
+            await callback.answer(f"❌ {err_upd}", show_alert=True)
+            return
+
+        if reset_traffic:
+            await xui_reset_client_traffic(email, normalize_inbound_ids(order.get("inbound_id")))
+
+        order_updates: Dict[str, Any] = {
+            "volume": round(final_vol, 2) if final_vol > 0 else 0,
+            "days": final_days_disp,
+            "status": "approved",
+            "is_active_in_panel": True,
+            "renewal_count": int(order.get("renewal_count") or 0) + 1,
+            "last_renewed": now_tehran().isoformat(),
+            "expiry_date": (now_tehran() + timedelta(days=final_days_disp)).isoformat(),
+            "updated_at": now_tehran_iso(),
+        }
+        if new_ip_opt is not None:
+            order_updates["ip_limit"] = final_ip
+            order_updates["admin_ip_limit"] = final_ip
+            order_updates["user_ip_limit"] = final_ip
+        update_order(order_id, **order_updates)
+        final_vol_disp = order_updates["volume"]
+
+    CONFIG_LINKS_CACHE.pop(order_id, None)
+    try:
+        import main as _main_mod
+        alert_sys = getattr(_main_mod, "alert_system", None)
+        if alert_sys is not None:
+            alert_sys.clear_cache(order_id)
+    except Exception:
+        pass
+
+    user_states.get(admin_id, {}).pop("admin_edit_svc", None)
+
+    target_uid = order.get("user_id")
+    if notify_user and target_uid:
+        u_lang = get_user(target_uid).get("lang", "fa")
+        vol_label_u = ("♾️ نامحدود" if u_lang == "fa" else "♾️ Unlimited") if final_vol_disp == 0 else f"{final_vol_disp:g} GB"
+        user_msg = (
+            f"🎁 <b>سرویس #{order_id} توسط پشتیبانی به‌روزرسانی شد!</b>\n\n"
+            f"📦 <b>حجم کل:</b> {vol_label_u}\n"
+            f"⏳ <b>مدت جدید افزوده‌شده/تنظیمی:</b> {days} روز\n\n"
+            f"برای مشاهده جزئیات روی دکمه زیر بزنید 👇"
+            if u_lang == "fa"
+            else
+            f"🎁 <b>Service #{order_id} Updated by Admin!</b>\n\n"
+            f"📦 <b>Volume:</b> {vol_label_u}\n"
+            f"⏳ <b>Added/Set Duration:</b> {days} day(s)\n\n"
+            f"Tap below to view your updated config 👇"
+        )
+        try:
+            await bot.send_message(
+                target_uid,
+                user_msg,
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="📱 مشاهده سرویس" if u_lang == "fa" else "📱 View Service",
+                        callback_data=f"view_config_{order_id}",
+                        style="primary",
+                    )
+                ]]),
+            )
+        except Exception as notify_err:
+            logger.warning(f"Failed notifying user {target_uid} about admin extend #{order_id}: {notify_err}")
+
+    CustomLogger.log_event("ADMIN_CUSTOM_EXTEND", f"Order #{order_id} mode={mode} vol={vol_gb} days={days}", admin_id)
+    await callback.answer("✅ تغییرات روی پنل و سفارش با موفقیت اعمال شد!" if lang == "fa" else "✅ Applied successfully!", show_alert=True)
+    await _rerender_view_order(callback, order_id)
 
 

@@ -1468,6 +1468,10 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
                         'parent_order_id': order.get('parent_order_id'),
                         'is_extend': order.get('is_extend', False),
                         'ip_limit': order.get('ip_limit', 0),
+                        'admin_ip_limit': order.get('admin_ip_limit'),
+                        'user_ip_limit': order.get('user_ip_limit'),
+                        'admin_hwid_limit': order.get('admin_hwid_limit'),
+                        'reset_usage': order.get('reset_usage'),
                     }
                     existing_emails.add(email)
         
@@ -1549,6 +1553,11 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
             preserved_ip_limit = ip_limit
             preserved_payment_label = ''
 
+            preserved_admin_ip_limit = None
+            preserved_user_ip_limit = None
+            preserved_admin_hwid_limit = None
+            preserved_reset_usage = None
+
             if old_info:
                 preserved_category_id = old_info.get('category_id')
                 preserved_category_name = old_info.get('category_name')
@@ -1558,6 +1567,26 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
                 preserved_is_extend = old_info.get('is_extend', False)
                 preserved_ip_limit = old_info.get('ip_limit', ip_limit)
                 preserved_payment_label = old_info.get('payment_label', '')
+                preserved_admin_ip_limit = old_info.get('admin_ip_limit')
+                preserved_user_ip_limit = old_info.get('user_ip_limit')
+                preserved_admin_hwid_limit = old_info.get('admin_hwid_limit')
+                preserved_reset_usage = old_info.get('reset_usage')
+
+            if preserved_category_id is None and inbound_ids:
+                try:
+                    from services.panel_api import match_order_category_by_inbounds
+                    auto_cat = match_order_category_by_inbounds(
+                        {'volume': volume_gb, 'package_id': preserved_package_id, 'inbound_id': inbound_ids},
+                        inbound_ids,
+                        allow_volume_disambiguation=True,
+                    )
+                    if auto_cat.get('status') == 'matched_unique' and auto_cat.get('matched_category'):
+                        mcat = auto_cat['matched_category']
+                        preserved_category_id = mcat.get('id')
+                        preserved_category_name = mcat.get('name') or ''
+                        preserved_category_name_en = mcat.get('name_en') or preserved_category_name
+                except Exception as cat_err:
+                    logger.debug(f"Auto category match skipped for {email}: {cat_err}")
 
             orders[str(order_id)] = {
                 'order_id': order_id,
@@ -1586,6 +1615,10 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
                 'updated_at': now_tehran_iso(),
                 'notes': notes,
                 'ip_limit': preserved_ip_limit,
+                **({'admin_ip_limit': preserved_admin_ip_limit} if preserved_admin_ip_limit is not None else {}),
+                **({'user_ip_limit': preserved_user_ip_limit} if preserved_user_ip_limit is not None else {}),
+                **({'admin_hwid_limit': preserved_admin_hwid_limit} if preserved_admin_hwid_limit is not None else {}),
+                **({'reset_usage': preserved_reset_usage} if preserved_reset_usage is not None else {}),
                 'is_active_in_panel': is_active,
                 'is_test': is_test,
                 'volume_unit': 'GB',
@@ -1808,6 +1841,10 @@ async def sync_user_configs(user_id: int) -> dict:
             'parent_order_id': order.get('parent_order_id'),
             'is_extend': order.get('is_extend', False),
             'ip_limit': order.get('ip_limit', 0),
+            'admin_ip_limit': order.get('admin_ip_limit'),
+            'user_ip_limit': order.get('user_ip_limit'),
+            'admin_hwid_limit': order.get('admin_hwid_limit'),
+            'reset_usage': order.get('reset_usage'),
         }
 
     # ─── 7. آپدیت / ساخت سفارش ───
@@ -1857,6 +1894,26 @@ async def sync_user_configs(user_id: int) -> dict:
             stats['new'] += 1
             logger.info(f"🆕 [sync_user_configs] New order #{order_id} for user {user_id} - {email}")
 
+        u_cat_id = old_info.get('category_id') if old_info else None
+        u_cat_name = old_info.get('category_name') if old_info else None
+        u_cat_name_en = old_info.get('category_name_en') if old_info else None
+        u_pkg_id = old_info.get('package_id') if old_info else None
+        if u_cat_id is None and inbound_ids:
+            try:
+                from services.panel_api import match_order_category_by_inbounds
+                auto_cat = match_order_category_by_inbounds(
+                    {'volume': volume_gb, 'package_id': u_pkg_id, 'inbound_id': inbound_ids},
+                    inbound_ids,
+                    allow_volume_disambiguation=True,
+                )
+                if auto_cat.get('status') == 'matched_unique' and auto_cat.get('matched_category'):
+                    mcat = auto_cat['matched_category']
+                    u_cat_id = mcat.get('id')
+                    u_cat_name = mcat.get('name') or ''
+                    u_cat_name_en = mcat.get('name_en') or u_cat_name
+            except Exception as cat_err:
+                logger.debug(f"Auto category match skipped for user sync {email}: {cat_err}")
+
         orders[str(order_id)] = {
             'order_id': order_id,
             'user_id': user_id,
@@ -1887,13 +1944,17 @@ async def sync_user_configs(user_id: int) -> dict:
             'updated_at': now_tehran_iso(),
             'notes': notes,
             'ip_limit': old_info.get('ip_limit', ip_limit) if old_info else ip_limit,
+            **({'admin_ip_limit': old_info['admin_ip_limit']} if old_info and old_info.get('admin_ip_limit') is not None else {}),
+            **({'user_ip_limit': old_info['user_ip_limit']} if old_info and old_info.get('user_ip_limit') is not None else {}),
+            **({'admin_hwid_limit': old_info['admin_hwid_limit']} if old_info and old_info.get('admin_hwid_limit') is not None else {}),
+            **({'reset_usage': old_info['reset_usage']} if old_info and old_info.get('reset_usage') is not None else {}),
             'is_active_in_panel': is_active,
             'is_test': is_test,
             'volume_unit': 'GB',
-            'category_id': old_info.get('category_id') if old_info else None,
-            'category_name': old_info.get('category_name') if old_info else None,
-            'category_name_en': old_info.get('category_name_en') if old_info else None,
-            'package_id': old_info.get('package_id') if old_info else None,
+            'category_id': u_cat_id,
+            'category_name': u_cat_name,
+            'category_name_en': u_cat_name_en,
+            'package_id': u_pkg_id,
             'parent_order_id': old_info.get('parent_order_id') if old_info else None,
             'is_extend': old_info.get('is_extend', False) if old_info else False,
         }

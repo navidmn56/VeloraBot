@@ -1,8 +1,23 @@
 from strings import t
 import re
 import unicodedata
-from datetime import datetime
-from typing import Any, Callable, Optional, Union
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+from typing import Any, Callable, Dict, Optional, Tuple, Union
+
+
+PERSIAN_MONTHS_FA = (
+    "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+    "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند",
+)
+GREGORIAN_MONTHS_EN = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+try:
+    TEHRAN_TZ = ZoneInfo("Asia/Tehran")
+except Exception:
+    TEHRAN_TZ = None
 
 
 _DIGIT_MAP = str.maketrans({
@@ -105,11 +120,167 @@ def progress_bar(percent: float, length: int = 10) -> str:
     return "█" * filled + "░" * empty
 
 
+def gregorian_to_jalali(gy: int, gm: int, gd: int) -> Tuple[int, int, int]:
+    """Convert Gregorian date to Jalali (Persian) calendar coordinates."""
+    g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    if gy > 1600:
+        jy = 979
+        gy -= 1600
+    else:
+        jy = 0
+        gy -= 621
+    gy2 = gy if gm > 2 else gy - 1
+    days = (365 * gy) + ((gy2 + 3) // 4) - ((gy2 + 99) // 100) + ((gy2 + 399) // 400) - 80 + gd + g_d_m[gm - 1]
+    jy += 33 * (days // 12053)
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm = 1 + (days // 31)
+        jd = 1 + (days % 31)
+    else:
+        jm = 7 + ((days - 186) // 30)
+        jd = 1 + ((days - 186) % 30)
+    return jy, jm, jd
+
+
+def parse_tehran_datetime(value: Any) -> Optional[datetime]:
+    """Parse ISO string, YYYY-MM-DD HH:MM:SS, or epoch seconds/ms into Tehran datetime."""
+    if value is None or value == "":
+        return None
+    dt: Optional[datetime] = None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        ts = float(value)
+        if ts <= 0:
+            return None
+        if ts > 10_000_000_000:
+            ts /= 1000.0
+        try:
+            dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        except Exception:
+            return None
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        if text.replace(".", "", 1).isdigit():
+            try:
+                return parse_tehran_datetime(float(text))
+            except ValueError:
+                pass
+        iso_candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+        try:
+            dt = datetime.fromisoformat(iso_candidate)
+        except ValueError:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d"):
+                try:
+                    dt = datetime.strptime(text, fmt)
+                    break
+                except ValueError:
+                    continue
+    if dt is None:
+        return None
+    if TEHRAN_TZ is not None:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=TEHRAN_TZ)
+        return dt.astimezone(TEHRAN_TZ)
+    return dt
+
+
+def format_jalali_datetime(
+    value: Any,
+    lang: str = "fa",
+    *,
+    include_time: bool = True,
+    persian_digits: bool = True,
+) -> str:
+    """Format timestamp/ISO datetime into Persian Jalali (e.g. '۲ آذر ۱۴۰۵ ساعت ۲۱:۴۵')."""
+    dt = parse_tehran_datetime(value)
+    if dt is None:
+        fallback = str(value or "").strip()
+        return fallback or ("نامشخص" if lang == "fa" else "Unknown")
+
+    if lang == "fa":
+        jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
+        month_name = PERSIAN_MONTHS_FA[jm - 1]
+        base = f"{jd} {month_name} {jy}"
+        if include_time:
+            base += f" ساعت {dt.hour:02d}:{dt.minute:02d}"
+        return to_persian_digits(base) if persian_digits else base
+
+    month_en = GREGORIAN_MONTHS_EN[dt.month - 1]
+    base = f"{dt.day:02d} {month_en} {dt.year}"
+    if include_time:
+        base += f", {dt.hour:02d}:{dt.minute:02d}"
+    return base
+
+
+def format_online_status_line(
+    online_status: Optional[Dict[str, Any]],
+    lang: str = "fa",
+) -> str:
+    """Build inline connection status line only when online now or lastOnline > 0."""
+    if not isinstance(online_status, dict):
+        return ""
+
+    if online_status.get("is_online"):
+        if lang == "fa":
+            return "\n🟢 وضعیت: آنلاین"
+        return "\n🟢 Status: Online"
+
+    last_ms = 0
+    try:
+        last_ms = int(online_status.get("last_online_ms") or 0)
+    except (TypeError, ValueError):
+        last_ms = 0
+    if last_ms <= 0:
+        return ""
+
+    dt = parse_tehran_datetime(last_ms)
+    if dt is None:
+        return ""
+
+    now_ref = datetime.now(TEHRAN_TZ) if TEHRAN_TZ is not None else datetime.now()
+    elapsed_sec = max(0, int((now_ref - dt).total_seconds()))
+
+    if lang == "fa":
+        if elapsed_sec < 90:
+            when_str = "چند لحظه پیش"
+        elif elapsed_sec < 3600:
+            mins = max(1, elapsed_sec // 60)
+            when_str = f"{to_persian_digits(mins)} دقیقه پیش"
+        elif elapsed_sec < 86400:
+            hours = max(1, elapsed_sec // 3600)
+            when_str = f"{to_persian_digits(hours)} ساعت پیش"
+        else:
+            jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
+            when_str = to_persian_digits(
+                f"{jd} {PERSIAN_MONTHS_FA[jm - 1]} ساعت {dt.hour:02d}:{dt.minute:02d}"
+            )
+        return f"\n🕒 آخرین اتصال: {when_str}"
+
+    if elapsed_sec < 90:
+        when_en = "Just now"
+    elif elapsed_sec < 3600:
+        when_en = f"{max(1, elapsed_sec // 60)}m ago"
+    elif elapsed_sec < 86400:
+        when_en = f"{max(1, elapsed_sec // 3600)}h ago"
+    else:
+        when_en = f"{dt.day:02d} {GREGORIAN_MONTHS_EN[dt.month - 1]} {dt.hour:02d}:{dt.minute:02d}"
+    return f"\n🕒 Last online: {when_en}"
+
+
 def format_traffic_info(
     client: dict,
     traffic: dict = None,
     lang: str = "fa",
     premium_emoji_fn: Callable[[str, str], str] = None,
+    online_status: Optional[Dict[str, Any]] = None,
 ) -> str:
     if not client:
         return ""
@@ -156,8 +327,10 @@ def format_traffic_info(
         except Exception:
             pass
 
+    online_line = format_online_status_line(online_status, lang=lang)
+
     if total_bytes == 0:
-        return t('expiry_cfd17e0b09', lang, fa_parts=lambda: (f'{time_emoji}', f'{time_left_text}'), en_parts=lambda: (f'{time_emoji}', f'{time_left_text}'))
+        return t('expiry_cfd17e0b09', lang, fa_parts=lambda: (f'{time_emoji}', f'{time_left_text}'), en_parts=lambda: (f'{time_emoji}', f'{time_left_text}')) + online_line
 
     total_gb = total_bytes / (1024 ** 3)
     up = traffic.get("up", 0) / (1024 ** 3) if traffic else 0
@@ -185,4 +358,4 @@ def format_traffic_info(
         lang,
         fa_format_args=lambda: ((stats_emoji, bar, percent_str, download_emoji, used_str, total_str, time_emoji, time_left_text), {}),
         en_format_args=lambda: ((stats_emoji, bar, percent_str, download_emoji, used_str, total_str, time_emoji, time_left_text), {}),
-    )
+    ) + online_line
