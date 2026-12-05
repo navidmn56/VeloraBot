@@ -1144,6 +1144,64 @@ def clean_comment_text(comment: str) -> str:
     
     return comment
 
+
+_EMAIL_TEST_RE = re.compile(r'^t(\d+)_\d+')
+_EMAIL_TEST_LEGACY_RE = re.compile(r'^test_(\d+)(?:_|$)')
+_EMAIL_USER_RE = re.compile(r'^user(\d+)(?:_|$)')
+_EMAIL_U_RE = re.compile(r'^u(\d+)_\d+')
+
+
+def _extract_inbound_clients(inbound: Any) -> list:
+    """Safely extract the client list from a 3X-UI inbound (dict or JSON string settings)."""
+    if not isinstance(inbound, dict):
+        return []
+    settings = inbound.get('settings', {})
+    if isinstance(settings, str):
+        try:
+            settings = json.loads(settings)
+        except Exception:
+            return []
+    if not isinstance(settings, dict):
+        return []
+    clients = settings.get('clients', [])
+    return clients if isinstance(clients, list) else []
+
+
+def _extract_email_owner_hint(email: str) -> Tuple[Optional[int], str]:
+    """Extract (user_id, order_type) solely from bot-generated email prefixes."""
+    lower_email = str(email or '').strip().lower()
+    if not lower_email:
+        return None, 'purchase'
+
+    m = _EMAIL_TEST_LEGACY_RE.match(lower_email)
+    if m:
+        return int(m.group(1)), 'test'
+
+    m = _EMAIL_TEST_RE.match(lower_email)
+    if m:
+        return int(m.group(1)), 'test'
+
+    m = _EMAIL_USER_RE.match(lower_email)
+    if m:
+        return int(m.group(1)), 'purchase'
+
+    m = _EMAIL_U_RE.match(lower_email)
+    if m:
+        return int(m.group(1)), 'purchase'
+
+    return None, 'purchase'
+
+
+def _is_test_panel_email(email: str, order_type: str = 'purchase') -> bool:
+    """Return True only when order_type is 'test' or email uses a bot test prefix."""
+    lower_email = str(email or '').strip().lower()
+    return bool(
+        order_type == 'test'
+        or lower_email.startswith('test_')
+        or _EMAIL_TEST_RE.match(lower_email)
+    )
+
+
 def extract_user_info_from_comment(comment: str):
     """
     استخراج ID و نام کاربر از کامنت
@@ -1151,70 +1209,417 @@ def extract_user_info_from_comment(comment: str):
     """
     if not comment:
         return None, None, False, 'purchase'
-    
-    # پاکسازی کامنت
+
+    # پاکسازی تگ‌های HTML و نرمال‌سازی بدون حذف حروف فارسی (برای تشخیص الگوی «کاربر <id>»)
+    unicode_comment = html.unescape(re.sub(r'<[^>]+>', '', str(comment)))
+    unicode_comment = unicodedata.normalize('NFKC', unicode_comment)
+    unicode_comment = ' '.join(unicode_comment.split())
     cleaned_comment = clean_comment_text(comment)
-    
-    if not cleaned_comment:
+
+    if not unicode_comment and not cleaned_comment:
         return None, None, False, 'purchase'
-    
+
     user_id = None
     user_name = None
     is_bot_client = False
     order_type = 'purchase'
-    
-    # الگوهای مختلف برای شناسایی ID
-    id_patterns = [
-        r'\(ID[:=](\d+)\)',
-        r'ID\s*[:=]\s*(\d+)',
-        r'\|\s*ID\s*[:=]\s*(\d+)',
-        r'user\s*(\d+)',
-        r'کاربر\s*(\d+)',
-        r'\(\s*(\d{6,})\s*\)',
-        r'(?:^|\s)(\d{9,})(?:\s|$)',
+
+    # الگوهای صریح و بدون ابهام برای شناسایی ID تلگرام در کامنت
+    explicit_patterns = [
+        (r'\(\s*ID\s*[:=]\s*(\d+)\s*\)', unicode_comment),
+        (r'(?:^|[\s|])ID\s*[:=]\s*(\d+)', unicode_comment),
+        (r'کاربر\s*[:=]?\s*(\d+)', unicode_comment),
+        (r'\buser\s*[:=]?\s*(\d+)', cleaned_comment),
+        (r'\(\s*([1-9]\d{5,12})\s*\)', unicode_comment),
+        (r'(?:^|\s)([1-9]\d{7,12})(?:\s|$)', unicode_comment),
     ]
-    
-    for pattern in id_patterns:
-        match = re.search(pattern, cleaned_comment, re.IGNORECASE)
+
+    for pattern, source_text in explicit_patterns:
+        if not source_text:
+            continue
+        match = re.search(pattern, source_text, re.IGNORECASE)
         if match:
             user_id = int(match.group(1))
             is_bot_client = True
             break
-    
-    # اگر ID پیدا نشد، جستجوی اعداد طولانی
-    if not user_id:
-        numbers = re.findall(r'\d+', cleaned_comment)
-        if numbers:
-            long_numbers = [n for n in numbers if len(n) >= 6]
-            if long_numbers:
-                user_id = int(max(long_numbers, key=len))
-                is_bot_client = True
-    
+
     # استخراج نام کاربر
     if user_id and is_bot_client:
-        name_part = cleaned_comment
-        name_part = re.sub(r'\(ID[:=]\d+\)', '', name_part)
-        name_part = re.sub(r'ID\s*[:=]\s*\d+', '', name_part)
-        name_part = re.sub(r'\|\s*ID\s*[:=]\s*\d+', '', name_part)
-        name_part = re.sub(r'user\s*\d+', '', name_part)
-        name_part = re.sub(r'کاربر\s*\d+', '', name_part)
+        name_part = unicode_comment or cleaned_comment
+        name_part = re.sub(r'\(\s*ID\s*[:=]\s*\d+\s*\)', '', name_part, flags=re.IGNORECASE)
+        name_part = re.sub(r'\|\s*ID\s*[:=]\s*\d+', '', name_part, flags=re.IGNORECASE)
+        name_part = re.sub(r'ID\s*[:=]\s*\d+', '', name_part, flags=re.IGNORECASE)
+        name_part = re.sub(r'\buser\s*[:=]?\s*\d+', '', name_part, flags=re.IGNORECASE)
+        name_part = re.sub(r'کاربر\s*[:=]?\s*\d+', '', name_part)
         name_part = re.sub(r'\(\s*\d{6,}\s*\)', '', name_part)
-        name_part = re.sub(r'\d{9,}', '', name_part)
-        
-        name_part = name_part.strip()
-        name_part = re.sub(r'[\s\|\(\)\[\]\.]+$', '', name_part)
-        name_part = name_part.strip()
-        
+        name_part = re.sub(r'(?:^|\s)[1-9]\d{7,12}(?=\s|$)', '', name_part)
+
+        name_part = re.sub(r'^[\s\|\(\)\[\]\.]+|[\s\|\(\)\[\]\.]+$', '', name_part).strip()
+        if not name_part and cleaned_comment:
+            ascii_name = re.sub(r'\(\s*ID\s*[:=]\s*\d+\s*\)', '', cleaned_comment, flags=re.IGNORECASE)
+            ascii_name = re.sub(r'[\s\|\(\)\[\]\.]+$', '', ascii_name).strip()
+            name_part = ascii_name
+
         if name_part and len(name_part) >= 1:
             user_name = name_part
         else:
             user_name = f'کاربر_{user_id}'
-        
-        # تشخیص تست
-        if 'test' in cleaned_comment.lower() or 'تست' in cleaned_comment.lower():
+
+        lower_comment = unicode_comment.lower()
+        if 'test' in lower_comment or 'تست' in unicode_comment:
             order_type = 'test'
-    
-    return user_id, user_name, is_bot_client, order_type 
+
+    return user_id, user_name, is_bot_client, order_type
+
+
+def resolve_panel_client_owner(email: str, comment: str) -> Tuple[Optional[int], Optional[str], bool, str]:
+    """
+    تشخیص قطعی مالک واقعی کلاینت پنل با اولویت کامنت ادمین بر پیشوند ایمیل:
+    1. اگر کامنت دارای آیدی صریح مثل (ID:123456) باشد، همان مالک واقعی است (حتی اگر ایمیل user796... باشد).
+    2. اگر کامنت غیرخالی باشد ولی هیچ آیدی نداشته باشد (مثلاً «طاها» یا «amir»)، کلاینت شخصی/دستی محسوب می‌شود
+       تا پس از تغییر نام توسط ادمین دوباره اشتباهی به خریدار اولیه متصل نشود.
+    3. اگر کامنت خالی باشد، از پیشوند ایمیل (user.../u.../t.../test_...) استخراج می‌شود.
+    """
+    comment_str = str(comment or '').strip()
+    email_uid, email_type = _extract_email_owner_hint(email)
+
+    if comment_str:
+        c_uid, c_name, c_is_bot, c_type = extract_user_info_from_comment(comment_str)
+        if c_is_bot and c_uid:
+            resolved_type = 'test' if (
+                c_type == 'test' or (c_uid == email_uid and email_type == 'test')
+            ) else 'purchase'
+            return c_uid, c_name, True, resolved_type
+        return None, None, False, 'purchase'
+
+    if email_uid is not None:
+        return email_uid, None, True, email_type
+
+    return None, None, False, 'purchase'
+
+
+def _build_order_snapshot_entry(order: dict) -> dict:
+    """Create a complete snapshot of mutable/preserved fields from an existing order record."""
+    return {
+        'order_id': order.get('order_id'),
+        'user_id': order.get('user_id'),
+        'date': order.get('date', now_tehran().strftime("%Y-%m-%d %H:%M:%S")),
+        'approved_date': order.get('approved_date'),
+        'renewal_count': order.get('renewal_count'),
+        'last_renewed': order.get('last_renewed'),
+        'expiry_date': order.get('expiry_date'),
+        'days': order.get('days', 30),
+        'price': order.get('price', 0),
+        'volume': order.get('volume', 0),
+        'status': order.get('status', 'approved'),
+        'type': order.get('type', 'purchase'),
+        'payment_method': order.get('payment_method', 'sync_from_panel'),
+        'payment_label': order.get('payment_label', ''),
+        'receipt_photo_id': order.get('receipt_photo_id'),
+        **get_receipt_status_metadata(order),
+        'config_id': order.get('config_id'),
+        'notes': order.get('notes', ''),
+        'created_at': order.get('created_at', now_tehran_iso()),
+        'updated_at': order.get('updated_at'),
+        'category_id': order.get('category_id'),
+        'category_name': order.get('category_name'),
+        'category_name_en': order.get('category_name_en'),
+        'package_id': order.get('package_id'),
+        'parent_order_id': order.get('parent_order_id'),
+        'is_extend': order.get('is_extend', False),
+        'ip_limit': order.get('ip_limit', 0),
+        'admin_ip_limit': order.get('admin_ip_limit'),
+        'user_ip_limit': order.get('user_ip_limit'),
+        'admin_hwid_limit': order.get('admin_hwid_limit'),
+        'reset_usage': order.get('reset_usage'),
+        'is_active_in_panel': order.get('is_active_in_panel'),
+        'user_paused': order.get('user_paused'),
+        'admin_disabled': order.get('admin_disabled'),
+        'inbound_id': order.get('inbound_id'),
+        'sub_id': order.get('sub_id'),
+        'sub_link': order.get('sub_link'),
+    }
+
+
+def _snapshot_existing_orders_by_email() -> Tuple[Dict[str, dict], Dict[str, List[str]]]:
+    """
+    Collect existing non-WG orders keyed by email, choosing the highest-fidelity
+    primary order per email when duplicate records share the same panel email.
+    """
+    from services.wg_panel_service import is_wg_panel_order
+
+    grouped: Dict[str, List[Tuple[str, dict]]] = {}
+    for oid, order in list(orders.items()):
+        if not isinstance(order, dict):
+            continue
+        if is_wg_panel_order(order):
+            continue
+        email = str(order.get('email') or '').strip()
+        if not email:
+            continue
+        grouped.setdefault(email, []).append((str(oid), order))
+
+    def _order_priority_key(item: Tuple[str, dict]) -> Tuple[int, int, int, int, int]:
+        oid_str, o = item
+        status = o.get('status')
+        status_rank = 0 if status in ('approved', 'inactive') else 1
+        extend_rank = 1 if (o.get('is_extend') or o.get('type') == 'extend') else 0
+        sync_rank = 1 if o.get('payment_method') == 'sync_from_panel' else 0
+        try:
+            has_price_rank = 0 if int(o.get('price') or 0) > 0 else 1
+        except (TypeError, ValueError):
+            has_price_rank = 1
+        try:
+            oid_num = int(o.get('order_id') or oid_str)
+        except (TypeError, ValueError):
+            oid_num = 10**9
+        return (status_rank, extend_rank, sync_rank, has_price_rank, oid_num)
+
+    best_by_email: Dict[str, dict] = {}
+    all_oids_by_email: Dict[str, List[str]] = {}
+    for email, candidates in grouped.items():
+        candidates.sort(key=_order_priority_key)
+        _, primary_order = candidates[0]
+        best_by_email[email] = _build_order_snapshot_entry(primary_order)
+        all_oids_by_email[email] = [cid for cid, _ in candidates]
+
+    return best_by_email, all_oids_by_email
+def _collect_panel_clients_from_inbounds(inbounds: list) -> Tuple[Dict[str, dict], Dict[str, Optional[int]]]:
+    """
+    Aggregate unique clients across all inbounds, then resolve each client's true owner
+    using comment priority before email prefix fallback.
+    Returns (clients_by_email, panel_owner_by_email).
+    """
+    aggregated: Dict[str, dict] = {}
+    for inbound in inbounds or []:
+        if not isinstance(inbound, dict):
+            continue
+        inbound_id = inbound.get('id')
+        remark = inbound.get('remark', f'Inbound_{inbound_id}')
+        protocol = inbound.get('protocol', 'unknown')
+        port = inbound.get('port', '')
+        for client in _extract_inbound_clients(inbound):
+            if not isinstance(client, dict):
+                continue
+            email = str(client.get('email', '') or '').strip()
+            if not email:
+                continue
+            comment = str(client.get('comment', '') or '').strip()
+            is_active = client.get('enable', True)
+            if email not in aggregated:
+                aggregated[email] = {
+                    'email': email,
+                    'totalGB': client.get('totalGB', 0),
+                    'expiryTime': client.get('expiryTime', 0),
+                    'enable': is_active,
+                    'comment': comment,
+                    'inbound_ids': [],
+                    'inbound_details': [],
+                    'ip_limit': client.get('limitIp', 0),
+                    'subId': client.get('subId', '') or email,
+                    '_has_explicit_comment_id': False,
+                }
+            entry = aggregated[email]
+            if comment:
+                _, _, c_has_id, _ = extract_user_info_from_comment(comment)
+                if c_has_id and not entry['_has_explicit_comment_id']:
+                    entry['comment'] = comment
+                    entry['_has_explicit_comment_id'] = True
+                elif not entry['comment']:
+                    entry['comment'] = comment
+            if inbound_id not in entry['inbound_ids']:
+                entry['inbound_ids'].append(inbound_id)
+                entry['inbound_details'].append({
+                    'inbound_id': inbound_id,
+                    'remark': remark,
+                    'protocol': protocol,
+                    'port': port,
+                })
+
+    panel_owner_by_email: Dict[str, Optional[int]] = {}
+    for email, entry in aggregated.items():
+        entry.pop('_has_explicit_comment_id', None)
+        resolved_uid, extracted_name, is_bot_client, order_type = resolve_panel_client_owner(
+            email, entry.get('comment', '')
+        )
+        entry['user_id'] = resolved_uid
+        entry['extracted_name'] = extracted_name
+        entry['is_bot_client'] = is_bot_client
+        entry['order_type'] = order_type
+        panel_owner_by_email[email] = resolved_uid if is_bot_client else None
+
+    return aggregated, panel_owner_by_email
+
+
+def _upsert_synced_panel_order(
+    client: dict,
+    user_id: int,
+    old_info: Optional[dict],
+    all_oids_by_email: Dict[str, List[str]],
+    *,
+    is_user_sync: bool = False,
+) -> Tuple[int, str, bool, int, List[int]]:
+    """
+    Create or update an order from aggregated panel client data while preserving metadata
+    and closing any duplicate active orders sharing the same email.
+    Returns (order_id, status, is_new, dup_deleted_count, affected_user_ids).
+    """
+    email = client.get('email', '')
+    order_type = client.get('order_type', 'purchase')
+    ip_limit = client.get('ip_limit', 0)
+    is_active = client.get('enable', True)
+    total_gb_from_panel = round((client.get('totalGB', 0) or 0) / (1024 ** 3), 6)
+
+    sub_link = build_sub_link_from_client(email, client)
+    sub_id_value = client.get('subId', '') or email
+    inbound_ids = client.get('inbound_ids', [])
+    is_test = _is_test_panel_email(email, order_type)
+    affected_uids: List[int] = [user_id]
+    is_new = False
+
+    if old_info:
+        order_id = old_info['order_id']
+        original_date = old_info['date']
+        days = old_info['days']
+        price = old_info['price']
+        volume_gb = old_info['volume']
+        order_type = old_info['type']
+        payment_method = old_info['payment_method']
+        receipt_photo_id = old_info['receipt_photo_id']
+        config_id = old_info['config_id']
+        notes = old_info.get('notes', '')
+        created_at = old_info.get('created_at', now_tehran_iso())
+        old_uid = old_info.get('user_id')
+        if old_uid is not None and old_uid != user_id:
+            affected_uids.append(old_uid)
+            logger.info(
+                f"🔄 Order #{order_id} ({email}) owner updated from {old_uid} → {user_id}"
+            )
+    else:
+        order_id = get_next_order_id()
+        original_date = now_tehran().strftime("%Y-%m-%d %H:%M:%S")
+        days = 30
+        price = 0
+        volume_gb = total_gb_from_panel
+        payment_method = 'sync_from_panel'
+        receipt_photo_id = None
+        config_id = None
+        notes_prefix = 'ایجاد شده از همگام‌سازی کاربر' if is_user_sync else 'ایجاد شده از همگام‌سازی'
+        notes = f'{notes_prefix} - {now_tehran().strftime("%Y-%m-%d %H:%M:%S")}'
+        created_at = now_tehran_iso()
+        is_new = True
+        log_tag = '[sync_user_configs] ' if is_user_sync else ''
+        logger.info(f"🆕 {log_tag}New order #{order_id} - {email} - user {user_id}")
+
+    status = 'approved' if is_active else 'inactive'
+
+    cat_id = old_info.get('category_id') if old_info else None
+    cat_name = old_info.get('category_name') if old_info else None
+    cat_name_en = old_info.get('category_name_en') if old_info else None
+    pkg_id = old_info.get('package_id') if old_info else None
+    if cat_id is None and inbound_ids:
+        try:
+            from services.panel_api import match_order_category_by_inbounds
+            auto_cat = match_order_category_by_inbounds(
+                {'volume': volume_gb, 'package_id': pkg_id, 'inbound_id': inbound_ids},
+                inbound_ids,
+                allow_volume_disambiguation=True,
+            )
+            if auto_cat.get('status') == 'matched_unique' and auto_cat.get('matched_category'):
+                mcat = auto_cat['matched_category']
+                cat_id = mcat.get('id')
+                cat_name = mcat.get('name') or ''
+                cat_name_en = mcat.get('name_en') or cat_name
+        except Exception as cat_err:
+            logger.debug(f"Auto category match skipped for {email}: {cat_err}")
+
+    user_paused = False if is_active else bool(old_info.get('user_paused') if old_info else False)
+    admin_disabled = False if is_active else (
+        bool(old_info.get('admin_disabled', not user_paused)) if old_info else True
+    )
+    changed = (
+        not old_info
+        or old_info.get('user_id') != user_id
+        or old_info.get('status') != status
+        or bool(old_info.get('is_active_in_panel')) != bool(is_active)
+        or bool(old_info.get('user_paused')) != bool(user_paused)
+        or bool(old_info.get('admin_disabled')) != bool(admin_disabled)
+        or (old_info.get('inbound_id') or []) != (inbound_ids or [])
+        or (old_info.get('sub_id') or '') != (sub_id_value or '')
+        or (old_info.get('sub_link') or '') != (sub_link or '')
+        or old_info.get('category_id') != cat_id
+    )
+    updated_at = now_tehran_iso() if changed else (old_info.get('updated_at') or now_tehran_iso())
+    approved_date = (
+        old_info.get('approved_date')
+        or (old_info['date'] if old_info and old_info.get('status') == 'approved' else None)
+        or (now_tehran().strftime("%Y-%m-%d %H:%M:%S") if is_active else None)
+    )
+
+    orders[str(order_id)] = {
+        'order_id': order_id,
+        'user_id': user_id,
+        'volume': volume_gb,
+        'days': days,
+        'price': price,
+        'type': order_type,
+        'status': status,
+        'date': original_date,
+        'approved_date': approved_date,
+        'config_link': sub_link,
+        'config_id': config_id,
+        'receipt_photo_id': receipt_photo_id,
+        **get_receipt_status_metadata(old_info or {}),
+        'email': email,
+        'sub_id': sub_id_value,
+        'sub_link': sub_link,
+        'panel_client_id': None,
+        'payment_method': payment_method,
+        'payment_label': old_info.get('payment_label', '') if old_info else '',
+        'rejected_reason': '',
+        'inbound_id': inbound_ids,
+        'inbound_details': client.get('inbound_details', []),
+        'created_at': created_at,
+        'updated_at': updated_at,
+        **({'renewal_count': old_info['renewal_count']} if old_info and old_info.get('renewal_count') is not None else {}),
+        **({'last_renewed': old_info['last_renewed']} if old_info and old_info.get('last_renewed') is not None else {}),
+        **({'expiry_date': old_info['expiry_date']} if old_info and old_info.get('expiry_date') is not None else {}),
+        'notes': notes,
+        'ip_limit': old_info.get('ip_limit', ip_limit) if old_info else ip_limit,
+        **({'admin_ip_limit': old_info['admin_ip_limit']} if old_info and old_info.get('admin_ip_limit') is not None else {}),
+        **({'user_ip_limit': old_info['user_ip_limit']} if old_info and old_info.get('user_ip_limit') is not None else {}),
+        **({'admin_hwid_limit': old_info['admin_hwid_limit']} if old_info and old_info.get('admin_hwid_limit') is not None else {}),
+        **({'reset_usage': old_info['reset_usage']} if old_info and old_info.get('reset_usage') is not None else {}),
+        'is_active_in_panel': is_active,
+        'user_paused': user_paused,
+        'admin_disabled': admin_disabled,
+        'is_test': is_test,
+        'volume_unit': 'GB',
+        'category_id': cat_id,
+        'category_name': cat_name,
+        'category_name_en': cat_name_en,
+        'package_id': pkg_id,
+        'parent_order_id': old_info.get('parent_order_id') if old_info else None,
+        'is_extend': old_info.get('is_extend', False) if old_info else False,
+    }
+
+    dup_deleted = 0
+    for dup_oid in all_oids_by_email.get(email, []):
+        if dup_oid == str(order_id):
+            continue
+        dup_order = orders.get(dup_oid)
+        if isinstance(dup_order, dict) and dup_order.get('status') in ('approved', 'inactive'):
+            dup_uid = dup_order.get('user_id')
+            if dup_uid is not None and dup_uid not in affected_uids:
+                affected_uids.append(dup_uid)
+            dup_order['status'] = 'deleted'
+            dup_order['updated_at'] = now_tehran_iso()
+            dup_deleted += 1
+            logger.info(f"🧹 Duplicate order #{dup_oid} for email {email} marked deleted (primary #{order_id})")
+
+    return order_id, status, is_new, dup_deleted, affected_uids
+
+
 async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
     """
     همگام‌سازی کامل با پنل
@@ -1261,103 +1666,33 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
         if not inbounds:
             logger.error('❌ No inbounds found')
             return {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': 0}
+
+        aggregated_clients, _ = _collect_panel_clients_from_inbounds(inbounds)
         clients_dict = {}
         skipped_clients = 0
         bot_clients = 0
         users_with_configs = set()
-        
-        for inbound in inbounds:
-            inbound_id = inbound.get('id')
-            remark = inbound.get('remark', f'Inbound_{inbound_id}')
-            protocol = inbound.get('protocol', 'unknown')
-            port = inbound.get('port', '')
-            settings = inbound.get('settings', {})
-            inbound_clients = settings.get('clients', [])
-            
-            for client in inbound_clients:
-                email = client.get('email', '')
-                if not email:
-                    continue
-                is_bot_client = False
-                user_id = None
-                order_type = 'purchase'
-                comment = client.get('comment', '')
-                is_active = client.get('enable', True)
-                
-                if email.startswith('t') and '_' in email:
-                    match = re.search(r't(\d+)_\d+', email)
-                    if match:
-                        user_id = int(match.group(1))
-                        is_bot_client = True
-                        order_type = 'test'
-                elif email.startswith('user'):
-                    match = re.search(r'^user(\d+)', email)
-                    if match:
-                        user_id = int(match.group(1))
-                        is_bot_client = True
-                        order_type = 'purchase'
-                elif email.startswith('test_'):
-                    parts = email.split('_')
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        user_id = int(parts[1])
-                        is_bot_client = True
-                        order_type = 'test'
-                elif email.startswith('u') and '_' in email:
-                    match = re.search(r'^u(\d+)_\d+', email)
-                    if match:
-                        user_id = int(match.group(1))
-                        is_bot_client = True
-                        order_type = 'purchase'
-                if not is_bot_client and comment:
-                    try:
-                        user_id, extracted_name, is_bot_client, order_type = extract_user_info_from_comment(comment)
-                        
-                        if is_bot_client and user_id:
-                            logger.info(f"✅ user {user_id} identified from comment: {comment[:50]}...")
-                            
-                            # ذخیره نام کاربر اگر موجود بود
-                            if extracted_name and extracted_name != f'کاربر_{user_id}':
-                                uid_temp = str(user_id)
-                                if uid_temp in users:
-                                    if not users[uid_temp].get('name') or users[uid_temp]['name'].startswith('کاربر'):
-                                        users[uid_temp]['name'] = extracted_name
-                                        logger.info(f"📝 User name {user_id} to \'{extracted_name}\' was updated")
-                    except Exception as e:
-                        logger.error(f"❌ Error extracting information from comment: {e}")
-                        user_id = None
-                        is_bot_client = False
-                
-                if is_bot_client and user_id:
-                    bot_clients += 1
-                    users_with_configs.add(user_id)
-                    
-                    if email not in clients_dict:
-                        clients_dict[email] = {
-                            'email': email,
-                            'totalGB': client.get('totalGB', 0),
-                            'expiryTime': client.get('expiryTime', 0),
-                            'enable': is_active,
-                            'user_id': user_id,
-                            'comment': comment,
-                            'order_type': order_type,
-                            'inbound_ids': [],
-                            'inbound_details': [],
-                            'ip_limit': client.get('limitIp', 0),
-                            'subId': client.get('subId', '') or email
-                        }
-                    
-                    clients_dict[email]['inbound_ids'].append(inbound_id)
-                    clients_dict[email]['inbound_details'].append({
-                        'inbound_id': inbound_id,
-                        'remark': remark,
-                        'protocol': protocol,
-                        'port': port
-                    })
-                    
-                    status_text = "🟢 فعال" if is_active else "🔴 غیرفعال"
-                    logger.debug(f"✅ Client: {email} (User: {user_id}) - {status_text}")
-                else:
-                    skipped_clients += 1
+
+        for email, client_data in aggregated_clients.items():
+            user_id = client_data.get('user_id')
+            extracted_name = client_data.get('extracted_name')
+            is_bot_client = client_data.get('is_bot_client', False)
+            is_active = client_data.get('enable', True)
+
+            if is_bot_client and user_id:
+                bot_clients += 1
+                users_with_configs.add(user_id)
+                clients_dict[email] = client_data
+                if extracted_name and extracted_name != f'کاربر_{user_id}':
+                    uid_temp = str(user_id)
+                    if uid_temp in users:
+                        if not users[uid_temp].get('name') or users[uid_temp]['name'].startswith('کاربر'):
+                            users[uid_temp]['name'] = extracted_name
+                            logger.info(f"📝 User name {user_id} to '{extracted_name}' was updated")
+                status_text = "🟢 فعال" if is_active else "🔴 غیرفعال"
+                logger.debug(f"✅ Client: {email} (User: {user_id}) - {status_text}")
+            else:
+                skipped_clients += 1
         
         clients = list(clients_dict.values())
         
@@ -1437,44 +1772,7 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
         
         logger.info(f"💰 Balance for {len(user_balances)} user preserved")
         logger.info('💾 Saving previous order data from the database...')
-        old_order_info = {}
-        existing_emails = set()
-        
-        for oid, order in orders.items():
-            if isinstance(order, dict):
-                if is_wg_panel_order(order):
-                    continue
-                email = order.get('email')
-                if email:
-                    old_order_info[email] = {
-                        'order_id': order.get('order_id'),
-                        'date': order.get('date', now_tehran().strftime("%Y-%m-%d %H:%M:%S")),
-                        'days': order.get('days', 30),
-                        'price': order.get('price', 0),
-                        'volume': order.get('volume', 0),
-                        'status': order.get('status', 'approved'),
-                        'type': order.get('type', 'purchase'),
-                        'payment_method': order.get('payment_method', 'sync_from_panel'),
-                        'payment_label': order.get('payment_label', ''),
-                        'receipt_photo_id': order.get('receipt_photo_id'),
-                        **get_receipt_status_metadata(order),
-                        'config_id': order.get('config_id'),
-                        'notes': order.get('notes', ''),
-                        'created_at': order.get('created_at', now_tehran_iso()),
-                        # ✅ اینا رو اضافه کن - اطلاعات بسته آماده
-                        'category_id': order.get('category_id'),
-                        'category_name': order.get('category_name'),
-                        'category_name_en': order.get('category_name_en'),
-                        'package_id': order.get('package_id'),
-                        'parent_order_id': order.get('parent_order_id'),
-                        'is_extend': order.get('is_extend', False),
-                        'ip_limit': order.get('ip_limit', 0),
-                        'admin_ip_limit': order.get('admin_ip_limit'),
-                        'user_ip_limit': order.get('user_ip_limit'),
-                        'admin_hwid_limit': order.get('admin_hwid_limit'),
-                        'reset_usage': order.get('reset_usage'),
-                    }
-                    existing_emails.add(email)
+        old_order_info, all_oids_by_email = _snapshot_existing_orders_by_email()
         
         logger.info(f"📋 Information for {len(old_order_info)} previous order saved from the database")
         logger.info('📝 Updating orders based on the panel...')
@@ -1489,157 +1787,21 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
         for client in clients:
             email = client.get('email', '')
             user_id = client.get('user_id')
-            order_type = client.get('order_type', 'purchase')
-            comment = client.get('comment', '')
-            ip_limit = client.get('ip_limit', 0)
             is_active = client.get('enable', True)
-            total_gb_from_panel = client.get('totalGB', 0) / (1024**3)
-            total_gb_from_panel = round(total_gb_from_panel, 6)
-            
-            sub_link = build_sub_link_from_client(email, client)
-            sub_id_value = client.get('subId', '') or email
-            inbound_ids = client.get('inbound_ids', [])
-            is_test = order_type == 'test' or email.startswith('test_') or email.startswith('t')
             old_info = old_order_info.get(email)
-            
-            if old_info:
-                order_id = old_info['order_id']
-                original_date = old_info['date']
-                days = old_info['days']
-                price = old_info['price']
-                volume_gb = old_info['volume']
-                order_type = old_info['type']
-                payment_method = old_info['payment_method']
-                receipt_photo_id = old_info['receipt_photo_id']
-                config_id = old_info['config_id']
-                notes = old_info.get('notes', '')
-                created_at = old_info.get('created_at', now_tehran_iso())
-                if is_active:
-                    status = 'approved'
-                    stats['approved'] += 1
-                else:
-                    status = 'inactive'
-                    stats['inactive'] += 1
-                    
-                logger.debug(f"🔄 Order update #{order_id} - {email} - Status: {status}")
-                
-            else:
-                order_id = get_next_order_id()
-                original_date = now_tehran().strftime("%Y-%m-%d %H:%M:%S")
-                days = 30
-                price = 0
-                volume_gb = total_gb_from_panel
-                payment_method = 'sync_from_panel'
-                receipt_photo_id = None
-                config_id = None
-                notes = f'ایجاد شده از همگام‌سازی - {now_tehran().strftime("%Y-%m-%d %H:%M:%S")}'
-                created_at = now_tehran_iso()
-                
-                if is_active:
-                    status = 'approved'
-                    stats['approved'] += 1
-                else:
-                    status = 'inactive'
-                    stats['inactive'] += 1
-                
+            order_id, status, is_new, dup_deleted, _ = _upsert_synced_panel_order(
+                client, user_id, old_info, all_oids_by_email, is_user_sync=False
+            )
+            stats[status] += 1
+            if is_new:
                 stats['new'] += 1
-                logger.info(f"🆕 New order #{order_id} - {email} - user {user_id}")
-            # ✅ اگه سفارش قبلی داشت، این فیلدها رو نگه دار
-            preserved_category_id = None
-            preserved_category_name = None
-            preserved_category_name_en = None
-            preserved_package_id = None
-            preserved_parent_order_id = None
-            preserved_is_extend = False
-            preserved_ip_limit = ip_limit
-            preserved_payment_label = ''
+            stats['deleted'] += dup_deleted
 
-            preserved_admin_ip_limit = None
-            preserved_user_ip_limit = None
-            preserved_admin_hwid_limit = None
-            preserved_reset_usage = None
-            preserved_user_paused = False
-            preserved_admin_disabled = False if is_active else True
-
-            if old_info:
-                preserved_category_id = old_info.get('category_id')
-                preserved_category_name = old_info.get('category_name')
-                preserved_category_name_en = old_info.get('category_name_en')
-                preserved_package_id = old_info.get('package_id')
-                preserved_parent_order_id = old_info.get('parent_order_id')
-                preserved_is_extend = old_info.get('is_extend', False)
-                preserved_ip_limit = old_info.get('ip_limit', ip_limit)
-                preserved_payment_label = old_info.get('payment_label', '')
-                preserved_admin_ip_limit = old_info.get('admin_ip_limit')
-                preserved_user_ip_limit = old_info.get('user_ip_limit')
-                preserved_admin_hwid_limit = old_info.get('admin_hwid_limit')
-                preserved_reset_usage = old_info.get('reset_usage')
-                if not is_active:
-                    preserved_user_paused = bool(old_info.get('user_paused'))
-                    preserved_admin_disabled = bool(
-                        old_info.get('admin_disabled', not preserved_user_paused)
-                    )
-
-            if preserved_category_id is None and inbound_ids:
-                try:
-                    from services.panel_api import match_order_category_by_inbounds
-                    auto_cat = match_order_category_by_inbounds(
-                        {'volume': volume_gb, 'package_id': preserved_package_id, 'inbound_id': inbound_ids},
-                        inbound_ids,
-                        allow_volume_disambiguation=True,
-                    )
-                    if auto_cat.get('status') == 'matched_unique' and auto_cat.get('matched_category'):
-                        mcat = auto_cat['matched_category']
-                        preserved_category_id = mcat.get('id')
-                        preserved_category_name = mcat.get('name') or ''
-                        preserved_category_name_en = mcat.get('name_en') or preserved_category_name
-                except Exception as cat_err:
-                    logger.debug(f"Auto category match skipped for {email}: {cat_err}")
-
-            orders[str(order_id)] = {
-                'order_id': order_id,
-                'user_id': user_id,
-                'volume': volume_gb,
-                'days': days,
-                'price': price,
-                'type': order_type,
-                'status': status,
-                'date': original_date,
-                'approved_date': old_info.get('date') if old_info and old_info['status'] == 'approved' else (now_tehran().strftime("%Y-%m-%d %H:%M:%S") if is_active else None),
-                'config_link': sub_link,
-                'config_id': config_id,
-                'receipt_photo_id': receipt_photo_id,
-                **get_receipt_status_metadata(old_info or {}),
-                'email': email,
-                'sub_id': sub_id_value,
-                'sub_link': sub_link,
-                'panel_client_id': None,
-                'payment_method': payment_method,
-                'payment_label': preserved_payment_label,
-                'rejected_reason': '',
-                'inbound_id': inbound_ids,
-                'inbound_details': client.get('inbound_details', []),
-                'created_at': created_at,
-                'updated_at': now_tehran_iso(),
-                'notes': notes,
-                'ip_limit': preserved_ip_limit,
-                **({'admin_ip_limit': preserved_admin_ip_limit} if preserved_admin_ip_limit is not None else {}),
-                **({'user_ip_limit': preserved_user_ip_limit} if preserved_user_ip_limit is not None else {}),
-                **({'admin_hwid_limit': preserved_admin_hwid_limit} if preserved_admin_hwid_limit is not None else {}),
-                **({'reset_usage': preserved_reset_usage} if preserved_reset_usage is not None else {}),
-                'is_active_in_panel': is_active,
-                'user_paused': preserved_user_paused,
-                'admin_disabled': preserved_admin_disabled,
-                'is_test': is_test,
-                'volume_unit': 'GB',
-                # ✅ اینا رو اضافه کن - اطلاعات بسته آماده
-                'category_id': preserved_category_id,
-                'category_name': preserved_category_name,
-                'category_name_en': preserved_category_name_en,
-                'package_id': preserved_package_id,
-                'parent_order_id': preserved_parent_order_id,
-                'is_extend': preserved_is_extend,
-            }
+            saved_order = orders[str(order_id)]
+            volume_gb = saved_order.get('volume', 0)
+            days = saved_order.get('days', 30)
+            price = saved_order.get('price', 0)
+            is_test = saved_order.get('is_test', False)
             if is_test and volume_gb < 1:
                 display_volume = f"{volume_gb * 1024:.1f}MB"
             else:
@@ -1726,82 +1888,14 @@ async def sync_user_configs(user_id: int) -> dict:
         logger.error(f"❌ [sync_user_configs] user={user_id}: No inbounds found")
         return {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': 0}
 
-    # ─── 3. جمع‌آوری فقط کلاینت‌های همین کاربر ───
-    clients_dict = {}
-    user_has_configs = False
-
-    for inbound in inbounds:
-        inbound_id = inbound.get('id')
-        remark = inbound.get('remark', f'Inbound_{inbound_id}')
-        protocol = inbound.get('protocol', 'unknown')
-        port = inbound.get('port', '')
-        settings = inbound.get('settings', {})
-
-        for client in settings.get('clients', []):
-            email = client.get('email', '')
-            if not email:
-                continue
-
-            # شناسایی user_id از email
-            extracted_uid = None
-            extracted_type = 'purchase'
-            comment = client.get('comment', '')
-
-            if email.startswith('t') and '_' in email:
-                m = re.search(r'^t(\d+)_\d+', email)
-                if m:
-                    extracted_uid = int(m.group(1)); extracted_type = 'test'
-            elif email.startswith('user'):
-                m = re.search(r'^user(\d+)', email)
-                if m:
-                    extracted_uid = int(m.group(1)); extracted_type = 'purchase'
-            elif email.startswith('test_'):
-                parts = email.split('_')
-                if len(parts) >= 2 and parts[1].isdigit():
-                    extracted_uid = int(parts[1]); extracted_type = 'test'
-            elif email.startswith('u') and '_' in email:
-                m = re.search(r'^u(\d+)_\d+', email)
-                if m:
-                    extracted_uid = int(m.group(1)); extracted_type = 'purchase'
-
-            if extracted_uid is None and comment:
-                try:
-                    cid, _, is_bot, ctype = extract_user_info_from_comment(comment)
-                    if is_bot and cid:
-                        extracted_uid = cid; extracted_type = ctype
-                except Exception:
-                    pass
-
-            # ✅ فقط همین کاربر
-            if extracted_uid != user_id:
-                continue
-
-            user_has_configs = True
-            is_active = client.get('enable', True)
-
-            if email not in clients_dict:
-                clients_dict[email] = {
-                    'email': email,
-                    'totalGB': client.get('totalGB', 0),
-                    'expiryTime': client.get('expiryTime', 0),
-                    'enable': is_active,
-                    'user_id': user_id,
-                    'comment': comment,
-                    'order_type': extracted_type,
-                    'inbound_ids': [],
-                    'inbound_details': [],
-                    'ip_limit': client.get('limitIp', 0),
-                    'subId': client.get('subId', '') or email,
-                }
-
-            clients_dict[email]['inbound_ids'].append(inbound_id)
-            clients_dict[email]['inbound_details'].append({
-                'inbound_id': inbound_id,
-                'remark': remark,
-                'protocol': protocol,
-                'port': port,
-            })
-
+    # ─── 3. جمع‌آوری کلاینت‌های پنل و تشخیص مالک واقعی هر ایمیل ───
+    aggregated_clients, panel_owner_by_email = _collect_panel_clients_from_inbounds(inbounds)
+    clients_dict = {
+        email: cdata
+        for email, cdata in aggregated_clients.items()
+        if cdata.get('is_bot_client') and cdata.get('user_id') == user_id
+    }
+    user_has_configs = bool(clients_dict)
     clients = list(clients_dict.values())
     logger.info(f"📊 [sync_user_configs] user={user_id}: {len(clients)} client in panel")
 
@@ -1818,194 +1912,27 @@ async def sync_user_configs(user_id: int) -> dict:
             users[uid_str]['coupon_discount'] = user_coupon['coupon_discount']
             users[uid_str]['coupon_applied'] = user_coupon['coupon_applied']
 
-    # ─── 6. ذخیره اطلاعات سفارشات قبلی این کاربر ───
-    old_order_info = {}
-    for oid, order in orders.items():
-        if not isinstance(order, dict):
-            continue
-        if is_wg_panel_order(order):
-            continue
-        if order.get('user_id') != user_id:
-            continue
-        email = order.get('email')
-        if not email:
-            continue
-        old_order_info[email] = {
-            'order_id': order.get('order_id'),
-            'date': order.get('date', now_tehran().strftime("%Y-%m-%d %H:%M:%S")),
-            'approved_date': order.get('approved_date'),
-            'renewal_count': order.get('renewal_count'),
-            'last_renewed': order.get('last_renewed'),
-            'expiry_date': order.get('expiry_date'),
-            'days': order.get('days', 30),
-            'price': order.get('price', 0),
-            'volume': order.get('volume', 0),
-            'status': order.get('status', 'approved'),
-            'type': order.get('type', 'purchase'),
-            'payment_method': order.get('payment_method', 'sync_from_panel'),
-            'payment_label': order.get('payment_label', ''),
-            'receipt_photo_id': order.get('receipt_photo_id'),
-            **get_receipt_status_metadata(order),
-            'config_id': order.get('config_id'),
-            'notes': order.get('notes', ''),
-            'created_at': order.get('created_at', now_tehran_iso()),
-            'updated_at': order.get('updated_at'),
-            'category_id': order.get('category_id'),
-            'category_name': order.get('category_name'),
-            'category_name_en': order.get('category_name_en'),
-            'package_id': order.get('package_id'),
-            'parent_order_id': order.get('parent_order_id'),
-            'is_extend': order.get('is_extend', False),
-            'ip_limit': order.get('ip_limit', 0),
-            'admin_ip_limit': order.get('admin_ip_limit'),
-            'user_ip_limit': order.get('user_ip_limit'),
-            'admin_hwid_limit': order.get('admin_hwid_limit'),
-            'reset_usage': order.get('reset_usage'),
-            'is_active_in_panel': order.get('is_active_in_panel'),
-            'user_paused': order.get('user_paused'),
-            'admin_disabled': order.get('admin_disabled'),
-            'inbound_id': order.get('inbound_id'),
-            'sub_id': order.get('sub_id'),
-            'sub_link': order.get('sub_link'),
-        }
+    # ─── 6. ذخیره اطلاعات سفارشات قبلی بر اساس ایمیل (شامل اصلاح مالکیت ناهماهنگ) ───
+    old_order_info, all_oids_by_email = _snapshot_existing_orders_by_email()
+    affected_cache_uids = {user_id}
 
     # ─── 7. آپدیت / ساخت سفارش ───
     stats = {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': len(clients)}
 
     for client in clients:
         email = client.get('email', '')
-        order_type = client.get('order_type', 'purchase')
-        ip_limit = client.get('ip_limit', 0)
-        is_active = client.get('enable', True)
-        total_gb = round(client.get('totalGB', 0) / (1024 ** 3), 6)
-
-        sub_link = build_sub_link_from_client(email, client)
-        sub_id_value = client.get('subId', '') or email
-        inbound_ids = client.get('inbound_ids', [])
-        is_test = order_type == 'test' or email.startswith('test_') or email.startswith('t')
         old_info = old_order_info.get(email)
-
-        if old_info:
-            order_id = old_info['order_id']
-            days = old_info['days']
-            price = old_info['price']
-            volume_gb = old_info['volume']
-            order_type = old_info['type']
-            original_date = old_info['date']
-            payment_method = old_info['payment_method']
-            receipt_photo_id = old_info['receipt_photo_id']
-            config_id = old_info['config_id']
-            notes = old_info['notes']
-            created_at = old_info['created_at']
-            status = 'approved' if is_active else 'inactive'
-            stats[status] += 1
-        else:
-            # ✅ سفارش جدید از کلاینت یتیم پنل
-            order_id = get_next_order_id()
-            days = 30
-            price = 0
-            volume_gb = total_gb
-            original_date = now_tehran().strftime("%Y-%m-%d %H:%M:%S")
-            payment_method = 'sync_from_panel'
-            receipt_photo_id = None
-            config_id = None
-            notes = f'ایجاد شده از همگام‌سازی کاربر - {now_tehran().strftime("%Y-%m-%d %H:%M:%S")}'
-            created_at = now_tehran_iso()
-            status = 'approved' if is_active else 'inactive'
-            stats[status] += 1
+        _, status, is_new, dup_deleted, touched_uids = _upsert_synced_panel_order(
+            client, user_id, old_info, all_oids_by_email, is_user_sync=True
+        )
+        stats[status] += 1
+        if is_new:
             stats['new'] += 1
-            logger.info(f"🆕 [sync_user_configs] New order #{order_id} for user {user_id} - {email}")
+        stats['deleted'] += dup_deleted
+        affected_cache_uids.update(touched_uids)
 
-        u_cat_id = old_info.get('category_id') if old_info else None
-        u_cat_name = old_info.get('category_name') if old_info else None
-        u_cat_name_en = old_info.get('category_name_en') if old_info else None
-        u_pkg_id = old_info.get('package_id') if old_info else None
-        if u_cat_id is None and inbound_ids:
-            try:
-                from services.panel_api import match_order_category_by_inbounds
-                auto_cat = match_order_category_by_inbounds(
-                    {'volume': volume_gb, 'package_id': u_pkg_id, 'inbound_id': inbound_ids},
-                    inbound_ids,
-                    allow_volume_disambiguation=True,
-                )
-                if auto_cat.get('status') == 'matched_unique' and auto_cat.get('matched_category'):
-                    mcat = auto_cat['matched_category']
-                    u_cat_id = mcat.get('id')
-                    u_cat_name = mcat.get('name') or ''
-                    u_cat_name_en = mcat.get('name_en') or u_cat_name
-            except Exception as cat_err:
-                logger.debug(f"Auto category match skipped for user sync {email}: {cat_err}")
-
-        u_user_paused = False if is_active else bool(old_info.get('user_paused') if old_info else False)
-        u_admin_disabled = False if is_active else (
-            bool(old_info.get('admin_disabled', not u_user_paused)) if old_info else True
-        )
-        u_changed = (
-            not old_info
-            or old_info.get('status') != status
-            or bool(old_info.get('is_active_in_panel')) != bool(is_active)
-            or bool(old_info.get('user_paused')) != bool(u_user_paused)
-            or bool(old_info.get('admin_disabled')) != bool(u_admin_disabled)
-            or (old_info.get('inbound_id') or []) != (inbound_ids or [])
-            or (old_info.get('sub_id') or '') != (sub_id_value or '')
-            or (old_info.get('sub_link') or '') != (sub_link or '')
-            or old_info.get('category_id') != u_cat_id
-        )
-        u_updated_at = now_tehran_iso() if u_changed else (old_info.get('updated_at') or now_tehran_iso())
-        u_approved_date = (
-            old_info.get('approved_date')
-            or (old_info['date'] if old_info and old_info.get('status') == 'approved' else None)
-            or (now_tehran().strftime("%Y-%m-%d %H:%M:%S") if is_active else None)
-        )
-
-        orders[str(order_id)] = {
-            'order_id': order_id,
-            'user_id': user_id,
-            'volume': volume_gb,
-            'days': days,
-            'price': price,
-            'type': order_type,
-            'status': status,
-            'date': original_date,
-            'approved_date': u_approved_date,
-            'config_link': sub_link,
-            'config_id': config_id,
-            'receipt_photo_id': receipt_photo_id,
-            **get_receipt_status_metadata(old_info or {}),
-            'email': email,
-            'sub_id': sub_id_value,
-            'sub_link': sub_link,
-            'panel_client_id': None,
-            'payment_method': payment_method,
-            'payment_label': old_info.get('payment_label', '') if old_info else '',
-            'rejected_reason': '',
-            'inbound_id': inbound_ids,
-            'inbound_details': client.get('inbound_details', []),
-            'created_at': created_at,
-            'updated_at': u_updated_at,
-            **({'renewal_count': old_info['renewal_count']} if old_info and old_info.get('renewal_count') is not None else {}),
-            **({'last_renewed': old_info['last_renewed']} if old_info and old_info.get('last_renewed') is not None else {}),
-            **({'expiry_date': old_info['expiry_date']} if old_info and old_info.get('expiry_date') is not None else {}),
-            'notes': notes,
-            'ip_limit': old_info.get('ip_limit', ip_limit) if old_info else ip_limit,
-            **({'admin_ip_limit': old_info['admin_ip_limit']} if old_info and old_info.get('admin_ip_limit') is not None else {}),
-            **({'user_ip_limit': old_info['user_ip_limit']} if old_info and old_info.get('user_ip_limit') is not None else {}),
-            **({'admin_hwid_limit': old_info['admin_hwid_limit']} if old_info and old_info.get('admin_hwid_limit') is not None else {}),
-            **({'reset_usage': old_info['reset_usage']} if old_info and old_info.get('reset_usage') is not None else {}),
-            'is_active_in_panel': is_active,
-            'user_paused': u_user_paused,
-            'admin_disabled': u_admin_disabled,
-            'is_test': is_test,
-            'volume_unit': 'GB',
-            'category_id': u_cat_id,
-            'category_name': u_cat_name,
-            'category_name_en': u_cat_name_en,
-            'package_id': u_pkg_id,
-            'parent_order_id': old_info.get('parent_order_id') if old_info else None,
-            'is_extend': old_info.get('is_extend', False) if old_info else False,
-        }
-
-    # ─── 8. تشخیص کانفیگ‌های حذف‌شده (فقط این کاربر) ───
+    # ─── 8. تشخیص کانفیگ‌های حذف‌شده یا منتقل‌شده به مالک دیگر ───
+    reassigned_emails = set()
     for oid, order in list(orders.items()):
         if not isinstance(order, dict):
             continue
@@ -2013,9 +1940,41 @@ async def sync_user_configs(user_id: int) -> dict:
             continue
         if order.get('user_id') != user_id:
             continue
-        email = order.get('email')
+        email = str(order.get('email') or '').strip()
         if order.get('status') in ['approved', 'inactive'] and email and email not in clients_dict:
-            orders[str(order['order_id'])]['status'] = 'deleted'
+            if email in panel_owner_by_email and email in aggregated_clients:
+                actual_uid = panel_owner_by_email[email]
+                if actual_uid is not None and actual_uid != user_id:
+                    if email not in reassigned_emails:
+                        reassigned_emails.add(email)
+                        canonical_info = old_order_info.get(email)
+                        canonical_oid = (all_oids_by_email.get(email) or [str(oid)])[0]
+                        dup_for_user = sum(
+                            1 for d_oid in all_oids_by_email.get(email, [])
+                            if d_oid != str(canonical_oid)
+                            and isinstance(orders.get(d_oid), dict)
+                            and orders[d_oid].get('user_id') == user_id
+                            and orders[d_oid].get('status') in ('approved', 'inactive')
+                        )
+                        stats['deleted'] += dup_for_user
+                        _, _, _, _, touched_uids = _upsert_synced_panel_order(
+                            aggregated_clients[email],
+                            actual_uid,
+                            canonical_info,
+                            all_oids_by_email,
+                            is_user_sync=True,
+                        )
+                        affected_cache_uids.update(touched_uids)
+                        affected_cache_uids.add(actual_uid)
+                        if str(actual_uid) in users:
+                            users[str(actual_uid)]['has_purchased'] = True
+                        logger.info(
+                            f"🔄 [sync_user_configs] Order #{canonical_oid} ({email}) "
+                            f"reassigned to user {actual_uid} (dup_deleted_for_user={dup_for_user})"
+                        )
+                    continue
+            orders[str(oid)]['status'] = 'deleted'
+            orders[str(oid)]['updated_at'] = now_tehran_iso()
             stats['deleted'] += 1
             logger.info(f"🗑 [sync_user_configs] Order #{order['order_id']} (user {user_id}) → deleted")
 
@@ -2024,7 +1983,8 @@ async def sync_user_configs(user_id: int) -> dict:
     stats['approved'] += max(0, wg_checked - wg_deleted)
 
     # ─── 9. ذخیره ───
-    invalidate_client_links_cache(user_id=user_id)
+    for touched_uid in affected_cache_uids:
+        invalidate_client_links_cache(user_id=touched_uid)
     save_all()
     logger.info(f"✅ [sync_user_configs] user={user_id} stats={stats}")
     return stats

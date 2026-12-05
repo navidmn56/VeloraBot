@@ -134,6 +134,7 @@ from services.panel_api import (
     xui_get_inbounds,
     xui_get_client_info,
     xui_get_client_traffic,
+    _decode_inbound_settings,
 )
 
 
@@ -935,7 +936,7 @@ async def admin_inbound_detail(callback: CallbackQuery):
     protocol = inbound.get('protocol', 'unknown')
     remark = inbound.get('remark', f'Inbound {inbound_id}')
     enable = inbound.get('enable', True)
-    settings = inbound.get('settings', {})
+    settings = _decode_inbound_settings(inbound)
     clients = settings.get('clients', [])
 
     direct_cats = _get_categories_using_inbound(inbound_id)
@@ -1599,7 +1600,7 @@ async def admin_inbound_clients(callback: CallbackQuery):
     if not inbound:
         await callback.answer(t('i18n_inbound_not_found', lang), show_alert=True)
         return
-    settings = inbound.get('settings', {})
+    settings = _decode_inbound_settings(inbound)
     clients = settings.get('clients', [])
     
     if not clients:

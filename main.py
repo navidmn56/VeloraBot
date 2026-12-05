@@ -3428,64 +3428,21 @@ async def emergency_backup_from_panel():
         
         
         user_names_from_panel = {}
+        from routers.admin_tools import resolve_panel_client_owner, _extract_inbound_clients
+
         def extract_user_info(email: str, comment: str) -> tuple:
             """استخراج user_id, user_name و order_type از ایمیل و کامنت"""
-            user_id = None
-            user_name = None
-            order_type = None
-            if email.startswith('test_'):
-                order_type = 'test'
-                parts = email.split('_')
-                if len(parts) >= 2 and parts[1].isdigit():
-                    user_id = int(parts[1])
-            elif email.startswith('t') and '_' in email:
-                order_type = 'test'
-                match = re.search(r't(\d+)_\d+', email)
-                if match:
-                    user_id = int(match.group(1))
-            elif email.startswith('user'):
-                order_type = 'purchase'
-                match = re.search(r'user(\d+)', email)
-                if match:
-                    user_id = int(match.group(1))
-            elif email.startswith('u') and '_' in email:
-                order_type = 'purchase'
-                match = re.search(r'u(\d+)_\d+', email)
-                if match:
-                    user_id = int(match.group(1))
-            
-            
-            if comment:
-                match = re.search(r'^(.*?)\s*\(ID[:=](\d+)\)', comment)
-                if match:
-                    user_name = match.group(1).strip()
-                    user_name = re.sub(r'[<>/\\|]+$', '', user_name).strip()
-                    if not user_id:
-                        user_id = int(match.group(2))
-                    logger.info(f"✅ [comment] user_id: {user_id}, name: {user_name}")
-                else:
-                    match_id = re.search(r'ID[:=](\d+)', comment)
-                    if match_id:
-                        if not user_id:
-                            user_id = int(match_id.group(1))
-                        name_part = comment.replace(match_id.group(0), '').strip()
-                        name_part = re.sub(r'[\(\)\[\]\{\}<>/]+', '', name_part).strip()
-                        if name_part:
-                            user_name = name_part
-                            logger.info(f"✅ [comment-ID] user_id: {user_id}, name: {user_name}")
-            
-            if user_id and not order_type:
-                order_type = 'purchase'
-            
-            return user_id, user_name, order_type
-        
+            uid, uname, is_bot, otype = resolve_panel_client_owner(email, comment)
+            if uid and not is_bot:
+                return None, uname, otype
+            return uid, uname, otype
+
         for inbound in inbounds:
             inbound_id = inbound.get('id')
             remark = inbound.get('remark', f'Inbound_{inbound_id}')
             protocol = inbound.get('protocol', 'unknown')
             port = inbound.get('port', '')
-            settings = inbound.get('settings', {})
-            inbound_clients = settings.get('clients', [])
+            inbound_clients = _extract_inbound_clients(inbound)
             
             all_inbounds_info.append({
                 'id': inbound_id,
@@ -6532,7 +6489,7 @@ async def handle_admin_special_states(message: Message, user_state: dict):
 @dp.callback_query(F.data == "admin_panel")
 @admin_only(message='⛔ دسترسی محدود!', return_answer=False, on_denied=lambda callback: logger.warning(f"Unauthorized access to the admin panel by user {callback.from_user.id}"))
 async def admin_panel(callback: CallbackQuery):
-    version = "v1.9.4"
+    version = "v1.9.5"
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     logger.info('admin entered panel management')
@@ -7910,10 +7867,14 @@ async def confirm_full_reset_keep_personal(callback: CallbackQuery):
             if inbounds:
                 total_bot_clients = 0
                 total_personal_clients = 0
+                from routers.admin_tools import (
+                    resolve_panel_client_owner,
+                    _extract_inbound_clients,
+                    extract_user_info_from_comment,
+                )
                 all_clients = []
                 for inbound in inbounds:
-                    settings = inbound.get('settings', {})
-                    clients = settings.get('clients', [])
+                    clients = _extract_inbound_clients(inbound)
                     
                     for client in clients:
                         email = client.get('email', '')
@@ -7921,6 +7882,7 @@ async def confirm_full_reset_keep_personal(callback: CallbackQuery):
                             continue
                         all_clients.append({
                             'email': email,
+                            'comment': str(client.get('comment') or '').strip(),
                             'inbound_id': inbound.get('id'),
                             'inbound_remark': inbound.get('remark', ''),
                             'enable': client.get('enable', True)
@@ -7931,9 +7893,19 @@ async def confirm_full_reset_keep_personal(callback: CallbackQuery):
                     if email not in clients_by_email:
                         clients_by_email[email] = {
                             'email': email,
+                            'comment': client['comment'],
                             'inbounds': [],
                             'enable': client['enable']
                         }
+                    elif client['comment']:
+                        existing_comment = clients_by_email[email]['comment']
+                        if not existing_comment:
+                            clients_by_email[email]['comment'] = client['comment']
+                        else:
+                            new_uid, _, new_is_bot, _ = extract_user_info_from_comment(client['comment'])
+                            old_uid, _, old_is_bot, _ = extract_user_info_from_comment(existing_comment)
+                            if (new_uid and new_is_bot) and not (old_uid and old_is_bot):
+                                clients_by_email[email]['comment'] = client['comment']
                     clients_by_email[email]['inbounds'].append({
                         'inbound_id': client['inbound_id'],
                         'inbound_remark': client['inbound_remark']
@@ -7941,11 +7913,7 @@ async def confirm_full_reset_keep_personal(callback: CallbackQuery):
                 
                 logger.info(f"📊 Total number of unique clients: {len(clients_by_email)}")
                 for email, data in clients_by_email.items():
-                    is_bot_client = False
-                    if email.startswith('test_') or re.match(r'^t\d+_\d+', email):
-                        is_bot_client = True
-                    elif (email.startswith('user') and re.search(r'user(\d+)', email)) or re.match(r'^u\d+_\d+', email):
-                        is_bot_client = True
+                    _, _, is_bot_client, _ = resolve_panel_client_owner(email, data.get('comment', ''))
                     
                     if is_bot_client:
                         total_bot_clients += 1
