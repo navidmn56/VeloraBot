@@ -578,6 +578,11 @@ def get_config_view_keyboard(
     order = orders.get(str(order_id))
     is_test = _is_test_order(order)
 
+    can_show_advanced = False
+    if show_advanced and order and order.get("status") in ("approved", "inactive") and order.get("email"):
+        from services.wg_panel_service import is_wg_panel_order as _is_wg_kb
+        can_show_advanced = not _is_wg_kb(order)
+
     buttons = []
 
     # ─── ردیف 1: تمدید همین سرویس ───
@@ -609,14 +614,20 @@ def get_config_view_keyboard(
             )
         ])
 
-    # ─── ردیف 3: آمار مصرف روزانه (تغییر لینک داخل تنظیمات پیشرفته قرار دارد) ───
-    buttons.append([
-        InlineKeyboardButton(
-            text=t('daily_usage_stats_3f4c8ed1b6', lang),
-            callback_data=f"daily_usage_{order_id}_{int(show_qr)}",
+    # ─── ردیف 3: هنگام تحویل اولیه (بدون تنظیمات پیشرفته) تغییر لینک اشتراک + آمار مصرف روزانه کنار هم ───
+    row_3 = []
+    if not can_show_advanced:
+        row_3.append(InlineKeyboardButton(
+            text=t('change_subscription_link_85827e0359', lang),
+            callback_data=f"change_link_{order_id}_{int(show_qr)}",
             style="primary",
-        )
-    ])
+        ))
+    row_3.append(InlineKeyboardButton(
+        text=t('daily_usage_stats_3f4c8ed1b6', lang),
+        callback_data=f"daily_usage_{order_id}_{int(show_qr)}",
+        style="primary",
+    ))
+    buttons.append(row_3)
 
     if telegram_proxy_url is None and order_id in CONFIG_LINKS_CACHE:
         for l in CONFIG_LINKS_CACHE[order_id].get('links', []):
@@ -650,14 +661,12 @@ def get_config_view_keyboard(
         )])
 
     # ─── تنظیمات پیشرفته (زیر وایرگارد / پروکسی تلگرام با تم آبی؛ مخفی هنگام تحویل اولیه) ───
-    if show_advanced and order and order.get("status") in ("approved", "inactive") and order.get("email"):
-        from services.wg_panel_service import is_wg_panel_order as _is_wg_kb
-        if not _is_wg_kb(order):
-            buttons.append([InlineKeyboardButton(
-                text=t('cfg_advanced_settings_btn', lang),
-                callback_data=f"cfg_adv_{order_id}_{int(show_qr)}",
-                style="primary",
-            )])
+    if can_show_advanced:
+        buttons.append([InlineKeyboardButton(
+            text=t('cfg_advanced_settings_btn', lang),
+            callback_data=f"cfg_adv_{order_id}_{int(show_qr)}",
+            style="primary",
+        )])
 
     # ─── ردیف 3: راهنمای اتصال هر پلتفرم ───
     buttons.append([

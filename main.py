@@ -5182,10 +5182,31 @@ async def back_to_main(callback: CallbackQuery):
 
 # [Phase 1.4] xui_get_client_links, _panel_* and _rotate_panel_client_identity moved to services.panel_api
 
+async def _build_rotated_subscription_keyboard(
+    chat_id: int, order_id: int, show_qr: bool, lang: str
+) -> InlineKeyboardMarkup:
+    """Build config-view keyboard after link rotation, preserving initial-delivery state and proxy."""
+    wireguard_available = await _order_has_wireguard(order_id)
+    telegram_proxy_url = await _get_order_telegram_proxy(order_id)
+    is_initial_delivery = order_id in (
+        user_states.get(chat_id, {}).get("initial_delivery_orders") or ()
+    )
+    return get_config_view_keyboard(
+        order_id,
+        show_qr=show_qr,
+        lang=lang,
+        wireguard_available=wireguard_available,
+        telegram_proxy_url=telegram_proxy_url,
+        show_advanced=not is_initial_delivery,
+    )
+
+
 async def _show_rotated_subscription(
     chat_id: int, order_id: int, subscription_link: str, lang: str
 ):
-    wireguard_available = await _order_has_wireguard(order_id)
+    reply_markup = await _build_rotated_subscription_keyboard(
+        chat_id, order_id, show_qr=True, lang=lang
+    )
     caption = (
         t('b_subscription_link_changed_3059c55c74', lang, fa_parts=lambda: (f'{html.escape(subscription_link)}',), en_parts=lambda: (f'{html.escape(subscription_link)}',))
     )
@@ -5195,10 +5216,7 @@ async def _show_rotated_subscription(
         qr_img,
         caption=caption,
         parse_mode=ParseMode.HTML,
-        reply_markup=get_config_view_keyboard(
-            order_id, show_qr=True, lang=lang,
-            wireguard_available=wireguard_available,
-        ),
+        reply_markup=reply_markup,
     )
 
 
@@ -5389,17 +5407,16 @@ async def change_subscription_link_confirm(callback: CallbackQuery):
             )
     except Exception as e:
         logger.error(f"Error displaying the QR code for the new link of order #{order_id}: {e}", exc_info=True)
-        wireguard_available = await _order_has_wireguard(order_id)
+        reply_markup = await _build_rotated_subscription_keyboard(
+            callback.message.chat.id, order_id, show_qr=False, lang=lang
+        )
         await bot.send_message(
             callback.message.chat.id,
             (
                 t('link_changed_the_qr_could_no_aa54dc2a1e', lang, fa_parts=lambda: (f'{html.escape(subscription_link)}',), en_parts=lambda: (f'{html.escape(subscription_link)}',))
             ),
             parse_mode=ParseMode.HTML,
-            reply_markup=get_config_view_keyboard(
-                order_id, show_qr=False, lang=lang,
-                wireguard_available=wireguard_available,
-            ),
+            reply_markup=reply_markup,
         )
     logger.info('User %s changed subscription link for order #%s', user_id, order_id)
 
@@ -6489,7 +6506,7 @@ async def handle_admin_special_states(message: Message, user_state: dict):
 @dp.callback_query(F.data == "admin_panel")
 @admin_only(message='⛔ دسترسی محدود!', return_answer=False, on_denied=lambda callback: logger.warning(f"Unauthorized access to the admin panel by user {callback.from_user.id}"))
 async def admin_panel(callback: CallbackQuery):
-    version = "v1.9.6"
+    version = "v1.9.7"
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     logger.info('admin entered panel management')
