@@ -350,14 +350,25 @@ def format_traffic_info(
     is_enabled = bool(client.get("enable", True))
     online_line = format_online_status_line(online_status, lang=lang, is_enabled=is_enabled)
 
-    traffic_src = traffic if isinstance(traffic, dict) else (client if ("up" in client or "down" in client or "total" in client) else None)
+    traffic_src = (
+        traffic
+        if isinstance(traffic, dict)
+        else (client if ("up" in client or "down" in client) else None)
+    )
     used_bytes = 0
     if isinstance(traffic_src, dict):
-        up_b = traffic_src.get("up", 0) or 0
-        down_b = traffic_src.get("down", 0) or 0
+        up_b = max(0, traffic_src.get("up", 0) or 0)
+        down_b = max(0, traffic_src.get("down", 0) or 0)
         used_bytes = up_b + down_b
-        if used_bytes <= 0 and (traffic_src.get("total", 0) or 0) > 0:
-            used_bytes = traffic_src.get("total", 0) or 0
+        # Normalized WG/daily_usage payloads set total=used alongside limit_bytes,
+        # whereas 3X-UI traffic objects use total for quota limit (totalGB), not usage.
+        if (
+            used_bytes <= 0
+            and "limit_bytes" in traffic_src
+            and "up" not in traffic_src
+            and "down" not in traffic_src
+        ):
+            used_bytes = max(0, traffic_src.get("total", 0) or 0)
     used_gb = max(0.0, used_bytes / (1024 ** 3))
 
     if total_bytes == 0:
