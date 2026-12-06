@@ -5,6 +5,7 @@ routers/shop.py
 انتخاب بسته و پرداخت بسته‌های آماده از موجودی حساب.
 """
 
+import asyncio
 import html
 import logging
 import re
@@ -65,9 +66,11 @@ from routers.force_join import check_membership
 from services.panel_api import (
     xui_get_inbounds,
     xui_create_client_with_inbound,
+    xui_get_client_info,
     xui_get_client_traffic,
 )
 from strings import t
+from text_utils import _format_data_size_gb, parse_tehran_datetime
 from emoji_sticker_system import premium_emoji
 from utils.helpers import safe_answer, safe_edit_message, safe_edit_or_send_text, safe_html
 from utils.rate_limiter import buy_rate_limiter
@@ -259,8 +262,8 @@ async def check_shop_status_and_notify(
 def format_package_volume(volume: Union[int, float], lang: str = "fa") -> str:
     """
     نمایش هوشمند حجم بسته به زبان انتخابی:
-    - در زبان فارسی: اگر حجم کمتر از ۱ گیگ باشد به صورت «مگ» و اگر ۱ یا بیشتر باشد به صورت «گیگ» نمایش می‌دهد.
-    - در زبان انگلیسی: به صورت GB یا MB نمایش می‌دهد.
+    - در زبان فارسی: مگ، گیگ یا ترا را تشخیص می‌دهد.
+    - در زبان انگلیسی: به صورت MB، GB یا TB نمایش می‌دهد.
     - مقدار 0 به عنوان نامحدود در نظر گرفته می‌شود.
     """
     if volume is None or volume == 0:
@@ -275,9 +278,42 @@ def format_package_volume(volume: Union[int, float], lang: str = "fa") -> str:
         mb = vol_float * 1024
         mb_str = f"{int(round(mb))}" if abs(mb - round(mb)) < 0.01 else f"{mb:.1f}"
         return t('mb_4062381407', lang, fa_parts=lambda: (f'{mb_str}',), en_parts=lambda: (f'{mb_str}',))
+    elif vol_float >= 1024:
+        tb_val = vol_float / 1024
+        tb_str = f"{int(tb_val)}" if tb_val == int(tb_val) else f"{tb_val:.2f}".rstrip('0').rstrip('.')
+        return t('i18n_volume_tb_format', lang, fa_parts=lambda: (f'{tb_str}',), en_parts=lambda: (f'{tb_str}',))
     else:
         gb_str = f"{int(vol_float)}" if vol_float == int(vol_float) else f"{vol_float:.1f}"
         return t('gb_b755d45a80', lang, fa_parts=lambda: (f'{gb_str}',), en_parts=lambda: (f'{gb_str}',))
+
+
+def _format_remaining_duration(total_seconds: int, lang: str = "fa") -> str:
+    """Format remaining seconds cleanly across days, hours, and minutes."""
+    secs = max(0, int(total_seconds or 0))
+    days = secs // 86400
+    hours = (secs % 86400) // 3600
+    minutes = (secs % 3600) // 60
+
+    if lang == "fa":
+        if days >= 7 or (days > 0 and hours == 0):
+            return f"{days} روز"
+        if days > 0 and hours > 0:
+            return f"{days} روز و {hours} ساعت"
+        if hours > 0 and minutes > 0:
+            return f"{hours} ساعت و {minutes} دقیقه"
+        if hours > 0:
+            return f"{hours} ساعت"
+        return f"{max(1, minutes)} دقیقه"
+
+    if days >= 7 or (days > 0 and hours == 0):
+        return f"{days}d"
+    if days > 0 and hours > 0:
+        return f"{days}d {hours}h"
+    if hours > 0 and minutes > 0:
+        return f"{hours}h {minutes}m"
+    if hours > 0:
+        return f"{hours}h"
+    return f"{max(1, minutes)}m"
 
 
 def get_user_last_purchased_package(user_id: int, target_order_id: Optional[int] = None):
@@ -848,18 +884,16 @@ async def show_category_packages(callback: CallbackQuery):
     
     # ─── عنوان صفحه ───
     if is_extend and extend_order_id:
-        text = t('b_extend_service_b_category_218be0df6a', lang, fa_parts=lambda: (f'{extend_order_id}',), en_parts=lambda: (f'{extend_order_id}',))
+        safe_cat_name = html.escape(str(cat_name))
+        if lang == "fa":
+            text = f"🔄 <b>تمدید اشتراک {safe_cat_name}</b>"
+        else:
+            text = f"🔄 <b>Extend {safe_cat_name} Subscription</b>"
     else:
         text = t('b_packages_b_category_f5d165f126', lang, fa_parts=lambda: (f'{icon}', f'{cat_name}'), en_parts=lambda: (f'{icon}', f'{cat_name}'))
     
-    # ─── نمایش تخفیف دسته یا کوپن فعال ───
-    if banner_mode == 'category':
-        cat_disc = disc_info['category_discount']
-        if lang == "fa":
-            text += f"\n\n🏷️ <b>{cat_disc}٪ تخفیف برای این دسته فعال می‌باشد</b>"
-        else:
-            text += f"\n\n🏷️ <b>{cat_disc}% discount is active for this category</b>"
-    elif banner_mode == 'coupon' and disc_info.get('coupon_code'):
+    # ─── نمایش کوپن فعال (در خرید جدید؛ تخفیف دسته کنار قیمت هر بسته نمایش داده می‌شود) ───
+    if not is_extend and banner_mode == 'coupon' and disc_info.get('coupon_code'):
         active_code = disc_info['coupon_code']
         eff_coupon_pct = disc_info['coupon_effective_discount']
         if eff_coupon_pct > 0:
@@ -870,64 +904,139 @@ async def show_category_packages(callback: CallbackQuery):
             else:
                 text += f"\n\nℹ️ <b>Coupon <code>{html.escape(str(active_code))}</code> applies 0% discount for this category</b>"
     
-    # ─── نمایش اطلاعات فعلی سرویس در حالت تمدید ───
+    # ─── نمایش خلاصه وضعیت فعلی سرویس در حالت تمدید ───
     if is_extend and extend_order_id:
         order = orders.get(str(extend_order_id))
         if order:
-            total_vol = order.get('volume', 0)
             email = order.get('email', '')
-            used_vol_gb = 0
-            
             from services.wg_panel_service import is_wg_panel_order, wg_get_live_client_and_traffic
-            if is_wg_panel_order(order):
+            _is_wg_order = is_wg_panel_order(order)
+
+            total_bytes = None
+            used_bytes = 0
+            expiry_ms = None
+            wg_expiry_blocked = False
+            wg_rem_minutes = None
+
+            if _is_wg_order:
                 try:
                     wg_client, traffic_info = await wg_get_live_client_and_traffic(extend_order_id)
-                    if traffic_info and isinstance(traffic_info, dict):
-                        used_vol_gb = (traffic_info.get('total') or 0) / (1024**3)
+                    if isinstance(wg_client, dict):
+                        total_bytes = wg_client.get('totalGB', 0) or 0
+                        expiry_ms = wg_client.get('expiryTime')
+                        wg_expiry_blocked = bool(wg_client.get('wg_expiry_blocked'))
+                        wg_rem_minutes = wg_client.get('wg_remaining_minutes')
+                    if isinstance(traffic_info, dict):
+                        up_b = traffic_info.get('up', 0) or 0
+                        down_b = traffic_info.get('down', 0) or 0
+                        used_bytes = (up_b + down_b) if (up_b or down_b) else (traffic_info.get('total') or 0)
                 except Exception as e:
                     logger.warning(f"⚠️ [show_category_packages] Error retrieving WG usage for renewal: {e}")
             elif email:
                 try:
-                    traffic_info = await xui_get_client_traffic(email)
-                    if traffic_info and isinstance(traffic_info, dict):
-                        up = traffic_info.get('up', 0)
-                        down = traffic_info.get('down', 0)
-                        used_vol_gb = (up + down) / (1024**3)
+                    client_info, traffic_info = await asyncio.gather(
+                        xui_get_client_info(email),
+                        xui_get_client_traffic(email),
+                    )
+                    if isinstance(client_info, dict):
+                        if 'totalGB' in client_info:
+                            total_bytes = client_info.get('totalGB') or 0
+                        if 'expiryTime' in client_info:
+                            expiry_ms = client_info.get('expiryTime')
+                    if isinstance(traffic_info, dict):
+                        up_b = traffic_info.get('up', 0) or 0
+                        down_b = traffic_info.get('down', 0) or 0
+                        used_bytes = up_b + down_b
+                        if total_bytes is None and 'total' in traffic_info:
+                            total_bytes = traffic_info.get('total') or 0
+                        if expiry_ms is None and 'expiryTime' in traffic_info:
+                            expiry_ms = traffic_info.get('expiryTime')
                 except Exception as e:
                     logger.warning(f"⚠️ [show_category_packages] Error retrieving client usage for renewal: {e}")
-            
-            if total_vol > 0:
-                rem_vol = max(0, total_vol - used_vol_gb)
-                rem_vol_str = f"{rem_vol:.1f}" if rem_vol != int(rem_vol) else f"{int(rem_vol)}"
+
+            if total_bytes is None:
+                total_vol = order.get('volume', 0) or 0
+                total_bytes = total_vol * (1024 ** 3)
+
+            is_unlimited_vol = (total_bytes == 0)
+            rem_vol_str = ""
+            if not is_unlimited_vol:
+                rem_vol_gb = max(0.0, (total_bytes - used_bytes) / (1024 ** 3))
+                rem_vol_str = _format_data_size_gb(rem_vol_gb, lang)
+
+            is_unlimited_time = False
+            is_expired_time = False
+            rem_seconds = 0
+
+            if wg_expiry_blocked:
+                is_expired_time = True
+            elif _is_wg_order and wg_rem_minutes is not None and int(wg_rem_minutes) > 0:
+                rem_seconds = int(wg_rem_minutes) * 60
+            elif expiry_ms is not None:
+                if expiry_ms == 0:
+                    is_unlimited_time = True
+                elif expiry_ms < 0:
+                    rem_seconds = abs(int(expiry_ms)) // 1000
+                else:
+                    rem_seconds = int((datetime.fromtimestamp(expiry_ms / 1000) - datetime.now()).total_seconds())
+                    if rem_seconds <= 0:
+                        is_expired_time = True
             else:
-                rem_vol_str = t('unlimited_b72dd6e126', lang)
-            
-            exp_date_str = order.get('expire_date') or order.get('expiry_time') or ''
-            rem_days_str = str(current_days)
-            if exp_date_str:
-                try:
-                    exp_dt = datetime.fromisoformat(exp_date_str.replace('Z', '+00:00'))
-                    now_dt = now_tehran()
-                    if exp_dt.tzinfo is None:
-                        exp_dt = exp_dt.replace(tzinfo=now_dt.tzinfo)
-                    diff = (exp_dt - now_dt).days
-                    rem_days_str = str(max(0, diff))
-                except Exception:
-                    pass
-            
-            total_vol_str = f"{total_vol:.1f}" if total_vol != int(total_vol) else f"{int(total_vol)}"
-            if total_vol == 0:
-                total_vol_str = t('unlimited_b72dd6e126', lang)
+                exp_date_str = order.get('expire_date') or order.get('expiry_date') or order.get('expiry_time') or ''
+                exp_dt = parse_tehran_datetime(exp_date_str) if exp_date_str else None
+                if exp_dt is not None:
+                    rem_seconds = int((exp_dt - now_tehran()).total_seconds())
+                    if rem_seconds <= 0:
+                        is_expired_time = True
+                elif current_days:
+                    rem_seconds = max(0, int(current_days)) * 86400
+                else:
+                    is_expired_time = True
+
+            rem_time_str = _format_remaining_duration(rem_seconds, lang) if (not is_unlimited_time and not is_expired_time) else ""
+
+            if lang == "fa":
+                if is_expired_time:
+                    if is_unlimited_vol:
+                        status_line = "اعتبار زمانی سرویس <b>تموم شده</b>."
+                    else:
+                        status_line = f"الان <b>{rem_vol_str}</b> حجم مونده ولی اعتبار زمانیش <b>تموم شده</b>."
+                elif is_unlimited_time and is_unlimited_vol:
+                    status_line = "الان حجم و زمان سرویس <b>نامحدوده</b>."
+                elif is_unlimited_time:
+                    status_line = f"الان <b>{rem_vol_str}</b> حجم مونده براش و زمانش <b>نامحدوده</b>."
+                elif is_unlimited_vol:
+                    status_line = f"الان حجمش <b>نامحدوده</b> و <b>{rem_time_str}</b> اعتبار مونده براش."
+                else:
+                    status_line = f"الان <b>{rem_vol_str}</b> حجم و <b>{rem_time_str}</b> اعتبار مونده براش."
+
+                footer_note = (
+                    "کانفیگت عوض نمی‌شه، تو اپت هیچ کاری لازم نیست بکنی."
+                    if _is_wg_order
+                    else "لینک اشتراکت عوض نمی‌شه، تو اپت هیچ کاری لازم نیست بکنی."
+                )
+                text += f"\n\n📊 {status_line}\nچقدر اضافه کنم؟\n\n<i>{footer_note}</i>"
             else:
-                total_vol_str += f" {t('gb_b755d45a80', lang, fa_parts=lambda: ('',), en_parts=lambda: ('',))}"
-            
-            if rem_vol_str != t('unlimited_b72dd6e126', lang):
-                rem_vol_str += f" {t('gb_b755d45a80', lang, fa_parts=lambda: ('',), en_parts=lambda: ('',))}"
-            
-            text += f"\n\n📋 <b>{t('current_service_info_title', lang)}</b>"
-            text += f"\n• {t('remaining_volume_label', lang)} <b>{rem_vol_str}</b> ({t('total_label', lang)} {total_vol_str})"
-            text += f"\n• {t('remaining_days_label', lang)} <b>{rem_days_str} {t('days_unit', lang)}</b>"
-            text += f"\n💡 <i>{t('renewal_addition_note', lang)}</i>"
+                if is_expired_time:
+                    if is_unlimited_vol:
+                        status_line = "This service has <b>expired</b>."
+                    else:
+                        status_line = f"Currently <b>{rem_vol_str}</b> data left, but time has <b>expired</b>."
+                elif is_unlimited_time and is_unlimited_vol:
+                    status_line = "Currently both data and time are <b>Unlimited</b>."
+                elif is_unlimited_time:
+                    status_line = f"Currently <b>{rem_vol_str}</b> data left with <b>Unlimited</b> time."
+                elif is_unlimited_vol:
+                    status_line = f"Currently <b>Unlimited</b> data and <b>{rem_time_str}</b> left."
+                else:
+                    status_line = f"Currently <b>{rem_vol_str}</b> data and <b>{rem_time_str}</b> left."
+
+                footer_note = (
+                    "Your WireGuard config won't change — no action needed in your app."
+                    if _is_wg_order
+                    else "Your subscription link won't change — no action needed in your app."
+                )
+                text += f"\n\n📊 {status_line}\nHow much should I add?\n\n<i>{footer_note}</i>"
 
     buttons = []
 
@@ -1286,13 +1395,17 @@ async def buy_specific_package(callback: CallbackQuery):
     ip_limit = 0 if _pkg_is_wg else package.get('ip_limit', 0)
     volume_display = format_package_volume(volume, lang)
     if _pkg_is_wg:
-        ip_display = "🔒 سرویس اختصاصی وایرگارد (WireGuard)" if lang == "fa" else "🔒 Dedicated WireGuard Peer"
+        ip_line = (
+            "🔒 سرویس اختصاصی وایرگارد (WireGuard)\n"
+            if lang == "fa"
+            else "🔒 Dedicated WireGuard Peer\n"
+        )
     elif ip_limit == 0:
-        ip_display = t('users_unlimited_ff31ebd666', lang)
+        ip_line = ""
     elif ip_limit == 1:
-        ip_display = t('users_1_device_f030aff7fa', lang)
+        ip_line = f"{t('users_1_device_f030aff7fa', lang)}\n"
     else:
-        ip_display = t('users_devices_6344c0109b', lang, fa_parts=lambda: (f'{ip_limit}',), en_parts=lambda: (f'{ip_limit}',))
+        ip_line = f"{t('users_devices_6344c0109b', lang, fa_parts=lambda: (f'{ip_limit}',), en_parts=lambda: (f'{ip_limit}',))}\n"
     
     user_state = user_states.get(user_id, {})
     disc_info = resolve_category_package_discount(user_id, category, user_state)
@@ -1430,9 +1543,9 @@ async def buy_specific_package(callback: CallbackQuery):
         discount_text = t('b_discounted_price_b_toman_o_17c3cb6633', lang, fa_parts=lambda: (f"{premium_emoji('gift', '🏷️')}", f'{final_price:,}', f'{discount_percent}'), en_parts=lambda: (f"{premium_emoji('gift', '🏷️')}", f'{final_price:,}', f'{discount_percent}'))
     
     if is_extend and extend_order_id:
-        text = t('b_extend_service_b_category_c7328a6c0c', lang, fa_parts=lambda: (f'{extend_order_id}', f"{premium_emoji('config', '📦')}", f'{category_icon}', f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_display}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"), en_parts=lambda: (f'{extend_order_id}', f"{premium_emoji('config', '📦')}", f'{category_icon}', f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_display}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"))
+        text = t('b_extend_service_b_category_c7328a6c0c', lang, fa_parts=lambda: (f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_line}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"), en_parts=lambda: (f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_line}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"))
     else:
-        text = t('b_ready_package_b_volume_dur_3e43cc387f', lang, fa_parts=lambda: (f'{category_icon}', f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_display}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"), en_parts=lambda: (f'{category_icon}', f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_display}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"))
+        text = t('b_ready_package_b_volume_dur_3e43cc387f', lang, fa_parts=lambda: (f'{category_icon}', f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_line}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"), en_parts=lambda: (f'{category_icon}', f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_line}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"))
     
     buttons = [
         [

@@ -684,6 +684,7 @@ from routers.admin_test import (
 def build_receipt_text(order: dict, lang: str = "fa", mode: str = "reminder") -> str:
     """متن یکپارچه درخواست رسید پرداخت"""
     RLM = "\u200F"
+    LRM = "\u200E"
     
     order_id = order.get('order_id', '?')
     order_type = order.get('type', 'purchase')
@@ -779,13 +780,12 @@ def build_receipt_text(order: dict, lang: str = "fa", mode: str = "reminder") ->
         deadline_line = f"Receipt submission deadline: {remaining_minutes} minutes"
 
     tips_block = f"{tips_block}\n\n{deadline_line}"
-    final_line = t('b_after_payment_please_send_3b43eaa1a1', lang, fa_parts=lambda: (f'{RLM}', f'{receipt_emoji}'), en_parts=lambda: (f'{receipt_emoji}',))
     if mode == "waiting":
         return t('b_receipt_received_b_order_c_aa7c9110e7', lang, fa_parts=lambda: (f'{RLM}', f'{receipt_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{price_display}', f'{RLM}'), en_parts=lambda: (f'{receipt_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{price_display}'))
     if mode == "card":
         clean_card = ''.join(filter(str.isdigit, str(BANK_CARD_NUMBER or '')))
         card_num = (
-            ' '.join(clean_card[i:i+4] for i in range(0, len(clean_card), 4))
+            '-'.join(clean_card[i:i+4] for i in range(0, len(clean_card), 4))
             if clean_card
             else str(BANK_CARD_NUMBER or '').strip()
         )
@@ -794,7 +794,7 @@ def build_receipt_text(order: dict, lang: str = "fa", mode: str = "reminder") ->
         if lang == "fa":
             support_rtl_safe = f"\u200E{support_display}"
             card_block = (
-                t('b_card_number_b_code_code_ho_829fbb7b75', lang, fa_parts=lambda: (f'{RLM}', f'{card_emoji}', f'{RLM}', f'{card_num}', f'{RLM}', f'{user_emoji}', f'{BANK_CARD_HOLDER}', f'{RLM}', f'{star_emoji}', f'{BANK_NAME}', f'{RLM}', f'{info_emoji}', f'{support_rtl_safe}'))
+                t('b_card_number_b_code_code_ho_829fbb7b75', lang, fa_parts=lambda: (f'{RLM}', f'{card_emoji}', f'{LRM}', f'{card_num}', f'{RLM}', f'{user_emoji}', f'{BANK_CARD_HOLDER}', f'{RLM}', f'{star_emoji}', f'{BANK_NAME}', f'{RLM}', f'{info_emoji}', f'{support_rtl_safe}'))
             )
         else:
             holder_name = (BANK_CARD_HOLDER_EN or "").strip() or BANK_CARD_HOLDER
@@ -803,10 +803,10 @@ def build_receipt_text(order: dict, lang: str = "fa", mode: str = "reminder") ->
                 t('b_card_number_b_code_code_ho_829fbb7b75', lang, en_parts=lambda: (f'{card_emoji}', f'{card_num}', f'{user_emoji}', f'{holder_name}', f'{star_emoji}', f'{bank_display}', f'{info_emoji}', f'{support_display}'))
             )
         if is_extend:
-            return t('b_extension_payment_b_order_4a3c2f1d53', lang, fa_parts=lambda: (f'{RLM}', f'{reload_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{parent_order_id}', f'{RLM}', f'{config_emoji}', f'{category_display}', f'{RLM}', f'{volume_display}', f'{RLM}', f'{days}', f'{RLM}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}', f'{final_line}'), en_parts=lambda: (f'{reload_emoji}', f'{id_emoji}', f'{order_id}', f'{parent_order_id}', f'{config_emoji}', f'{category_display}', f'{volume_display}', f'{days}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}', f'{final_line}'))
+            return t('b_extension_payment_b_order_4a3c2f1d53', lang, fa_parts=lambda: (f'{RLM}', f'{reload_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{config_emoji}', f'{category_display}', f'{RLM}', f'{volume_display}', f'{RLM}', f'{days}', f'{RLM}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}'), en_parts=lambda: (f'{reload_emoji}', f'{id_emoji}', f'{order_id}', f'{config_emoji}', f'{category_display}', f'{volume_display}', f'{days}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}'))
         if is_balance_charge:
-            return t('b_balance_top_up_payment_b_o_0259117500', lang, fa_parts=lambda: (f'{RLM}', f'{wallet_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{amount_display}', f'{card_block}', f'{tips_block}', f'{final_line}'), en_parts=lambda: (f'{wallet_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{amount_display}', f'{card_block}', f'{tips_block}', f'{final_line}'))
-        return t('b_payment_details_b_order_co_4085f118cb', lang, fa_parts=lambda: (f'{RLM}', f'{config_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{config_emoji}', f'{category_display}', f'{RLM}', f'{volume_display}', f'{RLM}', f'{days}', f'{RLM}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}', f'{final_line}'), en_parts=lambda: (f'{config_emoji}', f'{id_emoji}', f'{order_id}', f'{config_emoji}', f'{category_display}', f'{volume_display}', f'{days}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}', f'{final_line}'))
+            return t('b_balance_top_up_payment_b_o_0259117500', lang, fa_parts=lambda: (f'{RLM}', f'{wallet_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{amount_display}', f'{card_block}', f'{tips_block}'), en_parts=lambda: (f'{wallet_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{amount_display}', f'{card_block}', f'{tips_block}'))
+        return t('b_payment_details_b_order_co_4085f118cb', lang, fa_parts=lambda: (f'{RLM}', f'{config_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{config_emoji}', f'{category_display}', f'{RLM}', f'{volume_display}', f'{RLM}', f'{days}', f'{RLM}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}'), en_parts=lambda: (f'{config_emoji}', f'{id_emoji}', f'{order_id}', f'{config_emoji}', f'{category_display}', f'{volume_display}', f'{days}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}'))
     if is_balance_charge:
         return t('b_top_up_receipt_request_b_o_b50eff979a', lang, fa_parts=lambda: (f'{RLM}', f'{receipt_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{amount_display}', f'{RLM}', f'{note_emoji}', f'{RLM}', f'{order_id}', f'{RLM}', f'{receipt_emoji}'), en_parts=lambda: (f'{receipt_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{amount_display}', f'{note_emoji}', f'{order_id}', f'{receipt_emoji}'))
     
@@ -6506,7 +6506,7 @@ async def handle_admin_special_states(message: Message, user_state: dict):
 @dp.callback_query(F.data == "admin_panel")
 @admin_only(message='⛔ دسترسی محدود!', return_answer=False, on_denied=lambda callback: logger.warning(f"Unauthorized access to the admin panel by user {callback.from_user.id}"))
 async def admin_panel(callback: CallbackQuery):
-    version = "v1.9.7"
+    version = "v1.9.8"
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     logger.info('admin entered panel management')
