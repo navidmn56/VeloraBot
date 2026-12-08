@@ -133,6 +133,31 @@ def get_extension_success_keyboard(*args, **kwargs):
     if hasattr(main, "get_extension_success_keyboard"):
         return main.get_extension_success_keyboard(*args, **kwargs)
 
+
+def _cancel_sms_reservation_safe(order_id: int) -> None:
+    """لغو ایمن رزرو مبلغ یکتای پیامکی برای سفارش در صورت وجود."""
+    try:
+        from sms_payment_system import sms_payment_manager
+        sms_payment_manager.db.cancel_reservation(order_id)
+    except Exception as e:
+        logger.debug(f"Could not cancel SMS reservation for order #{order_id}: {e}")
+
+
+def _is_order_already_delivered(order: Optional[dict]) -> bool:
+    """بررسی اینکه آیا سفارش واقعاً تحویل داده شده است (جلوگیری از دور زدن تلاش مجدد)."""
+    if not isinstance(order, dict):
+        return False
+    if order.get("delivery_status") == "delivered":
+        return True
+    if order.get("status") != "approved":
+        return False
+    if order.get("type") == "balance_charge":
+        return True
+    is_extend = bool(order.get("is_extend")) or order.get("type") == "extend" or order.get("parent_order_id") is not None
+    if is_extend:
+        return order.get("new_days") is not None
+    return bool(order.get("config_link") or order.get("sub_link") or order.get("wg_config_text"))
+
 def get_feedback_keyboard(*args, **kwargs):
     import main
     if hasattr(main, "get_feedback_keyboard"):
@@ -436,6 +461,7 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
         approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
         inbound_id=selected_inbounds
     )
+    _cancel_sms_reservation_safe(oid)
     await update_user_receipt_review_status(order, 'approved')
     
     await check_referral_bonus(uid)
@@ -917,6 +943,7 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
         approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
         inbound_id=inbound_id,   # ✅ اینباندهای فیلترشده رو ذخیره کن
     )
+    _cancel_sms_reservation_safe(oid)
     await update_user_receipt_review_status(order, 'approved')
     
     if order.get('discount_source') not in ('category', 'none'):
@@ -1252,6 +1279,7 @@ async def reject_receipt(callback: CallbackQuery):
     
     # ✅ حالا می‌توانیم رد کنیم
     update_order(order_id, status='rejected')
+    _cancel_sms_reservation_safe(order_id)
     await update_user_receipt_review_status(order, 'rejected')
     user_id = order['user_id']
     user_lang = order.get('receipt_status_lang') or get_user(user_id).get('lang', 'fa')
@@ -1364,6 +1392,7 @@ async def _approve_direct_impl(callback: CallbackQuery, order_id: int):
     
     await callback.answer(t('i18n_processing_please_wait', admin_lang))
     update_order(order_id, status='approved', approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
+    _cancel_sms_reservation_safe(order_id)
     await update_user_receipt_review_status(order, 'approved')
     if log_system:
         await log_system.log_order_approved(order_id, user_id)
@@ -1442,6 +1471,7 @@ async def reject_direct(callback: CallbackQuery):
         return
     
     update_order(order_id, status='rejected')
+    _cancel_sms_reservation_safe(order_id)
     user_lang = get_user(order['user_id']).get('lang', 'fa')
     
     try:
@@ -2355,6 +2385,7 @@ async def confirm_cancel_order_admin(callback: CallbackQuery):
         refund_amount = 0
         logger.info(f"ℹ️ Order #{order_id} is awaiting payment - no balance will be refunded")
     update_order(order_id, status='cancelled')
+    _cancel_sms_reservation_safe(order_id)
     
     logger.info(f"🗑 order #{order_id} cleared by admin {callback.from_user.id} cancelled (previous status: {old_status})")
     if should_refund and refund_amount > 0:
@@ -2474,10 +2505,15 @@ async def _fulfill_vpn_order_impl(
     if not order:
         return "failed_pending_retry", f"Order #{order_id} not found"
 
-    # جلوگیری قطعی از تایید مجدد
-    if order.get("status") == "approved":
-        logger.warning(f"⚠️ Order #{order_id} was already approved; duplicate operation ignored.")
-        return "fulfilled", "Already approved"
+    # جلوگیری قطعی از تایید سفارش‌های رد، لغو، منقضی یا حذف‌شده
+    if order.get("status") in ("rejected", "cancelled", "expired", "deleted"):
+        logger.warning(f"⛔ Order #{order_id} has blocked status '{order.get('status')}'; fulfillment refused.")
+        return "order_not_payable", f"Order #{order_id} has blocked status: {order.get('status')}"
+
+    # جلوگیری قطعی از تحویل مجدد (اما اجازه تلاش مجدد در صورت خطای قبلی پنل)
+    if _is_order_already_delivered(order):
+        logger.warning(f"⚠️ Order #{order_id} was already delivered; duplicate operation ignored.")
+        return "fulfilled", "Already delivered"
 
     user_id = order.get("user_id")
     volume = order.get("volume", 0)
@@ -2487,18 +2523,20 @@ async def _fulfill_vpn_order_impl(
     user_name = user_info.get("name", f"کاربر_{user_id}")
     lang = user_info.get("lang", "fa")
 
-    # ۱. ثبت قطعی تایید پرداخت
+    # ۱. ثبت تایید پرداخت و انتظار تحویل (بدون علامت‌گذاری delivered/approved قبل از تحویل واقعی در پنل)
     update_order(
         order_id,
-        status="approved",
-        approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
         payment_method=payment_method,
         payment_verified=True,
+        delivery_status="pending",
     )
-    if order.get("discount_source") == "coupon" and not order.get("coupon_consumed"):
-        if consume_coupon(user_id):
-            update_order(order_id, coupon_consumed=True)
-    await check_referral_bonus(user_id)
+    if approved_by != "sms_auto":
+        _cancel_sms_reservation_safe(order_id)
+
+    def _finalize_coupon_and_referral() -> None:
+        if order.get("discount_source") == "coupon" and not order.get("coupon_consumed"):
+            if consume_coupon(user_id):
+                update_order(order_id, coupon_consumed=True)
 
     from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
     from services.wg_panel_service import (
@@ -2506,9 +2544,100 @@ async def _fulfill_vpn_order_impl(
         is_wg_panel_order as _is_wg_panel_order,
         wg_create_order_peer as _wg_create_order_peer,
     )
+
+    # ۲. بررسی و اجرای سفارش تمدید (Extend)
+    parent_order_id = order.get("parent_order_id")
+    is_extend = bool(order.get("is_extend")) or (order.get("type") == "extend") or (parent_order_id is not None)
+    if is_extend:
+        parent_order = orders.get(str(parent_order_id)) if parent_order_id is not None else None
+        if not parent_order:
+            update_order(order_id, delivery_status="failed_pending_retry")
+            return "failed_pending_retry", f"Parent order #{parent_order_id} not found"
+
+        is_wg_ext = _is_wg_panel_order(parent_order) or _is_wg_panel_order(order)
+        if is_wg_ext and not _wg_is_enabled():
+            update_order(order_id, delivery_status="manual_required")
+            return "manual_fulfillment_required", "WireGuard panel is disabled; manual fulfillment required"
+        if not is_wg_ext and not is_senai_panel_enabled():
+            update_order(order_id, delivery_status="manual_required")
+            return "manual_fulfillment_required", "Sanaei panel is disabled; manual fulfillment required"
+
+        final_inbounds = None
+        if not is_wg_ext:
+            final_inbounds, _ = resolve_order_inbounds(order)
+            final_inbounds = await filter_valid_inbounds(final_inbounds) if final_inbounds else []
+
+        old_volume = parent_order.get("volume", 0) or 0
+        old_days = parent_order.get("days", 0) or 0
+
+        try:
+            ext_ok = await extend_service(
+                parent_order_id,
+                user_id,
+                volume,
+                days,
+                new_inbounds=final_inbounds or None,
+                new_ip_limit=order.get("ip_limit", 0),
+                new_category_id=order.get("category_id"),
+                new_category_name=order.get("category_name"),
+                new_category_name_en=order.get("category_name_en"),
+                new_package_id=order.get("package_id"),
+            )
+        except Exception as ext_err:
+            logger.error(f"❌ Error extending order #{order_id} (parent #{parent_order_id}): {ext_err}", exc_info=True)
+            update_order(order_id, delivery_status="failed_pending_retry")
+            return "failed_pending_retry", str(ext_err)
+
+        if not ext_ok:
+            update_order(order_id, delivery_status="failed_pending_retry")
+            return "failed_pending_retry", f"Failed to extend service #{parent_order_id}"
+
+        updated_parent = orders.get(str(parent_order_id))
+        new_volume = updated_parent.get("volume", 0) if updated_parent else (old_volume + volume)
+        new_days = updated_parent.get("days", 0) if updated_parent else (old_days + days)
+        ext_updates = {
+            "status": "approved",
+            "delivery_status": "delivered",
+            "approved_date": now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
+            "payment_method": payment_method,
+            "payment_verified": True,
+            "old_volume": old_volume,
+            "old_days": old_days,
+            "parent_volume": old_volume,
+            "parent_days": old_days,
+            "new_volume": new_volume,
+            "new_days": new_days,
+        }
+        if final_inbounds:
+            ext_updates["inbound_id"] = final_inbounds
+        update_order(order_id, **ext_updates)
+
+        _finalize_coupon_and_referral()
+        await check_referral_bonus(user_id)
+
+        if user_id in user_states and isinstance(user_states[user_id], dict):
+            for k in ("is_extend", "extend_order_id", "current_volume", "current_days"):
+                user_states[user_id].pop(k, None)
+
+        try:
+            await send_sticker(user_id, 'order_approved', '✅')
+        except Exception:
+            pass
+        try:
+            await bot.send_message(
+                user_id,
+                t('your_service_has_been_extend_c243fe1cc2', lang),
+                reply_markup=get_extension_success_keyboard(parent_order_id, lang),
+            )
+        except Exception:
+            pass
+        return "fulfilled", ""
+
+    # ۳. ساخت کانفیگ جدید (WireGuard یا Sanaei)
     if _is_wg_panel_order(order):
         if not _wg_is_enabled():
             logger.info(f"ℹ️ WireGuard panel is disabled; order #{order_id} requires manual fulfillment.")
+            update_order(order_id, delivery_status="manual_required")
             return "manual_fulfillment_required", "WireGuard panel is disabled; manual fulfillment required"
 
         sub_link = order.get("wg_config_text") or order.get("config_link")
@@ -2518,7 +2647,19 @@ async def _fulfill_vpn_order_impl(
             )
             if not ok_wg or not sub_link:
                 logger.error(f"❌ Error creating WG peer for order #{order_id}: {wg_err}")
+                update_order(order_id, delivery_status="failed_pending_retry")
                 return "failed_pending_retry", wg_err or "Failed to create peer in WireGuard panel"
+
+        update_order(
+            order_id,
+            status="approved",
+            delivery_status="delivered",
+            approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
+            payment_method=payment_method,
+            payment_verified=True,
+        )
+        _finalize_coupon_and_referral()
+        await check_referral_bonus(user_id)
 
         await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
         try:
@@ -2531,12 +2672,13 @@ async def _fulfill_vpn_order_impl(
             pass
         return "fulfilled", ""
 
-    # ۲. بررسی وضعیت پنل سنایی
+    # بررسی وضعیت پنل سنایی
     if not is_senai_panel_enabled():
         logger.info(f"ℹ️ Sanaei panel is disabled; order #{order_id} requires manual fulfillment.")
+        update_order(order_id, delivery_status="manual_required")
         return "manual_fulfillment_required", "Sanaei panel is disabled; manual fulfillment required"
 
-    # ۳. ساخت کلاینت در پنل سنایی به صورت ایدم‌پوتنت
+    # ساخت کلاینت در پنل سنایی به صورت ایدم‌پوتنت
     email = order.get("email")
     if not email:
         timestamp = int(datetime.now().timestamp())
@@ -2554,10 +2696,22 @@ async def _fulfill_vpn_order_impl(
         )
 
     if sub_link:
-        update_fields = {"config_link": sub_link, "sub_link": sub_link, "email": email}
+        update_fields = {
+            "status": "approved",
+            "delivery_status": "delivered",
+            "approved_date": now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
+            "payment_method": payment_method,
+            "payment_verified": True,
+            "config_link": sub_link,
+            "sub_link": sub_link,
+            "email": email,
+        }
         if resolved_inbounds:
             update_fields["inbound_id"] = resolved_inbounds
         update_order(order_id, **update_fields)
+        _finalize_coupon_and_referral()
+        await check_referral_bonus(user_id)
+
         await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
         try:
             await bot.send_message(
@@ -2569,7 +2723,8 @@ async def _fulfill_vpn_order_impl(
             pass
         return "fulfilled", ""
     else:
-        logger.error(f"❌ Error creating client in the panel for order #{order_id}; payment is approved and ready to retry.")
+        logger.error(f"❌ Error creating client in the panel for order #{order_id}; payment verified and ready to retry.")
+        update_order(order_id, delivery_status="failed_pending_retry")
         return "failed_pending_retry", "Failed to create client in Sanaei panel"
 
 
@@ -2586,7 +2741,11 @@ async def approve_order(callback: CallbackQuery):
         await callback.answer(t('i18n_order_not_found', get_user(callback.from_user.id).get('lang', 'fa')), show_alert=True)
         return
 
-    if order.get("status") == "approved":
+    if order.get("status") in ("rejected", "cancelled", "expired", "deleted"):
+        await callback.answer(t('i18n_order_already_rejected', lang), show_alert=True)
+        return
+
+    if _is_order_already_delivered(order):
         await callback.answer(t('i18n_order_already_approved', lang), show_alert=True)
         return
 
@@ -2606,6 +2765,8 @@ async def approve_order(callback: CallbackQuery):
         await callback.message.edit_text(
             t('i18n_order_approved_admin', lang, fa_parts=lambda: (order_id, user_name, user_id, volume, days, sub_link[:40]), en_parts=lambda: (order_id, user_name, user_id, volume, days, sub_link[:40]))
         )
+    elif status_result == "order_not_payable":
+        await callback.message.edit_text(f"⛔ <code>{html.escape(err_msg)}</code>", parse_mode=ParseMode.HTML)
     elif status_result == "manual_fulfillment_required":
         user_states[callback.from_user.id] = {
             'awaiting_config': True,
@@ -2636,6 +2797,7 @@ async def reject_order(callback: CallbackQuery):
     order = orders.get(str(order_id))
     if order:
         update_order(order_id, status='rejected')
+        _cancel_sms_reservation_safe(order_id)
         user_lang = get_user(order['user_id']).get('lang', 'fa')
         try:
             await bot.send_message(order['user_id'], 

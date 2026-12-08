@@ -24,6 +24,16 @@ from aiogram.types import (
 from aiogram.enums import ParseMode
 from utils.guards import admin_only
 from utils.helpers import safe_answer
+from utils.payment_guard import order_guard, PaymentInProgressError
+
+
+def _cancel_balance_sms_reservation_safe(order_id: int) -> None:
+    try:
+        sms_mgr = getattr(_main, 'sms_payment_manager', None) if _main is not None else None
+        if sms_mgr is not None:
+            sms_mgr.db.cancel_reservation(order_id)
+    except Exception:
+        pass
 
 
 # ─────────────────────────────────────────────────────
@@ -906,14 +916,38 @@ async def fulfill_balance_order(
 ) -> Tuple[bool, str]:
     """
     سرویس مستقل تایید و افزایش موجودی کاربر (مستقل از CallbackQuery)
-    با جلوگیری قطعی از شارژ مضاعف
+    با قفل هم‌زمانی و جلوگیری قطعی از شارژ مضاعف یا تایید سفارش مسدودشده
     """
     if _main is None:
         return False, "Main module not initialized"
 
+    try:
+        async with order_guard.lock_order(order_id):
+            return await _fulfill_balance_order_impl(
+                order_id=order_id,
+                approved_by=approved_by,
+                payment_method=payment_method,
+            )
+    except PaymentInProgressError:
+        return False, "Balance approval already in progress"
+
+
+async def _fulfill_balance_order_impl(
+    order_id: int,
+    approved_by: str = "admin",
+    payment_method: str = "card"
+) -> Tuple[bool, str]:
     order = _main.orders.get(str(order_id))
     if not order:
         return False, f"Order #{order_id} not found"
+
+    if order.get('status') in ('rejected', 'cancelled', 'expired', 'deleted'):
+        logger_inst = getattr(_main, "logger", None)
+        if logger_inst:
+            logger_inst.warning(
+                f"Blocked balance order #{order_id} (status={order.get('status')}); fulfillment rejected."
+            )
+        return False, f"order_not_payable:{order.get('status')}"
 
     if order.get('status') == 'approved':
         logger_inst = getattr(_main, "logger", None)
@@ -947,10 +981,13 @@ async def fulfill_balance_order(
         _main.update_order(
             order_id,
             status='approved',
+            delivery_status='delivered',
             approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
             payment_method=payment_method,
             payment_verified=True,
         )
+        if approved_by != "sms_auto":
+            _cancel_balance_sms_reservation_safe(order_id)
 
         new_balance = _main.add_balance(user_id, amount)
 
@@ -1137,6 +1174,7 @@ async def reject_balance(callback: CallbackQuery):
         return
 
     _main.update_order(order_id, status='rejected')
+    _cancel_balance_sms_reservation_safe(order_id)
 
     try:
         user_lang = _main.get_user(order['user_id']).get('lang', 'fa')

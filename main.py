@@ -509,6 +509,8 @@ from routers import (
     auto_pause_ticket_on_callback_middleware,
     auto_pause_ticket_on_message_middleware,
     get_user_ticket_keyboard,
+    is_support_ticket,
+    get_active_support_tickets,
     get_active_chats,
     get_user_support_configs,
     format_ticket_user_details,
@@ -4083,6 +4085,13 @@ def get_admin_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
     else:
         update_btn_text = "🆕 آپدیت ربات (نسخه جدید!)" if update_available else "🔍 بررسی آپدیت"
 
+    open_tickets_count = len(get_active_chats())
+    chats_btn_text = (
+        f"{t('chats_02caa6561e', lang)} ({open_tickets_count})"
+        if open_tickets_count > 0
+        else t('chats_02caa6561e', lang)
+    )
+
     def _row(*buttons: InlineKeyboardButton) -> list[InlineKeyboardButton]:
         # در فارسی ترتیب دکمه‌ها راست‌به‌چپ می‌شود تا خواندن از ستون راست طبیعی باشد
         return list(reversed(buttons)) if lang == "fa" and len(buttons) > 1 else list(buttons)
@@ -4104,7 +4113,7 @@ def get_admin_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
             InlineKeyboardButton(text=t('stats_f28df125ad', lang), callback_data="admin_stats"),
         ),
         _row(
-            InlineKeyboardButton(text=t('chats_02caa6561e', lang), callback_data="admin_chats"),
+            InlineKeyboardButton(text=chats_btn_text, callback_data="admin_chats"),
             InlineKeyboardButton(text=t('broadcast_fec8ff7112', lang), callback_data="admin_broadcast"),
             InlineKeyboardButton(text="🤖 AI", callback_data="admin_ai_settings"),
         ),
@@ -4419,6 +4428,7 @@ async def _redeem_package_gift_code(
                 'payment_type': 'free',
                 'payment_label': f"🎁 کد هدیه ({gift.get('code_preview')})",
                 'payment_emoji': '🎁',
+                'category_name': cat_name,
                 'inbound_ids': inbound_ids,
                 'ip_limit': ip_limit,
             })
@@ -5577,12 +5587,17 @@ async def send_admin_notification(purchase_type: str, data: dict):
     
     user_name_escaped = safe_html_escape(display_name_clean)
     user_username_escaped = safe_html_escape(user_username) if user_username else ''
-    
+
+    RLM = "\u200F"  # Right-to-Left Mark
+    LRI = "\u2066"  # Left-to-Right Isolate
+    FSI = "\u2068"  # First-Strong Isolate
+    PDI = "\u2069"  # Pop Directional Isolate
+
     # ✅ ساخت نمایش کاربر - نام + یوزرنیم باهم
     if user_username_escaped:
-        user_display = f"{user_name_escaped} (@{user_username_escaped})"
+        user_display = f"{FSI}{user_name_escaped}{PDI} {LRI}(@{user_username_escaped}){PDI}"
     else:
-        user_display = f"{user_name_escaped}"
+        user_display = f"{FSI}{user_name_escaped}{PDI}"
     
     # ✅ اطلاعات اصلی
     is_test = (purchase_type == 'test')
@@ -5629,15 +5644,15 @@ async def send_admin_notification(purchase_type: str, data: dict):
     ip_limit = data.get('ip_limit', 0) or 0
     ip_display = "نامحدود" if ip_limit == 0 else str(ip_limit)
     
-    # ✅ ساخت متن
-    text = f"{title}\n\n"
-    text += f"👤 {user_display}\n"
-    text += f"🆔 <code>{user_id}</code>\n"
-    text += "━━━━━━━━━━━━━━━━━━━━━━\n"
-    text += f"📦 {volume_display}\n"
-    text += f"⏱️ {data.get('days', 0) or 0} روز\n"
-    text += f"💰 {price:,} تومان\n"
-    
+    # ✅ ساخت متن (با فرمت کامل RTL)
+    text = f"{RLM}{title}\n\n"
+    text += f"{RLM}👤 {user_display}\n"
+    text += f"{RLM}🆔 {LRI}<code>{user_id}</code>{PDI}\n"
+    text += f"{RLM}━━━━━━━━━━━━━━━━━━━━━━\n"
+    text += f"{RLM}📦 {FSI}{volume_display}{PDI}\n"
+    text += f"{RLM}⏱️ {LRI}{data.get('days', 0) or 0}{PDI} روز\n"
+    text += f"{RLM}💰 {LRI}{price:,}{PDI} تومان\n"
+
     # ✅ اطلاعات تمدید
     if is_extend:
         old_volume = data.get('old_volume', 0) or 0
@@ -5645,62 +5660,81 @@ async def send_admin_notification(purchase_type: str, data: dict):
         new_volume = data.get('new_volume', 0) or 0
         new_days = data.get('new_days', 0) or 0
         parent_order_id = data.get('parent_order_id', 'نامشخص')
-        
+
         old_volume_display = "♾️ نامحدود" if old_volume == 0 else f"{old_volume:.1f}GB"
         new_volume_display = "♾️ نامحدود" if new_volume == 0 else f"{new_volume:.1f}GB"
-        
-        text += "━━━━━━━━━━━━━━━━━━━━━━\n"
-        text += f"🔄 سفارش اصلی: <code>#{parent_order_id}</code>\n"
-        text += f"📦 {old_volume_display} → {new_volume_display}\n"
-        text += f"⏱️ {old_days} → {new_days} روز\n"
-    
+
+        text += f"{RLM}━━━━━━━━━━━━━━━━━━━━━━\n"
+        text += f"{RLM}🔄 سفارش اصلی: {LRI}<code>#{parent_order_id}</code>{PDI}\n"
+        text += f"{RLM}📦 {FSI}{old_volume_display}{PDI} {RLM}←{RLM} {FSI}{new_volume_display}{PDI}\n"
+        text += f"{RLM}⏱️ {LRI}{old_days}{PDI} {RLM}←{RLM} {LRI}{new_days}{PDI} روز\n"
+
     # ✅ اطلاعات تست
     if is_test:
         remaining_tests = data.get('remaining_tests', 'نامشخص')
-        text += f"🧪 تست‌های باقیمانده: {remaining_tests}\n"
-        text += f"👤 محدودیت IP: {ip_display}\n"
-    
-    # ✅ نام بسته
-    if data.get('category_name'):
-        category_name = safe_html_escape(str(data.get('category_name', '')))
-        text += f"📦 بسته: {category_name}\n"
-    
+        text += f"{RLM}🧪 تست‌های باقیمانده: {FSI}{remaining_tests}{PDI}\n"
+        text += f"{RLM}👤 محدودیت {LRI}IP{PDI}: {FSI}{ip_display}{PDI}\n"
+
+    # ✅ نام بسته / دسته (با fallback از سفارش و سفارش والد)
+    category_name_raw = data.get('category_name')
+    if not category_name_raw and not is_test:
+        oid = data.get('order_id')
+        order_obj = orders.get(str(oid)) if oid is not None else None
+        if isinstance(order_obj, dict):
+            category_name_raw = get_order_category_name(order_obj, "fa")
+        if not category_name_raw and is_extend and data.get('parent_order_id') is not None:
+            parent_obj = orders.get(str(data.get('parent_order_id')))
+            if isinstance(parent_obj, dict):
+                category_name_raw = get_order_category_name(parent_obj, "fa")
+        if not category_name_raw and isinstance(order_obj, dict) and order_obj.get('type') == 'purchase':
+            category_name_raw = "خرید عادی"
+
+    if category_name_raw:
+        category_name = safe_html_escape(str(category_name_raw))
+        text += f"{RLM}📦 بسته: {FSI}{category_name}{PDI}\n"
+
     # ✅ شماره سفارش
     if data.get('order_id'):
-        text += f"🆔 سفارش: <code>#{data.get('order_id')}</code>\n"
-    
-    # ✅ موجودی
-    if data.get('balance_before') is not None:
-        text += f"💰 موجودی قبلی: {data.get('balance_before'):,} تومان\n"
-    if data.get('balance_after') is not None:
-        text += f"💰 موجودی جدید: {data.get('balance_after'):,} تومان\n"
-    
+        text += f"{RLM}🆔 سفارش: {LRI}<code>#{data.get('order_id')}</code>{PDI}\n"
+
+    # ✅ موجودی (نمایش مقایسه‌ای در یک خط)
+    balance_before = data.get('balance_before')
+    balance_after = data.get('balance_after')
+    if balance_before is not None and balance_after is not None:
+        if balance_before != balance_after:
+            text += f"{RLM}💰 موجودی: {LRI}{balance_before:,}{PDI} {RLM}←{RLM} {LRI}{balance_after:,}{PDI} تومان\n"
+        else:
+            text += f"{RLM}💰 موجودی: {LRI}{balance_after:,}{PDI} تومان\n"
+    elif balance_before is not None:
+        text += f"{RLM}💰 موجودی قبلی: {LRI}{balance_before:,}{PDI} تومان\n"
+    elif balance_after is not None:
+        text += f"{RLM}💰 موجودی جدید: {LRI}{balance_after:,}{PDI} تومان\n"
+
     # ✅ اینباندها
     inbound_ids = data.get('inbound_ids')
     if inbound_ids:
         if isinstance(inbound_ids, list):
             inbound_display = ', '.join(str(ib) for ib in inbound_ids if ib)
             if inbound_display:
-                text += f"📡 اینباندها: <code>{inbound_display}</code>\n"
+                text += f"{RLM}📡 اینباندها: {LRI}<code>{inbound_display}</code>{PDI}\n"
         else:
-            text += f"📡 اینباند: <code>{inbound_ids}</code>\n"
-    
+            text += f"{RLM}📡 اینباند: {LRI}<code>{inbound_ids}</code>{PDI}\n"
+
     # ✅ اطلاعات کوپن
     coupon_code = data.get('coupon_code')
     coupon_discount = data.get('coupon_discount', 0) or 0
     original_price = data.get('original_price', 0) or 0
-    
+
     if coupon_discount > 0:
-        text += "━━━━━━━━━━━━━━━━━━━━━━\n"
-        text += f"🏷️ کوپن: <code>{safe_html_escape(str(coupon_code))}</code>\n"
-        text += f"📊 تخفیف: {coupon_discount}%\n"
-        
+        text += f"{RLM}━━━━━━━━━━━━━━━━━━━━━━\n"
+        text += f"{RLM}🏷️ کوپن: {LRI}<code>{safe_html_escape(str(coupon_code))}</code>{PDI}\n"
+        text += f"{RLM}📊 تخفیف: {LRI}{coupon_discount}%{PDI}\n"
+
         if original_price > 0 and original_price != price:
-            text += f"💰 قیمت اصلی: {original_price:,} تومان\n"
-            text += f"💎 قیمت نهایی: {price:,} تومان\n"
-    
-    text += f"📅 {now_tehran().strftime('%Y-%m-%d %H:%M:%S')}"
-    
+            text += f"{RLM}💰 قیمت: {LRI}{original_price:,}{PDI} {RLM}←{RLM} {LRI}{price:,}{PDI} تومان\n"
+
+    text += f"{RLM}📅 {LRI}{now_tehran().strftime('%Y-%m-%d %H:%M:%S')}{PDI}"
+
     # ✅ ارسال نوتیفیکیشن
     try:
         await bot.send_message(ADMIN_ID_INT, text, parse_mode=ParseMode.HTML)
@@ -5710,12 +5744,12 @@ async def send_admin_notification(purchase_type: str, data: dict):
         try:
             # ارسال ساده بدون HTML
             simple_text = (
-                f"{title}\n"
-                f"کاربر: {display_name_clean}\n"
-                f"یوزرنیم: @{user_username if user_username else 'ندارد'}\n"
-                f"آیدی: {user_id}\n"
-                f"مبلغ: {price:,} تومان\n"
-                f"نوع: {purchase_type}"
+                f"{RLM}{title}\n"
+                f"{RLM}کاربر: {display_name_clean}\n"
+                f"{RLM}یوزرنیم: @{user_username if user_username else 'ندارد'}\n"
+                f"{RLM}آیدی: {user_id}\n"
+                f"{RLM}مبلغ: {price:,} تومان\n"
+                f"{RLM}نوع: {purchase_type}"
             )
             await bot.send_message(ADMIN_ID_INT, simple_text, parse_mode=None)
             logger.info(f"📨 Notification {purchase_type} sent as plain text")
@@ -6506,7 +6540,7 @@ async def handle_admin_special_states(message: Message, user_state: dict):
 @dp.callback_query(F.data == "admin_panel")
 @admin_only(message='⛔ دسترسی محدود!', return_answer=False, on_denied=lambda callback: logger.warning(f"Unauthorized access to the admin panel by user {callback.from_user.id}"))
 async def admin_panel(callback: CallbackQuery):
-    version = "v1.9.8"
+    version = "v1.9.9"
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     logger.info('admin entered panel management')

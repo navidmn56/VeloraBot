@@ -151,7 +151,7 @@ async def close_chat(chat_id: int, closed_by: str = "user", notify_other: bool =
                             notification,
                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                                 InlineKeyboardButton(text="👤 مشاهده کاربر", callback_data=f"admin_user_{user_id}"),
-                                InlineKeyboardButton(text="💬 چت‌های فعال", callback_data="admin_chats"),
+                                InlineKeyboardButton(text=f"🎫 {t('active_chats_2538cb069a', admin_lang)}", callback_data="admin_chats"),
                             ]]),
                             parse_mode=ParseMode.HTML,
                         )
@@ -289,18 +289,40 @@ def get_user_ticket_keyboard(lang: str) -> ReplyKeyboardMarkup:
     )
 
 
+def is_support_ticket(chat: Optional[dict]) -> bool:
+    """بررسی اینکه آیا چت، یک تیکت پشتیبانی معتبر است یا نه."""
+    return (
+        isinstance(chat, dict)
+        and chat.get('kind') == 'ticket'
+        and chat.get('feedback_id') is None
+    )
+
+
+def get_active_support_tickets() -> list:
+    """دریافت تیکت‌های پشتیبانی باز (مرتب‌شده بر اساس آخرین فعالیت)"""
+    open_tickets = [
+        c for c in chats.values()
+        if isinstance(c, dict) and c.get('status') == 'open' and is_support_ticket(c)
+    ]
+    open_tickets.sort(
+        key=lambda c: (str(c.get('updated_at') or c.get('created_at') or ''), int(c.get('id') or 0)),
+        reverse=True,
+    )
+    return open_tickets
+
+
 def get_active_chats() -> list:
-    """دریافت چت‌های فعال"""
-    return [c for c in chats.values() if c.get('status') == 'open']
+    """دریافت چت‌های فعال (مستقیماً متصل به تیکت‌های پشتیبانی باز)"""
+    return get_active_support_tickets()
 
 
 def get_user_support_configs(user_id: int) -> list:
-    """دریافت سرویس‌های فعال، غیرفعال یا حذف‌شده کاربر برای پشتیبانی."""
+    """دریافت سرویس‌های فعال و غیرفعال کاربر برای پشتیبانی (بدون کانفیگ‌های حذف‌شده)."""
     return [
         order
         for order in get_valid_orders().values()
         if order.get('user_id') == user_id
-        and order.get('status') in ('approved', 'inactive', 'deleted')
+        and order.get('status') in ('approved', 'inactive')
         and (order.get('config_link') or order.get('email'))
     ]
 
@@ -314,7 +336,7 @@ def format_ticket_user_details(user_id: int, selected_order_id: Optional[int] = 
         f"💰 موجودی: {user.get('balance', 0)}",
         f"🛒 تعداد خرید: {user.get('total_purchases', 0)}",
     ]
-    user_configs = get_user_support_configs(user_id)
+    user_configs = [o for o in get_user_support_configs(user_id) if o.get('status') != 'deleted']
     details.append(f"\n📦 <b>کانفیگ‌های کاربر ({len(user_configs)}):</b>")
     for order in user_configs[:5]:
         order_id = order.get('order_id')

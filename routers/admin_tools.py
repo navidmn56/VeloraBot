@@ -199,11 +199,32 @@ def build_sub_link_from_client(*args, **kwargs):
     return ""
 
 
+def _is_support_ticket(chat) -> bool:
+    from routers.support import is_support_ticket
+    return is_support_ticket(chat)
+
+
+def _clear_admin_chat_reply_state(admin_id: int, chat_id: Optional[int] = None) -> None:
+    """پاک‌سازی امن وضعیت پاسخ ادمین به تیکت بدون حذف سایر وضعیت‌ها"""
+    state = user_states.get(admin_id)
+    if not isinstance(state, dict):
+        return
+    if chat_id is not None and str(state.get('chat_id')) != str(chat_id):
+        return
+    state.pop('awaiting_chat_reply', None)
+    state.pop('chat_id', None)
+    if not state:
+        user_states.pop(admin_id, None)
+
+
 def get_active_chats(*args, **kwargs):
     import main
     if hasattr(main, "get_active_chats"):
-        return main.get_active_chats(*args, **kwargs)
-    return []
+        items = main.get_active_chats(*args, **kwargs)
+    else:
+        from routers.support import get_active_support_tickets
+        items = get_active_support_tickets()
+    return [c for c in items if isinstance(c, dict) and c.get('status') == 'open' and _is_support_ticket(c)]
 
 
 async def relay_support_message(*args, **kwargs):
@@ -382,39 +403,57 @@ async def confirm_reset_balance(callback: CallbackQuery):
 @router.callback_query(F.data == "admin_chats")
 @admin_only(answer_on_denied=False)
 async def admin_chats_list(callback: CallbackQuery):
-    """لیست چت‌های فعال"""
-    lang = get_user(callback.from_user.id).get('lang', 'fa')
-    
+    """لیست تیکت‌های پشتیبانی باز در پنل ادمین"""
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get('lang', 'fa')
+    _clear_admin_chat_reply_state(admin_id)
+
+    RLM = "\u200F" if lang == "fa" else ""
     active = get_active_chats()
-    
+
     if not active:
-        text = t('no_active_chats_ce00e1bd0b', lang)
-        text += f"\n<code>🕐 {now_tehran().strftime('%H:%M:%S')}</code>"
-        
+        text = f"{RLM}{t('no_active_chats_ce00e1bd0b', lang)}\n{RLM}<code>🕐 {now_tehran().strftime('%H:%M:%S')}</code>"
+
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=t('refresh_cda5094083', lang), callback_data="admin_chats")],
             [InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_panel")]
         ])
-        
+
         await callback.message.edit_text(text, reply_markup=keyboard)
         await safe_answer(callback)
         return
-    
+
     buttons = []
     for chat in active:
-        user = get_user(chat['user_id'])
-        user_name_escaped = html.escape(user.get('name', 'User'))  # ✅
-        msg_count = len(chat['messages'])
+        uid = chat.get('user_id')
+        user_rec = users.get(str(uid)) or {}
+        raw_name = str(
+            user_rec.get('name') or (f"کاربر {uid}" if lang == "fa" else f"User {uid}")
+        ).strip()
+        msg_count = len(chat.get('messages') or [])
+        cfg_oid = chat.get('config_order_id')
+        if lang == "fa":
+            label = (
+                f"\u200F🎫 #{chat['id']} · {raw_name[:22]}"
+                + (f" · سفارش #{cfg_oid}" if cfg_oid else "")
+                + f" ({msg_count} پیام)"
+            )
+        else:
+            label = (
+                f"🎫 #{chat['id']} · {raw_name[:22]}"
+                + (f" · Order #{cfg_oid}" if cfg_oid else "")
+                + f" ({msg_count} msg)"
+            )
         buttons.append([InlineKeyboardButton(
-            text=t('msg_a729bc3831', lang, fa_parts=lambda: (f'{user_name_escaped}', f'{msg_count}'), en_parts=lambda: (f'{user_name_escaped}', f'{msg_count}')),
-            callback_data=f"admin_chat_{chat['id']}"
+            text=label[:64],
+            callback_data=f"admin_chat_{chat['id']}",
         )])
-    
+
     buttons.append([InlineKeyboardButton(text=t('refresh_cda5094083', lang), callback_data="admin_chats")])
     buttons.append([InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_panel")])
-    
-    text = f"💬 <b>{t('active_chats_2538cb069a', lang)}</b> ({len(active)})\n<code>🕐 {now_tehran().strftime('%H:%M:%S')}</code>"
-    
+
+    text = f"{RLM}🎫 <b>{t('active_chats_2538cb069a', lang)}</b> ({len(active)})\n{RLM}<code>🕐 {now_tehran().strftime('%H:%M:%S')}</code>"
+
     await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await safe_answer(callback)
 
@@ -422,37 +461,60 @@ async def admin_chats_list(callback: CallbackQuery):
 @router.callback_query(F.data.startswith("admin_chat_"))
 @admin_only(answer_on_denied=False)
 async def admin_chat_view(callback: CallbackQuery):
-    """مشاهده و پاسخ به چت - با بررسی بسته بودن"""
-    
+    """مشاهده و پاسخ به تیکت پشتیبانی - با بررسی بسته بودن"""
+
     lang = get_user(callback.from_user.id).get('lang', 'fa')
-    chat_id = int(callback.data.split("_")[2])
-    chat = chats.get(str(chat_id))
-    
-    if not chat:
-        await callback.answer(t('i18n_chat_not_found', lang), show_alert=True)
+    RLM = "\u200F" if lang == "fa" else ""
+    try:
+        chat_id = int(callback.data.split("_")[2])
+    except (ValueError, IndexError):
+        await callback.answer(t('active_ticket_not_found_6ed5914747', lang), show_alert=True)
         return
-    if chat.get('status') == 'closed':
+
+    chat = chats.get(str(chat_id))
+    if not chat or not _is_support_ticket(chat):
+        await callback.answer(t('active_ticket_not_found_6ed5914747', lang), show_alert=True)
+        return
+
+    if chat.get('status') != 'open':
+        _clear_admin_chat_reply_state(callback.from_user.id, chat_id)
+        user_rec = users.get(str(chat.get('user_id'))) or {}
+        uname_fa = html.escape(str(user_rec.get('name') or 'نامشخص'))
+        uname_en = html.escape(str(user_rec.get('name') or 'Unknown'))
+        closed_at_fa = html.escape(str(chat.get('closed_at') or 'نامشخص'))
+        closed_at_en = html.escape(str(chat.get('closed_at') or 'Unknown'))
         await callback.message.edit_text(
-            t('this_chat_is_closed_chat_use_c1f021ba6f', lang, fa_parts=lambda: (f'{chat_id}', f"{get_user(chat['user_id']).get('name', 'نامشخص')}", f"{chat.get('closed_at', 'نامشخص')}"), en_parts=lambda: (f'{chat_id}', f"{get_user(chat['user_id']).get('name', 'Unknown')}", f"{chat.get('closed_at', 'Unknown')}")),
+            t('this_chat_is_closed_chat_use_c1f021ba6f', lang, fa_parts=lambda: (f'{chat_id}', uname_fa, closed_at_fa), en_parts=lambda: (f'{chat_id}', uname_en, closed_at_en)),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_chats")]
             ])
         )
         await callback.answer()
         return
+
     selected_order_id = chat.get('config_order_id')
-    title = "تیکت" if chat.get('kind') == 'ticket' else "چت بازخورد"
+    title = "تیکت پشتیبانی" if lang == "fa" else "Support Ticket"
+    conv_header = "گفتگو:" if lang == "fa" else "Conversation:"
     text = (
-        f"🎫 <b>{title} #{chat_id}</b>\n"
+        f"{RLM}🎫 <b>{title} #{chat_id}</b>\n"
         f"{format_ticket_user_details(chat['user_id'], selected_order_id)}\n\n"
-        "━━━━━━━━━━━━━━━━━━\n<b>گفتگو:</b>\n"
+        f"{RLM}━━━━━━━━━━━━━━━━━━\n{RLM}<b>{conv_header}</b>\n"
     )
-    
-    for msg in chat['messages'][-8:]:
-        sender = "👤 کاربر" if msg['sender'] == 'user' else "👑 ادمین"
-        text += f"{sender}: {html.escape(str(msg.get('text', ''))[:180])}\n"
+
+    messages = chat.get('messages') or []
+    if messages:
+        for msg in messages[-8:]:
+            if lang == "fa":
+                sender = "👤 کاربر" if msg.get('sender') == 'user' else "👑 ادمین"
+            else:
+                sender = "👤 User" if msg.get('sender') == 'user' else "👑 Admin"
+            text += f"{RLM}{sender}: {html.escape(str(msg.get('text', ''))[:180])}\n"
+    else:
+        empty_note = "هنوز پیامی ثبت نشده است." if lang == "fa" else "No messages yet."
+        text += f"{RLM}<i>{empty_note}</i>\n"
+
     user_states[callback.from_user.id] = {'awaiting_chat_reply': True, 'chat_id': chat_id}
-    
+
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
             text=t('user_profile_and_orders_03211a20d3', lang),
@@ -461,36 +523,36 @@ async def admin_chat_view(callback: CallbackQuery):
         [InlineKeyboardButton(text=t('close_chat_8a1d3cb5a7', lang), callback_data=f"close_chat_{chat_id}")],
         [InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_chats")]
     ])
-    
+
     await callback.message.edit_text(text, reply_markup=keyboard)
-    
+
     await callback.message.answer(t('write_your_message_cancel_to_039426bb3a', lang))
-    
+
     await safe_answer(callback)
 
 
 @router.callback_query(F.data.startswith("close_chat_"))
 @admin_only(answer_on_denied=False)
 async def admin_close_chat(callback: CallbackQuery):
-    """بستن چت توسط ادمین"""
-    
+    """بستن تیکت پشتیبانی توسط ادمین"""
+
     lang = get_user(callback.from_user.id).get('lang', 'fa')
-    chat_id = int(callback.data.split("_")[2])
-    
-    chat = chats.get(str(chat_id))
-    if not chat or chat.get('status') != 'open':
+    try:
+        chat_id = int(callback.data.split("_")[2])
+    except (ValueError, IndexError):
         await callback.answer(t('active_ticket_not_found_6ed5914747', lang), show_alert=True)
         return
-    
+
+    chat = chats.get(str(chat_id))
+    if not chat or not _is_support_ticket(chat) or chat.get('status') != 'open':
+        await callback.answer(t('active_ticket_not_found_6ed5914747', lang), show_alert=True)
+        return
+
     await close_chat(chat_id, closed_by="admin")
-    if chat and chat.get('user_id') in user_states:
-        user_states.pop(chat['user_id'], None)
-    if callback.from_user.id in user_states:
-        user_states.pop(callback.from_user.id, None)
-    
-    
+    _clear_admin_chat_reply_state(callback.from_user.id, chat_id)
+
     await callback.message.edit_text(t('ticket_has_been_successfully_5a5aa318b8', lang, fa_parts=lambda: (f'{chat_id}',), en_parts=lambda: (f'{chat_id}',)), reply_markup=get_admin_keyboard(lang))
-    
+
     await safe_answer(callback)
 
 @router.callback_query(F.data == "admin_sync_configs")
@@ -899,23 +961,23 @@ async def admin_chat_reply(message: Message):
     chat_id = state.get('chat_id')
     
     if message.text and message.text.strip() == '/cancel':
-        user_states.pop(admin_id, None)
+        _clear_admin_chat_reply_state(admin_id)
         await message.reply(t('i18n_cancelled_short', lang))
         return
-    
+
     if not chat_id:
         return
     chat = chats.get(str(chat_id))
-    if not chat:
-        await message.reply(t('i18n_chat_not_found', lang))
-        user_states.pop(admin_id, None)
+    if not chat or not _is_support_ticket(chat):
+        await message.reply(t('active_ticket_not_found_6ed5914747', lang))
+        _clear_admin_chat_reply_state(admin_id)
         return
-    
-    if chat.get('status') == 'closed':
+
+    if chat.get('status') != 'open':
         await message.reply(
             t('i18n_admin_chat_closed', lang)
         )
-        user_states.pop(admin_id, None)
+        _clear_admin_chat_reply_state(admin_id)
         return
     try:
         reply_text = await relay_support_message(

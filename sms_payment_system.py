@@ -56,21 +56,6 @@ logger = logging.getLogger("sms_payment")
 # Iran Timezone (UTC +03:30 permanently)
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
-# Default exact sender whitelist for Blubank
-DEFAULT_ALLOWED_SENDERS = [
-    "بلو",
-    "blubank",
-    "BLUBANK",
-    "9820008080",
-    "+9820008080",
-    "20008080",
-    "+98200008080",
-    "200008080",
-    "+989999987641",
-    "989999987641",
-    "09999987641",
-]
-
 
 # ══════════════════════════════════════════════════════════════════════
 # ۱. اعتبارسنجی و تبدیل دقیق تقویم جلالی با در نظر گرفتن سال‌های کبیسه
@@ -148,6 +133,26 @@ def normalize_digits(text: str) -> str:
     return res
 
 
+def normalize_sender(sender: str) -> str:
+    """نرمال‌سازی دقیق شناسه فرستنده (شماره یا نام) برای تطبیق قطعی بدون تطبیق جزئی"""
+    raw = normalize_digits(sender or "").strip().lower()
+    if not raw:
+        return ""
+    compact = re.sub(r"[\s\-\.\(\)]+", "", raw)
+    if re.fullmatch(r"\+?\d+", compact):
+        digits = compact.lstrip("+")
+        if digits.startswith("0098"):
+            digits = digits[2:]
+        if digits.startswith("09") and len(digits) == 11:
+            return "98" + digits[1:]
+        if digits.startswith("98") and not (len(digits) == 12 and digits[2] == "9"):
+            stripped = digits[2:]
+            if stripped:
+                return stripped
+        return digits
+    return re.sub(r"\s+", " ", raw)
+
+
 # ══════════════════════════════════════════════════════════════════════
 # ۲. پارسر تخصصی و سخت‌گیرانه بلوبانک (Blubank SMS Parser)
 # ══════════════════════════════════════════════════════════════════════
@@ -162,17 +167,15 @@ class BlubankSMSParser:
         """
         خروجی: (parsed_dict_or_None, reason_message)
         """
-        norm_sender = normalize_digits(sender or "").strip().lower()
         clean_text = normalize_digits(raw_text or "").strip()
 
-        # ۱. بررسی فرستنده مجاز
-        allowed_normalized = [normalize_digits(s).strip().lower() for s in allowed_senders]
-        sender_valid = (
-            norm_sender in allowed_normalized
-            or any(norm_sender.endswith(s) for s in allowed_normalized if s.isdigit())
-            or ("بلو" in norm_sender or "blubank" in norm_sender)
-        )
-        if not sender_valid:
+        # ۱. بررسی لیست فرستندگان مجاز تنظیم‌شده توسط ادمین (بدون لیست پیش‌فرض)
+        allowed_set = {normalize_sender(s) for s in (allowed_senders or []) if normalize_sender(s)}
+        if not allowed_set:
+            return None, "هیچ فرستنده مجازی توسط ادمین تعریف نشده است"
+
+        norm_sender = normalize_sender(sender)
+        if not norm_sender or norm_sender not in allowed_set:
             return None, f"فرستنده نامعتبر است: '{sender}'"
 
         # ۲. بررسی عنوان بلوبانک در متن
@@ -221,32 +224,7 @@ class BlubankSMSParser:
         except Exception as e:
             return None, f"خطا در تبدیل تاریخ به UTC: {e}"
 
-        # ۷. استخراج و اعتبارسنجی سخت‌گیرانه مبلغ
-        amount_match = re.search(r"([0-9]{1,3}(?:[,.\s][0-9]{3})+|[0-9]+)\s*(ریال|تومان|تومن)", clean_text)
-        if not amount_match:
-            return None, "مبلغ و واحد پول (ریال/تومان) در پیامک یافت نشد"
-
-        raw_num = re.sub(r"[,.\s]", "", amount_match.group(1))
-        unit = amount_match.group(2)
-
-        try:
-            parsed_raw = int(raw_num)
-        except ValueError:
-            return None, f"مبلغ عددی نامعتبر است: {raw_num}"
-
-        if parsed_raw <= 0:
-            return None, "مبلغ پیامک صفر یا منفی است"
-
-        if unit == "ریال":
-            if parsed_raw % 10 != 0:
-                return None, f"مبلغ ریالی ({parsed_raw}) بر ۱۰ بخش‌پذیر نیست"
-            amount_toman = parsed_raw // 10
-            amount_rial = parsed_raw
-        else:
-            amount_toman = parsed_raw
-            amount_rial = amount_toman * 10
-
-        # ۸. استخراج موجودی باقی‌مانده در صورت وجود
+        # ۷. استخراج موجودی باقی‌مانده (قبل از استخراج مبلغ واریز تا با هم اشتباه نشوند)
         balance_rial = None
         bal_match = re.search(r"موجودی\s*[:؛]?\s*([0-9]{1,3}(?:[,.\s][0-9]{3})+|[0-9]+)", clean_text)
         if bal_match:
@@ -254,6 +232,58 @@ class BlubankSMSParser:
                 balance_rial = int(re.sub(r"[,.\s]", "", bal_match.group(1)))
             except ValueError:
                 pass
+
+        # ۸. استخراج و اعتبارسنجی سخت‌گیرانه مبلغ واریز (با حذف بخش موجودی و تشخیص چندمبلغی)
+        text_without_balance = re.sub(r"موجودی\s*[:؛]?[^\n]*", "", clean_text)
+        amount_candidates: List[Tuple[int, int, str]] = []
+        invalid_rial_reason: Optional[str] = None
+        nonpositive_seen = False
+
+        for m in re.finditer(r"([0-9]{1,3}(?:[,.\s][0-9]{3})+|[0-9]+)\s*(ریال|تومان|تومن)", text_without_balance):
+            raw_num = re.sub(r"[,.\s]", "", m.group(1))
+            unit = m.group(2)
+            try:
+                parsed_raw = int(raw_num)
+            except ValueError:
+                continue
+
+            if parsed_raw <= 0:
+                nonpositive_seen = True
+                continue
+
+            if unit == "ریال":
+                if parsed_raw % 10 != 0:
+                    invalid_rial_reason = f"مبلغ ریالی ({parsed_raw}) بر ۱۰ بخش‌پذیر نیست"
+                    continue
+                toman = parsed_raw // 10
+                rial = parsed_raw
+            else:
+                toman = parsed_raw
+                rial = toman * 10
+
+            line_start = text_without_balance.rfind("\n", 0, m.start()) + 1
+            line_end = text_without_balance.find("\n", m.end())
+            line_text = text_without_balance[line_start:(line_end if line_end != -1 else len(text_without_balance))]
+            amount_candidates.append((toman, rial, line_text))
+
+        if not amount_candidates:
+            if invalid_rial_reason:
+                return None, invalid_rial_reason
+            if nonpositive_seen:
+                return None, "مبلغ پیامک صفر یا منفی است"
+            return None, "مبلغ و واحد پول (ریال/تومان) در پیامک یافت نشد"
+
+        distinct_tomans = {c[0] for c in amount_candidates}
+        if len(distinct_tomans) > 1:
+            deposit_line_re = re.compile(r"واریز\s*پول|به\s*حساب\s*شما\s*نشست|واریز\s*به\s*حساب|واریز\s*شد|مبلغ|\+")
+            narrowed = [c for c in amount_candidates if deposit_line_re.search(c[2])]
+            if narrowed:
+                amount_candidates = narrowed
+                distinct_tomans = {c[0] for c in amount_candidates}
+            if len(distinct_tomans) > 1:
+                return None, "چند مبلغ متناقض در پیامک یافت شد (نیاز به بررسی دستی)"
+
+        amount_toman, amount_rial, _ = amount_candidates[0]
 
         return {
             "bank_name": "blubank",
@@ -373,7 +403,8 @@ class SMSPaymentDatabase:
         order_type: str,
         user_id: int,
         base_price: int,
-        window_minutes: int = 30
+        window_minutes: int = 30,
+        max_active_per_user: int = 2,
     ) -> Tuple[int, int]:
         if base_price < 1000:
             raise ValueError(f"Base price must be at least 1,000 Toman, got {base_price}")
@@ -398,12 +429,29 @@ class SMSPaymentDatabase:
                 WHERE status = 'active' AND expires_at_utc < ?;
             """, (now_str,))
 
-            # ۲. لغو هرگونه رزرو قبلی برای این سفارش
+            # ۲. لغو هرگونه رزرو قبلی برای این سفارش (مستقل از order_type)
             cursor.execute("""
                 UPDATE amount_reservations
                 SET status = 'cancelled'
-                WHERE order_id = ? AND order_type = ? AND status = 'active';
-            """, (order_id, order_type))
+                WHERE order_id = ? AND status = 'active';
+            """, (order_id,))
+
+            # ۲.۵. محدودیت حداکثر رزرو هم‌زمان هر کاربر (بستن بی‌صدای قدیمی‌ترین رزرو)
+            if max_active_per_user > 0:
+                cursor.execute("""
+                    SELECT id FROM amount_reservations
+                    WHERE user_id = ? AND status = 'active'
+                    ORDER BY id ASC;
+                """, (user_id,))
+                user_active_ids = [r["id"] for r in cursor.fetchall()]
+                if len(user_active_ids) >= max_active_per_user:
+                    excess = len(user_active_ids) - (max_active_per_user - 1)
+                    to_cancel = user_active_ids[:excess]
+                    placeholders = ",".join("?" for _ in to_cancel)
+                    cursor.execute(
+                        f"UPDATE amount_reservations SET status = 'cancelled' WHERE id IN ({placeholders});",
+                        to_cancel,
+                    )
 
             # ۳. پیدا کردن مبلغی که در ایندکس یکتا قفل نباشد
             for offset in possible_offsets:
@@ -433,16 +481,18 @@ class SMSPaymentDatabase:
         finally:
             conn.close()
 
-    def cancel_reservation(self, order_id: int, order_type: str):
+    def cancel_reservation(self, order_id: int, order_type: Optional[str] = None) -> int:
         conn = self._get_connection()
         try:
             cursor = conn.cursor()
             cursor.execute("""
                 UPDATE amount_reservations
                 SET status = 'cancelled'
-                WHERE order_id = ? AND order_type = ? AND status = 'active';
-            """, (order_id, order_type))
+                WHERE order_id = ? AND status = 'active';
+            """, (order_id,))
+            affected = cursor.rowcount
             conn.commit()
+            return affected
         finally:
             conn.close()
 
@@ -765,7 +815,7 @@ class SMSPaymentDatabase:
             cursor.execute("""
                 SELECT * FROM sms_transactions
                 WHERE amount_toman = ?
-                  AND status IN ('unmatched', 'ambiguous')
+                  AND status = 'unmatched'
                   AND (matched_order_id IS NULL OR matched_order_id = ?)
                 ORDER BY id DESC;
             """, (payable_amount, order_id))
@@ -835,6 +885,79 @@ class SMSPaymentDatabase:
         finally:
             conn.close()
 
+    def admin_claim_ambiguous_sms(self, tx_id: int, order_id: int) -> Dict[str, Any]:
+        """تایید دستی پیامک مبهم توسط ادمین برای یک سفارش خاص به‌صورت اتمیک"""
+        now_utc = datetime.now(timezone.utc)
+        now_utc_str = now_utc.isoformat()
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cursor = conn.cursor()
+
+            cursor.execute("SELECT * FROM sms_transactions WHERE id = ?;", (tx_id,))
+            tx_row = cursor.fetchone()
+            if not tx_row:
+                conn.rollback()
+                return {"status": "error", "reason": "پیامک یافت نشد"}
+            tx = dict(tx_row)
+            if tx.get("status") != "ambiguous":
+                conn.rollback()
+                return {"status": "error", "reason": f"وضعیت پیامک دیگر مبهم نیست ({tx.get('status')})"}
+
+            cursor.execute("""
+                UPDATE amount_reservations
+                SET status = 'expired'
+                WHERE status = 'active' AND expires_at_utc < ?;
+            """, (now_utc_str,))
+
+            cursor.execute("""
+                SELECT * FROM amount_reservations
+                WHERE order_id = ? AND status = 'active'
+                ORDER BY id DESC LIMIT 1;
+            """, (order_id,))
+            res_row = cursor.fetchone()
+            if not res_row:
+                conn.rollback()
+                return {"status": "error", "reason": "رزرو فعالی برای این سفارش یافت نشد (ممکن است منقضی یا لغو شده باشد)"}
+            res = dict(res_row)
+
+            if int(res["payable_amount"]) != int(tx.get("amount_toman") or 0):
+                conn.rollback()
+                return {"status": "error", "reason": "مبلغ پیامک با مبلغ رزرو سفارش مطابقت ندارد"}
+
+            cursor.execute("""
+                UPDATE amount_reservations
+                SET status = 'claimed', matched_at_utc = ?, matched_sms_id = ?
+                WHERE id = ? AND status = 'active';
+            """, (now_utc_str, tx_id, res["id"]))
+            if cursor.rowcount != 1:
+                conn.rollback()
+                return {"status": "error", "reason": "رزرو هم‌زمان توسط فرایند دیگری ادعا شد"}
+
+            cursor.execute("""
+                UPDATE sms_transactions
+                SET status = 'approved',
+                    matched_order_id = ?,
+                    matched_order_type = ?,
+                    matched_user_id = ?,
+                    confidence_notes = ?
+                WHERE id = ? AND status = 'ambiguous';
+            """, (
+                order_id,
+                res["order_type"],
+                res["user_id"],
+                f"تایید دستی پیامک مبهم توسط ادمین برای سفارش #{order_id}",
+                tx_id,
+            ))
+            if cursor.rowcount != 1:
+                conn.rollback()
+                return {"status": "error", "reason": "خطا در به‌روزرسانی وضعیت پیامک"}
+
+            conn.commit()
+            return {"status": "approved", "tx_id": tx_id, "reservation": res, "tx_row": tx}
+        finally:
+            conn.close()
+
     def update_fulfillment_status(self, tx_id: int, status: str, error_message: str = ""):
         conn = self._get_connection()
         try:
@@ -883,8 +1006,24 @@ class SMSPaymentDatabase:
         finally:
             conn.close()
 
+    ALLOWED_BACKUP_COLUMNS: Dict[str, set] = {
+        "amount_reservations": {
+            "id", "order_id", "order_type", "user_id", "base_price",
+            "payable_amount", "discount_offset", "status",
+            "created_at_utc", "expires_at_utc", "matched_at_utc", "matched_sms_id",
+        },
+        "sms_transactions": {
+            "id", "sms_hash", "sender", "raw_text", "parsed_bank",
+            "amount_toman", "amount_rial", "balance_rial", "bank_tx_utc",
+            "device_received_at_utc", "server_received_at_utc", "status",
+            "matched_order_id", "matched_order_type", "matched_user_id",
+            "confidence_notes", "fulfillment_status", "error_message",
+            "created_at_utc",
+        },
+    }
+
     def import_backup_data(self, backup_dict: Dict[str, Any]) -> bool:
-        """بازگردانی داده‌های پرداخت پیامکی از فایل بکاپ"""
+        """بازگردانی داده‌های پرداخت پیامکی از فایل بکاپ با اعتبارسنجی ستون‌ها"""
         if not backup_dict or not isinstance(backup_dict, dict):
             return False
         conn = self._get_connection()
@@ -897,15 +1036,19 @@ class SMSPaymentDatabase:
                 rows = backup_dict.get(tbl)
                 if not isinstance(rows, list) or not rows:
                     continue
+                allowed_cols = self.ALLOWED_BACKUP_COLUMNS[tbl]
                 for row in rows:
                     if not isinstance(row, dict) or not row:
                         continue
-                    cols = list(row.keys())
+                    cols = [c for c in row.keys() if c in allowed_cols]
+                    if not cols:
+                        continue
                     placeholders = ",".join("?" for _ in cols)
-                    col_names = ",".join(cols)
+                    col_names = ",".join(f'"{c}"' for c in cols)
+                    values = [row[c] for c in cols]
                     cursor.execute(
                         f"INSERT OR REPLACE INTO {tbl} ({col_names}) VALUES ({placeholders});",
-                        list(row.values()),
+                        values,
                     )
             conn.commit()
             return True
@@ -939,6 +1082,7 @@ class SMSWebhookServer:
         self.runner: Optional[web.AppRunner] = None
         self.site: Optional[web.TCPSite] = None
         self._rate_limits: Dict[str, List[float]] = {}
+        self._last_rl_prune: float = 0.0
         self._setup_routes()
 
     def _setup_routes(self):
@@ -947,25 +1091,66 @@ class SMSWebhookServer:
 
     def _check_rate_limit(self, client_ip: str, max_per_minute: int = 40) -> bool:
         now = time.time()
-        timestamps = self._rate_limits.setdefault(client_ip, [])
-        self._rate_limits[client_ip] = [t for t in timestamps if now - t < 60]
-        if len(self._rate_limits) > 500:
-            stale = [ip for ip, ts in self._rate_limits.items() if not ts]
-            for ip in stale:
+        if (now - self._last_rl_prune >= 60.0) or (len(self._rate_limits) > 200):
+            stale_ips = []
+            for ip, ts_list in self._rate_limits.items():
+                fresh = [t for t in ts_list if now - t < 60]
+                if fresh:
+                    self._rate_limits[ip] = fresh
+                else:
+                    stale_ips.append(ip)
+            for ip in stale_ips:
                 self._rate_limits.pop(ip, None)
-        if len(self._rate_limits[client_ip]) >= max_per_minute:
+            if len(self._rate_limits) > 2000:
+                overflow = len(self._rate_limits) - 2000
+                for old_ip in list(self._rate_limits.keys())[:overflow]:
+                    self._rate_limits.pop(old_ip, None)
+            self._last_rl_prune = now
+
+        timestamps = [t for t in self._rate_limits.get(client_ip, []) if now - t < 60]
+        if len(timestamps) >= max_per_minute:
+            self._rate_limits[client_ip] = timestamps
             return False
-        self._rate_limits[client_ip].append(now)
+        timestamps.append(now)
+        self._rate_limits[client_ip] = timestamps
         return True
 
     @staticmethod
     def _extract_client_ip(request: web.Request) -> str:
-        return (
-            request.headers.get("CF-Connecting-IP")
-            or request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            or request.remote
-            or "127.0.0.1"
-        )
+        remote = (request.remote or "").strip()
+        if remote in ("127.0.0.1", "::1"):
+            return (
+                request.headers.get("CF-Connecting-IP")
+                or request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+                or remote
+            )
+        return remote or "unknown"
+
+    @staticmethod
+    def _parse_device_received_at(raw_rx: str) -> Optional[datetime]:
+        val_str = (raw_rx or "").strip()
+        if not val_str:
+            return None
+        if re.fullmatch(r"\d+(?:\.\d+)?", val_str):
+            try:
+                ts = float(val_str)
+            except ValueError:
+                return None
+            if ts >= 1e12:
+                ts /= 1000.0
+            elif ts < 1e9:
+                return None
+            try:
+                return datetime.fromtimestamp(ts, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                return None
+        try:
+            dt = datetime.fromisoformat(val_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=TEHRAN_TZ)
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            return None
 
     @staticmethod
     def _record_security_hit(client_ip: str, path: str, status_code: int) -> None:
@@ -1047,6 +1232,19 @@ class SMSWebhookServer:
             self._record_security_hit(client_ip, "/api/sms-webhook", 401)
             return web.json_response({"error": "Unauthorized"}, status=401)
 
+        if self.manager.is_hmac_enabled():
+            sig_header = (request.headers.get("X-Signature") or "").strip().lower()
+            sig_hex = sig_header.removeprefix("sha256=").strip()
+            expected_sig = hmac.new(
+                self.manager.get_hmac_secret().encode("utf-8"),
+                raw_body_bytes,
+                hashlib.sha256,
+            ).hexdigest().lower()
+            if not sig_hex or not hmac.compare_digest(sig_hex, expected_sig):
+                logger.warning(f"Webhook HMAC signature verification failed from {client_ip}.")
+                self._record_security_hit(client_ip, "/api/sms-webhook", 401)
+                return web.json_response({"error": "Invalid HMAC signature"}, status=401)
+
         self._record_security_hit(client_ip, "/api/sms-webhook", 200)
 
         try:
@@ -1089,6 +1287,17 @@ class SMSWebhookServer:
         if not raw_text:
             logger.warning("Webhook request did not contain an SMS message.")
             return web.json_response({"error": "Missing or empty 'message'"}, status=400)
+
+        if device_received_at:
+            rx_dt = self._parse_device_received_at(device_received_at)
+            if rx_dt is not None:
+                now_utc = datetime.now(timezone.utc)
+                max_age_min = max(self.manager.get_window_minutes() + 15, 60)
+                if rx_dt > now_utc + timedelta(minutes=5) or rx_dt < now_utc - timedelta(minutes=max_age_min):
+                    logger.warning(f"Webhook stale/future timestamp rejected from {client_ip}: {device_received_at}")
+                    self._record_security_hit(client_ip, "/api/sms-webhook", 400)
+                    return web.json_response({"error": "Stale or invalid request timestamp"}, status=400)
+                device_received_at = rx_dt.isoformat()
 
         result = await self.manager.process_incoming_sms(
             sender=sender,
@@ -1149,9 +1358,12 @@ class SMSPaymentManager:
         cfg.setdefault("webhook_port", 8088)
         cfg.setdefault("webhook_host", "127.0.0.1")
         cfg.setdefault("public_url", os.getenv("SMS_WEBHOOK_PUBLIC_URL", "").strip())
-        cfg.setdefault("allowed_senders", DEFAULT_ALLOWED_SENDERS)
+        cfg.setdefault("allowed_senders", [])
+        cfg.setdefault("hmac_secret", "")
         if not cfg.get("secret_token"):
             cfg["secret_token"] = secrets.token_hex(24)
+            if self._main is not None:
+                self._save_settings()
         return cfg
 
     def _save_settings(self):
@@ -1167,6 +1379,12 @@ class SMSPaymentManager:
     def get_secret_token(self) -> str:
         return self._get_settings().get("secret_token", "")
 
+    def get_hmac_secret(self) -> str:
+        return str(self._get_settings().get("hmac_secret", "") or "").strip()
+
+    def is_hmac_enabled(self) -> bool:
+        return bool(self.get_hmac_secret())
+
     def get_window_minutes(self) -> int:
         return int(self._get_settings().get("window_minutes", 30))
 
@@ -1181,7 +1399,34 @@ class SMSPaymentManager:
 
     def get_allowed_senders(self) -> List[str]:
         saved = self._get_settings().get("allowed_senders", [])
-        return list(set( saved + DEFAULT_ALLOWED_SENDERS ))
+        if not isinstance(saved, list):
+            return []
+        return [str(s) for s in saved if str(s).strip()]
+
+    def add_allowed_sender(self, raw_sender: str) -> Tuple[bool, str]:
+        cleaned = normalize_digits(str(raw_sender or "")).strip()[:50]
+        norm = normalize_sender(cleaned)
+        if not norm:
+            return False, "فرستنده معتبر نیست."
+        cfg = self._get_settings()
+        current = list(self.get_allowed_senders())
+        if any(normalize_sender(s) == norm for s in current):
+            return False, f"فرستنده '{cleaned}' قبلاً ثبت شده است."
+        current.append(cleaned)
+        cfg["allowed_senders"] = current
+        self._save_settings()
+        return True, cleaned
+
+    def remove_allowed_sender_at(self, index: int) -> Optional[str]:
+        cfg = self._get_settings()
+        current = list(self.get_allowed_senders())
+        if index < 0 or index >= len(current):
+            return None
+        removed = current.pop(index)
+        cfg["allowed_senders"] = current
+        self._save_settings()
+        return removed
+
     async def process_incoming_sms(
         self,
         sender: str,
@@ -1278,6 +1523,14 @@ class SMSPaymentManager:
                 await self._notify_admin_fulfillment_failed(parsed, reservation, tx_id, err_msg)
             elif fulfillment_status == "manual_fulfillment_required":
                 await self._notify_admin_manual_fulfillment(parsed, reservation, tx_id, err_msg)
+            elif fulfillment_status == "order_not_payable":
+                await asyncio.to_thread(
+                    self.db.update_fulfillment_status,
+                    tx_id=tx_id,
+                    status="blocked_order_status",
+                    error_message=err_msg,
+                )
+                await self._notify_admin_blocked_order(parsed, reservation, err_msg)
 
             return {
                 "status": "approved",
@@ -1287,7 +1540,7 @@ class SMSPaymentManager:
 
         elif status == "ambiguous":
             candidates = match_result.get("candidates", [])
-            await self._notify_admin_ambiguous(parsed, candidates)
+            await self._notify_admin_ambiguous(parsed, candidates, match_result.get("tx_id", 0))
             return {"status": "ambiguous", "candidates_count": len(candidates)}
 
         elif status == "claimed_by_concurrent_task":
@@ -1341,7 +1594,7 @@ class SMSPaymentManager:
 
         if self._main:
             existing_order = self._main.orders.get(str(order_id))
-            if existing_order and existing_order.get("status") == "approved":
+            if existing_order and _is_sms_order_delivered(existing_order):
                 await asyncio.to_thread(
                     self.db.update_fulfillment_status,
                     tx_id=tx_id,
@@ -1354,10 +1607,13 @@ class SMSPaymentManager:
             order_id=order_id,
             order_type=order_type,
         )
+        db_fulfillment_status = (
+            "blocked_order_status" if fulfillment_status == "order_not_payable" else fulfillment_status
+        )
         await asyncio.to_thread(
             self.db.update_fulfillment_status,
             tx_id=tx_id,
-            status=fulfillment_status,
+            status=db_fulfillment_status,
             error_message=err_msg,
         )
 
@@ -1373,6 +1629,9 @@ class SMSPaymentManager:
             await self._notify_admin_fulfillment_failed(parsed_summary, reservation, tx_id, err_msg)
         elif fulfillment_status == "manual_fulfillment_required":
             await self._notify_admin_manual_fulfillment(parsed_summary, reservation, tx_id, err_msg)
+        elif fulfillment_status == "order_not_payable":
+            await self._notify_admin_blocked_order(parsed_summary, reservation, err_msg)
+            return {"status": "expired", "reservation": reservation}
 
         return {
             "status": "verified_now",
@@ -1395,6 +1654,8 @@ class SMSPaymentManager:
                 )
                 if success:
                     return "fulfilled", ""
+                if str(msg).startswith("order_not_payable:"):
+                    return "order_not_payable", str(msg)
                 return "failed_pending_retry", msg
 
             else:
@@ -1481,12 +1742,13 @@ class SMSPaymentManager:
             return
         admin_id = self._main.ADMIN_ID_INT
         order_id = reservation["order_id"]
+        safe_err = html.escape(str(err_msg or "خطای نامشخص"))
         text = f"""⚠️ <b>پرداخت تایید شد اما تحویل سرویس در پنل با خطا مواجه شد!</b>
 ━━━━━━━━━━━━━━━━━━━━━━
 🆔 <b>سفارش:</b> #{order_id}
 💰 <b>مبلغ:</b> <code>{parsed['amount_toman']:,}</code> تومان
 👤 <b>کاربر:</b> <code>{reservation['user_id']}</code>
-❌ <b>خطای پنل:</b> <code>{err_msg}</code>
+❌ <b>خطای پنل:</b> <code>{safe_err}</code>
 ━━━━━━━━━━━━━━━━━━━━━━
 🔒 <i>پرداخت کاربر قطعی است و گم نمی‌شود. پس از رفع قطعی پنل، دکمه زیر را برای تحویل بزنید.</i>"""
         try:
@@ -1502,7 +1764,7 @@ class SMSPaymentManager:
             return
         admin_id = self._main.ADMIN_ID_INT
         order_id = reservation["order_id"]
-        text = f"""ℹ️ <b>پرداخت تایید شد (پنل سنایی غیرفعال است - نیاز به تحویل دستی)</b>
+        text = f"""ℹ️ <b>پرداخت تایید شد (پنل غیرفعال است - نیاز به تحویل دستی)</b>
 ━━━━━━━━━━━━━━━━━━━━━━
 🆔 <b>سفارش:</b> #{order_id}
 💰 <b>مبلغ:</b> <code>{parsed['amount_toman']:,}</code> تومان
@@ -1511,13 +1773,13 @@ class SMSPaymentManager:
 لطفاً کانفیگ را به صورت دستی در بخش مدیریت سفارشات تحویل دهید."""
         try:
             markup = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="🔍 مشاهده سفارش", callback_data=f"admin_view_order_{order_id}")
+                InlineKeyboardButton(text="🔍 مشاهده سفارش", callback_data=f"view_order_{order_id}")
             ]])
             await self._main.bot.send_message(admin_id, text, reply_markup=markup, parse_mode=ParseMode.HTML)
         except Exception as e:
             logger.warning(f"Failed to send manual fulfillment alert to admin: {e}")
 
-    async def _notify_admin_ambiguous(self, parsed: dict, candidates: list):
+    async def _notify_admin_ambiguous(self, parsed: dict, candidates: list, tx_id: int = 0):
         if not self._main or not hasattr(self._main, "bot"):
             return
         admin_id = self._main.ADMIN_ID_INT
@@ -1528,11 +1790,43 @@ class SMSPaymentManager:
 ⏰ <b>زمان پیامک:</b> <code>{parsed['bank_time_str']}</code>
 🔍 <b>سفارش‌های کاندید:</b> {oids}
 ━━━━━━━━━━━━━━━━━━━━━━
-⛔ جهت جلوگیری از تایید اشتباه، تایید خودکار لغو شد و نیاز به بررسی دستی دارد."""
+⛔ جهت جلوگیری از تایید اشتباه، تایید خودکار لغو شد. در صورت اطمینان می‌توانید از دکمه‌های زیر سفارش صحیح را تایید کنید:"""
+        buttons = []
+        if tx_id:
+            for c in candidates[:6]:
+                c_oid = c["order_id"]
+                c_uid = c["user_id"]
+                buttons.append([InlineKeyboardButton(
+                    text=f"✅ تایید برای سفارش #{c_oid} (کاربر {c_uid})",
+                    callback_data=f"sms_resolve_amb_{tx_id}_{c_oid}",
+                )])
+        markup = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
         try:
-            await self._main.bot.send_message(admin_id, text, parse_mode=ParseMode.HTML)
+            await self._main.bot.send_message(admin_id, text, reply_markup=markup, parse_mode=ParseMode.HTML)
         except Exception as e:
             logger.warning(f"Failed to send ambiguous alert to admin: {e}")
+
+    async def _notify_admin_blocked_order(self, parsed: dict, reservation: dict, reason: str):
+        if not self._main or not hasattr(self._main, "bot"):
+            return
+        admin_id = self._main.ADMIN_ID_INT
+        order_id = reservation["order_id"]
+        safe_reason = html.escape(str(reason or ""))
+        text = f"""🚨 <b>هشدار: دریافت پیامک واریز برای سفارش رد/لغو شده!</b>
+━━━━━━━━━━━━━━━━━━━━━━
+🆔 <b>سفارش:</b> #{order_id}
+👤 <b>کاربر:</b> <code>{reservation['user_id']}</code>
+💰 <b>مبلغ:</b> <code>{parsed['amount_toman']:,}</code> تومان
+📌 <b>وضعیت/علت مسدودسازی:</b> <code>{safe_reason}</code>
+━━━━━━━━━━━━━━━━━━━━━━
+⛔ تحویل خودکار انجام نشد. در صورت نیاز از مدیریت سفارشات بررسی کنید."""
+        try:
+            markup = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="🔍 مشاهده سفارش", callback_data=f"view_order_{order_id}")
+            ]])
+            await self._main.bot.send_message(admin_id, text, reply_markup=markup, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            logger.warning(f"Failed to send blocked-order alert to admin: {e}")
 
     async def _notify_admin_unmatched(self, parsed: dict, reason: str = ""):
         if not self._main or not hasattr(self._main, "bot"):
@@ -1556,6 +1850,30 @@ class SMSPaymentManager:
             logger.warning(f"Failed to send unmatched notification to admin: {e}")
 
 
+def _is_sms_order_delivered(order: Optional[dict]) -> bool:
+    """تشخیص تحویل کامل سفارش برای جلوگیری از تایید تکراری اما اجازه تلاش مجدد در خطای پنل"""
+    if not isinstance(order, dict):
+        return False
+    if order.get("delivery_status") == "delivered":
+        return True
+    if order.get("status") != "approved":
+        return False
+    if order.get("type") == "balance_charge":
+        return True
+    is_extend = bool(order.get("is_extend")) or order.get("type") == "extend" or order.get("parent_order_id") is not None
+    if is_extend:
+        return order.get("new_days") is not None
+    return bool(order.get("config_link") or order.get("sub_link") or order.get("wg_config_text"))
+
+
+def _mask_secret(value: str) -> str:
+    if not value:
+        return "تنظیم نشده"
+    if len(value) <= 8:
+        return "***"
+    return f"{value[:4]}...{value[-4:]}"
+
+
 # نمونه سراسری
 sms_payment_manager = SMSPaymentManager()
 
@@ -1568,6 +1886,7 @@ def get_admin_sms_settings_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
     enabled = sms_payment_manager.is_enabled()
     test_mode = sms_payment_manager.is_test_mode()
     window = sms_payment_manager.get_window_minutes()
+    senders_cnt = len(sms_payment_manager.get_allowed_senders())
 
     status_btn = t(
         'i18n_sms_status_line', lang,
@@ -1575,10 +1894,16 @@ def get_admin_sms_settings_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
         en_parts=lambda: (t('i18n_status_active' if enabled else 'i18n_status_inactive', lang),),
     )
     mode_btn = t('i18n_sms_mode_test' if test_mode else 'i18n_sms_mode_live', lang)
+    senders_btn = (
+        f"📱 فرستنده‌های مجاز ({senders_cnt})"
+        if lang == "fa"
+        else f"📱 Allowed Senders ({senders_cnt})"
+    )
 
     buttons = [
         [InlineKeyboardButton(text=status_btn, callback_data="sms_toggle_enabled")],
         [InlineKeyboardButton(text=mode_btn, callback_data="sms_toggle_test_mode")],
+        [InlineKeyboardButton(text=senders_btn, callback_data="sms_senders_menu")],
         [
             InlineKeyboardButton(text=t('i18n_sms_expiry_window', lang, fa_parts=lambda: (f'{window}',), en_parts=lambda: (f'{window}',)), callback_data="sms_cycle_window"),
             InlineKeyboardButton(text=t('i18n_sms_webhook_token', lang), callback_data="sms_view_token")
@@ -1598,25 +1923,114 @@ def register_sms_payment_handlers(dp, main_module):
     def get_admin_id():
         return main_module.ADMIN_ID_INT
 
+    def _clear_sms_sender_state(admin_id: int) -> None:
+        st = main_module.user_states.get(admin_id)
+        if isinstance(st, dict):
+            st.pop("awaiting_sms_sender_add", None)
+            if not st:
+                main_module.user_states.pop(admin_id, None)
+
+    def _build_senders_view() -> Tuple[str, InlineKeyboardMarkup]:
+        senders = sms_payment_manager.get_allowed_senders()
+        if not senders:
+            text = (
+                "📱 <b>مدیریت فرستنده‌های مجاز پیامک</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "⚠️ <b>هیچ فرستنده‌ای تعریف نشده است!</b>\n"
+                "تا زمانی که فرستنده بانک را ثبت نکنید، هیچ پیامکی به‌صورت خودکار تایید نمی‌شود.\n\n"
+                "💡 <i>می‌توانید از دکمه زیر فرستنده را وارد کنید، یا در «تاریخچه پیامک‌ها» روی دکمه افزودن سریع کلیک کنید.</i>"
+            )
+        else:
+            lines = [
+                "📱 <b>مدیریت فرستنده‌های مجاز پیامک</b>",
+                "━━━━━━━━━━━━━━━━━━━━━━",
+                f"تعداد فرستنده‌های فعال: <b>{len(senders)}</b>\n",
+            ]
+            for idx, s in enumerate(senders, start=1):
+                lines.append(f"{idx}. <code>{html.escape(s)}</code> (نرمال: <code>{html.escape(normalize_sender(s))}</code>)")
+            lines.append("\nبرای حذف هر مورد روی دکمه حذف آن کلیک کنید:")
+            text = "\n".join(lines)
+
+        kb_rows = []
+        for idx, s in enumerate(senders):
+            kb_rows.append([InlineKeyboardButton(
+                text=f"🗑 حذف: {s[:30]}",
+                callback_data=f"sms_del_sender_{idx}",
+            )])
+        kb_rows.append([InlineKeyboardButton(text="➕ افزودن فرستنده جدید", callback_data="sms_add_sender")])
+        kb_rows.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data="admin_sms_payment")])
+        return text, InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+    def _build_token_security_view(reveal_token: bool = False, reveal_hmac: bool = False) -> Tuple[str, InlineKeyboardMarkup]:
+        token = sms_payment_manager.get_secret_token()
+        hmac_secret = sms_payment_manager.get_hmac_secret()
+        token_disp = token if reveal_token else _mask_secret(token)
+        hmac_disp = (hmac_secret if reveal_hmac else _mask_secret(hmac_secret)) if hmac_secret else "غیرفعال (تنظیم نشده)"
+        hmac_status = "🟢 فعال (الزامی در X-Signature)" if hmac_secret else "🟡 غیرفعال"
+
+        text = f"""🔑 <b>امنیت و توکن وب‌هوک پیامک</b>
+━━━━━━━━━━━━━━━━━━━━━━
+🔹 <b>توکن هدر (<code>X-Secret-Token</code>):</b>
+<code>{html.escape(token_disp)}</code>
+
+🔹 <b>امضای بدنه (<code>X-Signature</code> / HMAC-SHA256):</b> {hmac_status}
+<code>{html.escape(hmac_disp)}</code>
+
+🔒 <i>مقادیر حساس برای امنیت در نمایش پیش‌فرض ماسک شده‌اند. برای مشاهده کامل از دکمه‌های زیر استفاده کنید.</i>"""
+
+        rows = [
+            [
+                InlineKeyboardButton(
+                    text="🙈 مخفی کردن توکن" if reveal_token else "👁 نمایش کامل توکن",
+                    callback_data="sms_view_token" if reveal_token else "sms_reveal_token",
+                ),
+                InlineKeyboardButton(text="🔄 بازتولید توکن", callback_data="sms_regenerate_token"),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔄 تولید کلید جدید HMAC" if hmac_secret else "🔐 فعال‌سازی و تولید کلید HMAC",
+                    callback_data="sms_generate_hmac",
+                ),
+            ],
+        ]
+        if hmac_secret:
+            rows.append([
+                InlineKeyboardButton(
+                    text="🙈 مخفی کردن HMAC" if reveal_hmac else "👁 نمایش کامل HMAC",
+                    callback_data="sms_view_token" if reveal_hmac else "sms_reveal_hmac",
+                ),
+                InlineKeyboardButton(text="❌ غیرفعال‌سازی HMAC", callback_data="sms_clear_hmac"),
+            ])
+        rows.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data="admin_sms_payment")])
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
     @dp.callback_query(F.data == "admin_sms_payment")
     @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
     async def admin_sms_payment_menu(callback: CallbackQuery):
+        _clear_sms_sender_state(callback.from_user.id)
         lang = main_module.get_user(callback.from_user.id).get("lang", "fa")
         public_url = sms_payment_manager.get_public_url()
         token = sms_payment_manager.get_secret_token()
-        masked_token = f"{token[:4]}...{token[-4:]}" if len(token) > 8 else "***"
+        masked_token = _mask_secret(token)
+        hmac_secret = sms_payment_manager.get_hmac_secret()
+        senders = sms_payment_manager.get_allowed_senders()
+        sender_warning = (
+            "\n⚠️ <b>هشدار:</b> هنوز هیچ فرستنده مجازی تعریف نشده است!"
+            if not senders else ""
+        )
 
         text = f"""💳 <b>تنظیمات تایید خودکار پرداخت پیامکی (بلوبانک)</b>
 ━━━━━━━━━━━━━━━━━━━━━━
 🔹 <b>آدرس وب‌هوک امن:</b>
-<code>{public_url}</code>
+<code>{html.escape(public_url or 'تنظیم نشده')}</code>
 
-🔹 <b>پورت لوکال سرور:</b> <code>127.0.0.1:8088</code>
-🔹 <b>فایل لاگ خام:</b> <code>data/sms_webhook_raw.log</code>
+🔹 <b>پورت لوکال سرور:</b> <code>{html.escape(sms_payment_manager.get_webhook_host())}:{sms_payment_manager.get_webhook_port()}</code>
 🔹 <b>وضعیت سیستم:</b> {'🟢 فعال' if sms_payment_manager.is_enabled() else '🔴 غیرفعال'}
 🔹 <b>حالت کاری:</b> {'🧪 تست (شبیه‌سازی و گزارش بدون تایید)' if sms_payment_manager.is_test_mode() else '⚡ تایید خودکار و تحویل آنی'}
 🔹 <b>پنجره مجاز واریز:</b> {sms_payment_manager.get_window_minutes()} دقیقه
-🔹 <b>توکن جاری:</b> <code>{masked_token}</code>
+🔹 <b>فرستنده‌های مجاز:</b> {len(senders)} مورد
+🔹 <b>امضای HMAC-SHA256:</b> {'🟢 فعال' if hmac_secret else '🟡 غیرفعال'}
+🔹 <b>توکن جاری:</b> <code>{html.escape(masked_token)}</code>{sender_warning}
 ━━━━━━━━━━━━━━━━━━━━━━"""
 
         try:
@@ -1632,6 +2046,95 @@ def register_sms_payment_handlers(dp, main_module):
                 parse_mode=ParseMode.HTML
             )
         await callback.answer()
+
+    @dp.callback_query(F.data == "sms_senders_menu")
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def sms_senders_menu(callback: CallbackQuery):
+        _clear_sms_sender_state(callback.from_user.id)
+        text, markup = _build_senders_view()
+        await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+        await callback.answer()
+
+    @dp.callback_query(F.data == "sms_add_sender")
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def sms_add_sender_prompt(callback: CallbackQuery):
+        st = main_module.user_states.setdefault(callback.from_user.id, {})
+        st["awaiting_sms_sender_add"] = True
+        text = (
+            "➕ <b>افزودن فرستنده مجاز پیامک</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "لطفاً شماره سرشماره یا نام دقیق فرستنده پیامک بانک را ارسال کنید\n"
+            "(مثلاً <code>+9820008080</code> یا <code>blubank</code> یا <code>بلو</code>).\n\n"
+            "<i>برای انصراف <code>/cancel</code> بفرستید یا دکمه بازگشت را بزنید.</i>"
+        )
+        markup = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 بازگشت", callback_data="sms_senders_menu")]
+        ])
+        await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+        await callback.answer()
+
+    @dp.message(
+        F.text,
+        lambda m: (
+            getattr(m, "from_user", None) is not None
+            and m.from_user.id == get_admin_id()
+            and bool(main_module.user_states.get(m.from_user.id, {}).get("awaiting_sms_sender_add"))
+        ),
+    )
+    async def handle_sms_sender_input(message):
+        admin_id = message.from_user.id
+        raw = (message.text or "").strip()
+        if raw == "/cancel":
+            _clear_sms_sender_state(admin_id)
+            text, markup = _build_senders_view()
+            await message.reply(f"❌ عملیات لغو شد.\n\n{text}", reply_markup=markup, parse_mode=ParseMode.HTML)
+            return
+
+        ok, info = sms_payment_manager.add_allowed_sender(raw)
+        if not ok:
+            await message.reply(f"⚠️ {html.escape(info)}\nلطفاً دوباره ارسال کنید یا /cancel بزنید.", parse_mode=ParseMode.HTML)
+            return
+
+        _clear_sms_sender_state(admin_id)
+        text, markup = _build_senders_view()
+        await message.reply(
+            f"✅ فرستنده <code>{html.escape(info)}</code> اضافه شد.\n\n{text}",
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+        )
+
+    @dp.callback_query(F.data.startswith("sms_del_sender_"))
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def sms_delete_sender(callback: CallbackQuery):
+        try:
+            idx = int(callback.data.split("_")[3])
+        except (IndexError, ValueError):
+            await callback.answer("❌ نامعتبر", show_alert=True)
+            return
+        removed = sms_payment_manager.remove_allowed_sender_at(idx)
+        if removed is None:
+            await callback.answer("❌ فرستنده یافت نشد", show_alert=True)
+        else:
+            await callback.answer(f"🗑 فرستنده '{removed}' حذف شد", show_alert=False)
+        text, markup = _build_senders_view()
+        await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+    @dp.callback_query(F.data.startswith("sms_quick_add_sender_"))
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def sms_quick_add_sender(callback: CallbackQuery):
+        try:
+            tx_id = int(callback.data.split("_")[4])
+        except (IndexError, ValueError):
+            await callback.answer("❌ نامعتبر", show_alert=True)
+            return
+        tx = await asyncio.to_thread(sms_payment_manager.db.get_transaction_by_id, tx_id)
+        sender = (tx or {}).get("sender", "").strip()
+        if not sender or sender == "UNKNOWN_SENDER":
+            await callback.answer("❌ فرستنده معتبر یافت نشد", show_alert=True)
+            return
+        ok, info = sms_payment_manager.add_allowed_sender(sender)
+        await callback.answer(f"✅ '{info}' به فرستنده‌های مجاز اضافه شد." if ok else f"ℹ️ {info}", show_alert=True)
+        await view_sms_logs(callback)
 
     @dp.callback_query(F.data == "sms_toggle_enabled")
     @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
@@ -1682,18 +2185,21 @@ def register_sms_payment_handlers(dp, main_module):
     @dp.callback_query(F.data == "sms_view_token")
     @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
     async def view_sms_token(callback: CallbackQuery):
-        token = sms_payment_manager.get_secret_token()
-        text = f"""🔑 <b>توکن امنیتی وب‌هوک پیامک</b>
-━━━━━━━━━━━━━━━━━━━━━━
-🔹 <b>توکن کامل (جهت تنظیم در اپلیکیشن):</b>
-<code>{token}</code>
+        text, markup = _build_token_security_view(reveal_token=False, reveal_hmac=False)
+        await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+        await callback.answer()
 
-🔒 <i>این مقدار را در بخش Headers با نام <code>X-Secret-Token</code> قرار دهید.</i>"""
+    @dp.callback_query(F.data == "sms_reveal_token")
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def reveal_sms_token(callback: CallbackQuery):
+        text, markup = _build_token_security_view(reveal_token=True, reveal_hmac=False)
+        await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+        await callback.answer()
 
-        markup = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔄 بازتولید توکن جدید", callback_data="sms_regenerate_token")],
-            [InlineKeyboardButton(text="🔙 بازگشت", callback_data="admin_sms_payment")]
-        ])
+    @dp.callback_query(F.data == "sms_reveal_hmac")
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def reveal_sms_hmac(callback: CallbackQuery):
+        text, markup = _build_token_security_view(reveal_token=False, reveal_hmac=True)
         await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
         await callback.answer()
 
@@ -1703,7 +2209,29 @@ def register_sms_payment_handlers(dp, main_module):
         cfg = sms_payment_manager._get_settings()
         cfg["secret_token"] = secrets.token_hex(24)
         sms_payment_manager._save_settings()
-        await view_sms_token(callback)
+        await callback.answer("🔄 توکن جدید تولید شد (برای کپی «نمایش کامل» را بزنید)", show_alert=True)
+        text, markup = _build_token_security_view(reveal_token=False, reveal_hmac=False)
+        await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+    @dp.callback_query(F.data == "sms_generate_hmac")
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def generate_sms_hmac(callback: CallbackQuery):
+        cfg = sms_payment_manager._get_settings()
+        cfg["hmac_secret"] = secrets.token_hex(32)
+        sms_payment_manager._save_settings()
+        await callback.answer("🔐 کلید HMAC تولید و فعال شد (برای کپی «نمایش کامل HMAC» را بزنید)", show_alert=True)
+        text, markup = _build_token_security_view(reveal_token=False, reveal_hmac=False)
+        await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+    @dp.callback_query(F.data == "sms_clear_hmac")
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def clear_sms_hmac(callback: CallbackQuery):
+        cfg = sms_payment_manager._get_settings()
+        cfg["hmac_secret"] = ""
+        sms_payment_manager._save_settings()
+        await callback.answer("❌ امضای HMAC غیرفعال شد", show_alert=True)
+        text, markup = _build_token_security_view(reveal_token=False, reveal_hmac=False)
+        await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
 
     @dp.callback_query(F.data == "sms_view_guide")
     @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
@@ -1712,36 +2240,38 @@ def register_sms_payment_handlers(dp, main_module):
         if lang == "en":
             text = """📱 <b>SMS Forwarder Setup Guide</b>
 ━━━━━━━━━━━━━━━━━━━━━━
-<b>1. Private server setup:</b>
-Configure your tunnel or reverse proxy using your private deployment settings. Keep hostnames and server configuration out of this public repository.
+<b>1. Admin panel setup:</b>
+- Add your bank's exact sender ID under <b>Allowed Senders</b> (empty list blocks all auto-approvals).
+- Generate an <b>HMAC-SHA256 Secret</b> in Webhook Token settings.
 
 <b>2. SMS Forwarder app:</b>
-- <b>Request URL:</b> Copy it from your private deployment settings. Do not post or commit it.
+- <b>Request URL:</b> Copy your private webhook URL from this menu.
 - <b>Method:</b> POST
+- <b>Store failed messages for retry:</b> Enable (ON) so messages are retried if tunnel/server is temporarily offline.
+- <b>Sign with HMAC-SHA-256:</b> Enable (ON) and paste your HMAC Secret (sent in <code>X-Signature</code>).
 - <b>Headers:</b>
 <code>X-Secret-Token: YOUR_PRIVATE_TOKEN</code>
 <code>Content-Type: application/json</code>
 - <b>Payload / Body Template:</b>
-<code>{"sender":"[from]","message":"[msg]","received_at":"[receive_time]"}</code>
-
-Use the private token configured for your deployment. Never include real URLs or tokens in public documentation, screenshots, or source control.
+<code>{"sender":"%from%","message":"%text%","received_at":"%receivedStamp%"}</code>
 ━━━━━━━━━━━━━━━━━━━━━━"""
         else:
             text = """📱 <b>راهنمای تنظیم SMS Forwarder</b>
 ━━━━━━━━━━━━━━━━━━━━━━
-<b>۱. تنظیم خصوصی سرور:</b>
-تونل یا پراکسی معکوس را با تنظیمات خصوصی استقرار خود پیکربندی کنید. نام میزبان و تنظیمات سرور را در این مخزن عمومی قرار ندهید.
+<b>۱. تنظیمات پنل ادمین:</b>
+- ابتدا در بخش <b>فرستنده‌های مجاز</b>، شناسه یا سرشماره دقیق پیامک بانک را ثبت کنید (بدون ثبت فرستنده، تایید خودکار انجام نمی‌شود).
+- در بخش <b>توکن وب‌هوک</b>، کلید <b>HMAC-SHA256</b> بسازید.
 
-<b>۲. تنظیم اپلیکیشن SMS Forwarder:</b>
-- <b>آدرس درخواست:</b> آن را از تنظیمات خصوصی استقرار بردارید؛ منتشر یا commit نکنید.
+<b>۲. تنظیم اپلیکیشن گوشی (SMS Forwarder):</b>
+- <b>آدرس درخواست (Webhook URL):</b> آدرس خصوصی این منو را وارد کنید.
 - <b>روش:</b> POST
+- <b>Store failed messages for retry:</b> روشن کنید تا در قطعی موقت سرور، پیامک از دست نرود.
+- <b>Sign with HMAC-SHA-256:</b> روشن کنید و کلید HMAC را وارد کنید (در هدر <code>X-Signature</code> ارسال می‌شود).
 - <b>Headers:</b>
 <code>X-Secret-Token: YOUR_PRIVATE_TOKEN</code>
 <code>Content-Type: application/json</code>
 - <b>Payload / Body Template:</b>
-<code>{"sender":"[from]","message":"[msg]","received_at":"[receive_time]"}</code>
-
-از توکن خصوصی تنظیم‌شده برای استقرار خود استفاده کنید. URL یا توکن واقعی را در مستندات عمومی، تصویر صفحه یا مخزن کد قرار ندهید.
+<code>{"sender":"%from%","message":"%text%","received_at":"%receivedStamp%"}</code>
 ━━━━━━━━━━━━━━━━━━━━━━"""
 
         markup = InlineKeyboardMarkup(inline_keyboard=[
@@ -1754,12 +2284,16 @@ Use the private token configured for your deployment. Never include real URLs or
     @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
     async def view_sms_logs(callback: CallbackQuery):
         recent = await asyncio.to_thread(sms_payment_manager.db.get_recent_transactions, limit=8)
+        allowed_norm = {normalize_sender(s) for s in sms_payment_manager.get_allowed_senders() if normalize_sender(s)}
+        quick_add_buttons = []
+        seen_quick_norm = set()
+
         if not recent:
             msg = "📭 تاکنون هیچ پیامکی ثبت نشده است."
         else:
             lines = ["📋 <b>آخرین پیامک‌های دریافتی از گوشی:</b>\n━━━━━━━━━━━━━━━━━━━━━━"]
             for r in recent:
-                st = r["status"]
+                st = str(r.get("status") or "")
                 status_emoji = (
                     "✅" if st == "approved"
                     else "🧪" if "test" in st
@@ -1767,28 +2301,101 @@ Use the private token configured for your deployment. Never include real URLs or
                     else "⚠️"
                 )
                 amt = f"{r.get('amount_toman', 0):,} ت" if r.get("amount_toman") else "غیربانکی/ردشده"
-                sender_str = r.get("sender", "N/A")
-                raw_preview = (r.get("raw_text") or "").replace("\n", " ")[:45]
-                notes = r.get("confidence_notes") or ""
+                raw_sender_val = str(r.get("sender") or "N/A")
+                sender_str = html.escape(raw_sender_val)
+                raw_preview = html.escape((r.get("raw_text") or "").replace("\n", " ")[:45])
+                notes = html.escape(str(r.get("confidence_notes") or ""))
+                safe_st = html.escape(st)
 
-                lines.append(f"{status_emoji} <b>#{r['id']}</b> | از: <code>{sender_str}</code> | {amt} | <code>{st}</code>")
+                lines.append(f"{status_emoji} <b>#{r['id']}</b> | از: <code>{sender_str}</code> | {amt} | <code>{safe_st}</code>")
                 lines.append(f"   💬 متن: <i>{raw_preview}...</i>")
                 if notes:
                     lines.append(f"   📌 نتیجه: {notes}")
                 if r.get("matched_order_id"):
                     lines.append(f"   ↳ سفارش #{r['matched_order_id']}")
                 lines.append("")
+
+                if st == "unparsed" and raw_sender_val not in ("", "N/A", "UNKNOWN_SENDER"):
+                    snorm = normalize_sender(raw_sender_val)
+                    if snorm and snorm not in allowed_norm and snorm not in seen_quick_norm and len(quick_add_buttons) < 3:
+                        seen_quick_norm.add(snorm)
+                        quick_add_buttons.append([InlineKeyboardButton(
+                            text=f"➕ افزودن فرستنده: {raw_sender_val[:28]}",
+                            callback_data=f"sms_quick_add_sender_{r['id']}",
+                        )])
             msg = "\n".join(lines)
 
-        markup = InlineKeyboardMarkup(inline_keyboard=[
+        kb_rows = quick_add_buttons + [
             [InlineKeyboardButton(text="🔄 بروزرسانی لیست", callback_data="sms_view_logs")],
-            [InlineKeyboardButton(text="🔙 بازگشت", callback_data="admin_sms_payment")]
-        ])
+            [InlineKeyboardButton(text="🔙 بازگشت", callback_data="admin_sms_payment")],
+        ]
+        markup = InlineKeyboardMarkup(inline_keyboard=kb_rows)
         try:
             await callback.message.edit_text(msg, reply_markup=markup, parse_mode=ParseMode.HTML)
         except Exception:
             pass
         await callback.answer()
+
+    @dp.callback_query(F.data.startswith("sms_resolve_amb_"))
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def resolve_ambiguous_sms(callback: CallbackQuery):
+        parts = callback.data.split("_")
+        try:
+            tx_id = int(parts[3])
+            order_id = int(parts[4])
+        except (IndexError, ValueError):
+            await callback.answer("❌ داده‌های نامعتبر", show_alert=True)
+            return
+
+        claim_res = await asyncio.to_thread(
+            sms_payment_manager.db.admin_claim_ambiguous_sms,
+            tx_id=tx_id,
+            order_id=order_id,
+        )
+        if claim_res.get("status") != "approved":
+            await callback.answer(f"❌ {claim_res.get('reason', 'خطا')}", show_alert=True)
+            return
+
+        reservation = claim_res["reservation"]
+        order_type = reservation.get("order_type", "purchase")
+        await callback.answer("⏳ در حال تایید و تحویل سفارش...", show_alert=False)
+
+        status_res, err_msg = await sms_payment_manager._execute_fulfillment(order_id, order_type)
+        db_status = "blocked_order_status" if status_res == "order_not_payable" else status_res
+        await asyncio.to_thread(
+            sms_payment_manager.db.update_fulfillment_status,
+            tx_id=tx_id,
+            status=db_status,
+            error_message=err_msg,
+        )
+
+        if status_res == "fulfilled":
+            await sms_payment_manager._update_user_payment_message(reservation)
+            await callback.message.edit_text(
+                f"✅ پیامک #{tx_id} برای سفارش #{order_id} تایید و سرویس با موفقیت تحویل شد.",
+                reply_markup=None,
+            )
+        elif status_res == "manual_fulfillment_required":
+            await callback.message.edit_text(
+                f"ℹ️ پرداخت سفارش #{order_id} تایید شد اما پنل غیرفعال است. لطفاً دستی تحویل دهید.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="🔍 مشاهده سفارش", callback_data=f"view_order_{order_id}")
+                ]]),
+            )
+        elif status_res == "order_not_payable":
+            await callback.message.edit_text(
+                f"🚨 سفارش #{order_id} در وضعیت غیرقابل پرداخت است: <code>{html.escape(err_msg)}</code>",
+                reply_markup=None,
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await callback.message.edit_text(
+                f"⚠️ پرداخت سفارش #{order_id} تایید شد اما تحویل با خطا مواجه شد: <code>{html.escape(err_msg)}</code>",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="🔄 تلاش مجدد برای تحویل", callback_data=f"sms_retry_{order_id}_{tx_id}")
+                ]]),
+                parse_mode=ParseMode.HTML,
+            )
 
     @dp.callback_query(F.data.startswith("sms_retry_"))
     @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
@@ -1810,17 +2417,25 @@ Use the private token configured for your deployment. Never include real URLs or
         await callback.answer("⏳ در حال تلاش مجدد برای تحویل...", show_alert=False)
 
         status_res, err_msg = await sms_payment_manager._execute_fulfillment(order_id, order_type)
+        db_status = "blocked_order_status" if status_res == "order_not_payable" else status_res
         await asyncio.to_thread(
             sms_payment_manager.db.update_fulfillment_status,
             tx_id=tx_id,
-            status=status_res,
+            status=db_status,
             error_message=err_msg
         )
 
         if status_res == "fulfilled":
+            await sms_payment_manager._update_user_payment_message({"order_id": order_id})
             await callback.message.edit_text(
                 f"✅ تحویل سفارش #{order_id} با موفقیت انجام شد و کانفیگ ارسال گردید.",
                 reply_markup=None
+            )
+        elif status_res == "order_not_payable":
+            await callback.message.edit_text(
+                f"🚨 سفارش #{order_id} قابل تحویل نیست: <code>{html.escape(err_msg)}</code>",
+                reply_markup=None,
+                parse_mode=ParseMode.HTML,
             )
         else:
             await callback.answer(f"❌ خطا مجدداً رخ داد: {err_msg[:40]}", show_alert=True)
@@ -1869,7 +2484,7 @@ Use the private token configured for your deployment. Never include real URLs or
         )
 
         order_status = order.get("status")
-        if order_status == "approved":
+        if _is_sms_order_delivered(order):
             try:
                 await callback.message.edit_reply_markup(reply_markup=None)
             except Exception:
@@ -1882,7 +2497,7 @@ Use the private token configured for your deployment. Never include real URLs or
             )
             return
 
-        if order_status in ("cancelled", "expired", "rejected"):
+        if order_status in ("cancelled", "expired", "rejected", "deleted"):
             try:
                 await callback.message.edit_reply_markup(reply_markup=None)
             except Exception:

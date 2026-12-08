@@ -558,6 +558,9 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             updated_parent = orders.get(str(extend_order_id))
             new_volume = updated_parent.get('volume', 0) if updated_parent else current_volume + vol
             new_days = updated_parent.get('days', 0) if updated_parent else current_days + days
+            extend_category_name = category_name or (
+                get_order_category_name(updated_parent, "fa") if isinstance(updated_parent, dict) else None
+            )
             
             payment_label = '🔄 موجودی (تمدید)' if final_price > 0 else '🎁 رایگان (تمدید)'
             payment_emoji = '🔄💰' if final_price > 0 else '🎁🔄'
@@ -581,7 +584,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
                 'old_days': current_days,
                 'new_volume': new_volume,
                 'new_days': new_days,
-                'category_name': category_name,
+                'category_name': extend_category_name,
                 'inbound_ids': inbound_ids,
                 'ip_limit': ip_limit
             })
@@ -752,6 +755,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             'payment_type': payment_type,
             'payment_label': payment_label,
             'payment_emoji': payment_emoji,
+            'category_name': category_name,
             'inbound_ids': inbound_ids,
             'ip_limit': ip_limit
         })

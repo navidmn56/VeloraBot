@@ -337,7 +337,13 @@ def _get_active_chats_list() -> list:
         from routers.support import get_active_chats
         return get_active_chats()
     except Exception:
-        return [c for c in chats.values() if isinstance(c, dict) and c.get('status') == 'open']
+        return [
+            c for c in chats.values()
+            if isinstance(c, dict)
+            and c.get('status') == 'open'
+            and c.get('kind') == 'ticket'
+            and c.get('feedback_id') is None
+        ]
 
 
 def _get_backup_list_safe() -> list:
