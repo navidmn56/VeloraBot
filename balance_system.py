@@ -170,8 +170,46 @@ def _build_balance_receipt_text_fallback(order: dict, lang: str = "fa", mode: st
     return t('b_balance_top_up_payment_b_o_ade33a7207', lang, fa_parts=lambda: (f'{RLM}', f'{wallet_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{amount_display}', f'{RLM}', f'{card_emoji}', f'{LRM}', f'{card_num}', f'{RLM}', f'{user_emoji}', f'{bank_card_holder}', f'{RLM}', f'{star_emoji}', f'{bank_name}', f'{RLM}', f'{info_emoji}', f'{support_rtl_safe}', f'{RLM}', f'{note_emoji}', f'{RLM}', f'{RLM}', f'{order_id}', f'{RLM}', f'{receipt_emoji}'), en_parts=lambda: (f'{wallet_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{amount_display}', f'{card_emoji}', f'{card_num}', f'{user_emoji}', f'{bank_card_holder_en}', f'{star_emoji}', f'{bank_name_en}', f'{info_emoji}', f'{support_display}', f'{note_emoji}', f'{order_id}', f'{receipt_emoji}'))
 
 
-def get_balance_quick_amounts() -> List[Dict[str, Any]]:
-    """دریافت مبالغ پیشنهادی از ارزان‌ترین بسته هر دسته"""
+def _resolve_balance_package_price(
+    cat: Optional[dict],
+    raw_price: Any,
+    user_id: Optional[int] = None,
+    user_state: Optional[dict] = None,
+) -> Tuple[int, int]:
+    """Compute effective discounted price and discount percent for a category package."""
+    try:
+        base_price = int(raw_price or 0)
+    except (TypeError, ValueError):
+        base_price = 0
+    if base_price <= 0:
+        return 0, 0
+
+    effective_discount = 0
+    if user_id is not None:
+        try:
+            from user_manager import resolve_category_package_discount
+            disc_info = resolve_category_package_discount(user_id, cat, user_state)
+            effective_discount = max(0, min(100, int(disc_info.get('discount_percent') or 0)))
+        except Exception:
+            effective_discount = 0
+    else:
+        try:
+            effective_discount = max(0, min(99, int((cat or {}).get('discount_percent') or 0)))
+        except (TypeError, ValueError):
+            effective_discount = 0
+
+    if effective_discount > 0:
+        effective_price = max(0, base_price - (base_price * effective_discount // 100))
+    else:
+        effective_price = base_price
+    return effective_price, effective_discount
+
+
+def get_balance_quick_amounts(
+    user_id: Optional[int] = None,
+    user_state: Optional[dict] = None,
+) -> List[Dict[str, Any]]:
+    """دریافت مبالغ پیشنهادی از ارزان‌ترین بسته هر دسته (با احتساب تخفیف مؤثر)"""
     amounts: List[Dict[str, Any]] = []
     if _main is None:
         return amounts
@@ -183,17 +221,33 @@ def get_balance_quick_amounts() -> List[Dict[str, Any]]:
         if not cat.get('is_active', True):
             continue
 
-        active_packages = [
-            p for p in cat.get('packages', [])
-            if p.get('is_active', True)
-        ]
-        if not active_packages:
+        priced_packages: List[Tuple[int, int, int, Dict[str, Any]]] = []
+        for p in cat.get('packages', []):
+            if not p.get('is_active', True):
+                continue
+            try:
+                raw_price = int(p.get('price', 0) or 0)
+            except (TypeError, ValueError):
+                raw_price = 0
+            if raw_price <= 0:
+                continue
+            eff_price, disc_pct = _resolve_balance_package_price(
+                cat,
+                raw_price,
+                user_id=user_id,
+                user_state=user_state,
+            )
+            if eff_price <= 0:
+                continue
+            priced_packages.append((eff_price, raw_price, disc_pct, p))
+
+        if not priced_packages:
             continue
 
-        cheapest = min(active_packages, key=lambda p: p.get('price', 0))
-        price = cheapest.get('price', 0)
-        if price <= 0:
-            continue
+        price, raw_price, disc_pct, cheapest = min(
+            priced_packages,
+            key=lambda item: (item[0], item[1]),
+        )
 
         volume = cheapest.get('volume', 0)
         if volume == 0:
@@ -205,6 +259,8 @@ def get_balance_quick_amounts() -> List[Dict[str, Any]]:
 
         amounts.append({
             'amount': price,
+            'original_amount': raw_price,
+            'discount_percent': disc_pct,
             'category_name': cat.get('name', 'بسته'),
             'category_name_en': cat.get('name_en', cat.get('name', 'Package')),  # ✅ جدید
             'category_id': cat.get('id'),
@@ -217,8 +273,11 @@ def get_balance_quick_amounts() -> List[Dict[str, Any]]:
     return amounts
 
 
-def get_most_expensive_package_amount() -> int:
-    """گران‌ترین بسته فعال در همه دسته‌ها"""
+def get_most_expensive_package_amount(
+    user_id: Optional[int] = None,
+    user_state: Optional[dict] = None,
+) -> int:
+    """گران‌ترین بسته فعال در همه دسته‌ها (با احتساب تخفیف مؤثر)"""
     if _main is None:
         return 0
 
@@ -230,7 +289,12 @@ def get_most_expensive_package_amount() -> int:
             continue
         for pkg in cat.get('packages', []):
             if pkg.get('is_active', True):
-                price = pkg.get('price', 0)
+                price, _ = _resolve_balance_package_price(
+                    cat,
+                    pkg.get('price', 0),
+                    user_id=user_id,
+                    user_state=user_state,
+                )
                 if price > max_amount:
                     max_amount = price
 
@@ -342,9 +406,6 @@ async def increase_balance(callback: CallbackQuery):
         return
 
     user_state = _main.user_states.get(user_id, {})
-    coupon_code = user_state.get('coupon_code')
-    coupon_discount = user_state.get('coupon_discount')
-    coupon_applied = user_state.get('coupon_applied', False)
 
     await _main.send_sticker(user_id, 'money', '💰')
 
@@ -353,27 +414,53 @@ async def increase_balance(callback: CallbackQuery):
     min_charge = settings.get('min_charge', 10000)
     max_charge = settings.get('max_charge', 5000000)
 
-    quick_amounts = get_balance_quick_amounts()
-    max_package_amount = get_most_expensive_package_amount()
+    quick_amounts = get_balance_quick_amounts(user_id=user_id, user_state=user_state)
+    max_package_amount = get_most_expensive_package_amount(user_id=user_id, user_state=user_state)
+
+    refreshed_state = _main.user_states.get(user_id, {})
+    coupon_code = refreshed_state.get('coupon_code')
+    coupon_discount = refreshed_state.get('coupon_discount')
+    coupon_applied = refreshed_state.get('coupon_applied', False)
 
     # ─── ساخت دکمه‌ها ───
+    grouped_amounts: List[Dict[str, Any]] = []
+    amount_groups: Dict[int, Dict[str, Any]] = {}
+    for item in quick_amounts:
+        amount = int(item.get('amount') or 0)
+        if amount < min_charge or amount > max_charge:
+            continue
+        cat_name = item['category_name'] if lang == "fa" else item['category_name_en']
+        if amount not in amount_groups:
+            group = {
+                'amount': amount,
+                'names': [cat_name] if cat_name else [],
+            }
+            amount_groups[amount] = group
+            grouped_amounts.append(group)
+        elif cat_name and cat_name not in amount_groups[amount]['names']:
+            amount_groups[amount]['names'].append(cat_name)
+
     buttons = []
     seen_amounts = set()
 
-    # ✅ دکمه‌های ارزان‌ترین بسته هر دسته
-    for item in quick_amounts:
-        amount = item['amount']
-        if amount in seen_amounts:
-            continue
+    # ✅ دکمه‌های ارزان‌ترین بسته هر دسته (با احتساب تخفیف)
+    for group in grouped_amounts:
+        amount = group['amount']
         seen_amounts.add(amount)
-
-        # انتخاب نام بر اساس زبان
-        if lang == "fa":
-            name = item['category_name']
-            btn_text = t('enough_for_t_8b1a8ebe1b', lang, fa_parts=lambda: (f'{name}', f'{amount:,}'))
+        names = group['names']
+        if len(names) > 2:
+            name = " / ".join(names[:2]) + " ..."
+        elif len(names) == 2:
+            name = " / ".join(names)
+        elif names:
+            name = names[0]
         else:
-            name = item['category_name_en']
-            btn_text = t('enough_for_t_8b1a8ebe1b', lang, en_parts=lambda: (f'{name}', f'{amount:,}'))
+            name = "بسته" if lang == "fa" else "Package"
+
+        if lang == "fa":
+            btn_text = t('enough_for_t_8b1a8ebe1b', lang, fa_parts=lambda dn=name, amt=amount: (f'{dn}', f'{amt:,}'))
+        else:
+            btn_text = t('enough_for_t_8b1a8ebe1b', lang, en_parts=lambda dn=name, amt=amount: (f'{dn}', f'{amt:,}'))
 
         buttons.append([InlineKeyboardButton(
             text=btn_text,
@@ -382,8 +469,8 @@ async def increase_balance(callback: CallbackQuery):
         )])
 
     # ✅ گران‌ترین بسته
-    if max_package_amount > 0 and max_package_amount not in seen_amounts:
-        btn_text = t('toman_287614cf02', lang, fa_parts=lambda: (f'{max_package_amount:,}',), en_parts=lambda: (f'{max_package_amount:,}',))
+    if min_charge <= max_package_amount <= max_charge and max_package_amount not in seen_amounts:
+        btn_text = t('toman_287614cf02', lang, fa_parts=lambda amt=max_package_amount: (f'{amt:,}',), en_parts=lambda amt=max_package_amount: (f'{amt:,}',))
 
         buttons.append([InlineKeyboardButton(
             text=btn_text,

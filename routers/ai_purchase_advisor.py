@@ -35,7 +35,12 @@ from database import (
     USER_TEST_USAGE,
 )
 from core.save_scheduler import schedule_file_save
-from user_manager import user_states, get_user, get_admin_id_int
+from user_manager import (
+    user_states,
+    get_user,
+    get_admin_id_int,
+    resolve_category_package_discount,
+)
 from routers.admin_packages import format_package_volume
 from routers.admin_test import get_user_test_settings
 from services.ai_service import (
@@ -291,16 +296,86 @@ def strip_repeated_ai_greeting(text: str) -> str:
 
 def parse_ai_volume_gb(text: str) -> Optional[float]:
     match = re.search(
-        r"(\d+(?:[.,]\d+)?)\s*(گیگ(?:ابایت)?|gb|gig(?:abytes?)?|مگ(?:ابایت)?|mb)",
+        r"(\d+(?:[.,]\d+)?)\s*(ترا(?:بایت)?|tb|گیگ(?:ابایت)?|gb|gig(?:abytes?)?|g(?![a-z\u0600-\u06ff])|مگ(?:ابایت)?|mb)",
         normalize_ai_user_text(text),
         re.IGNORECASE,
     )
     if not match:
         return None
     volume = float(match.group(1).replace(",", "."))
-    if match.group(2).startswith(("مگ", "mb")):
+    unit = match.group(2).lower()
+    if unit.startswith(("ترا", "tb")):
+        volume *= 1024
+    elif unit.startswith(("مگ", "mb")):
         volume /= 1024
     return volume
+
+
+def extract_ai_advisor_volume_target(answers: list) -> Optional[float]:
+    """Extract requested volume in GB from advisor answers, checking latest answers first."""
+    if not isinstance(answers, list):
+        return None
+    for item in reversed(answers):
+        if not isinstance(item, dict):
+            continue
+        ans = str(item.get('answer', '') or '').strip()
+        if not ans:
+            continue
+        vol = parse_ai_volume_gb(ans)
+        if vol is not None:
+            return vol
+        question = str(item.get('question', '') or '')
+        if re.search(r"مصرف|حجم|how much|volume|data", question, re.IGNORECASE):
+            norm_ans = normalize_ai_user_text(ans)
+            if re.search(
+                r"تومان|تومن|هزار|میلیون|مليون|toman|روز|day|نمی\s*دان|نمی‌دان|not sure|نامحدود|unlimited",
+                norm_ans,
+                re.IGNORECASE,
+            ):
+                continue
+            bare_match = re.fullmatch(
+                r"\s*(?:حدود\s*|about\s*|~)?(\d+(?:[.,]\d+)?)\s*",
+                norm_ans,
+                re.IGNORECASE,
+            )
+            if bare_match:
+                val = float(bare_match.group(1).replace(",", "."))
+                if 0 < val <= 100000:
+                    return val
+    return None
+
+
+def get_ai_advisor_effective_price(
+    category: Optional[dict],
+    package: Optional[dict],
+    user_id: Optional[int] = None,
+) -> tuple[int, int, int]:
+    """Return (effective_price, original_price, discount_percent) for a package."""
+    try:
+        original_price = int((package or {}).get('price', 0) or 0)
+    except (TypeError, ValueError):
+        original_price = 0
+    if original_price <= 0:
+        return 0, 0, 0
+
+    if user_id is not None:
+        try:
+            disc_info = resolve_category_package_discount(user_id, category)
+            discount_percent = max(0, min(100, int(disc_info.get('discount_percent') or 0)))
+        except Exception:
+            discount_percent = 0
+    else:
+        try:
+            discount_percent = max(0, min(99, int((category or {}).get('discount_percent') or 0)))
+        except (TypeError, ValueError):
+            discount_percent = 0
+
+    effective_price = (
+        max(0, original_price - (original_price * discount_percent // 100))
+        if discount_percent > 0
+        else original_price
+    )
+    return effective_price, original_price, discount_percent
 
 
 def parse_ai_budget(text: str) -> Optional[int]:
@@ -493,19 +568,19 @@ def build_ai_purchase_advisor_question(
     question_number: int,
     answers: list,
     lang: str,
+    question_kind: Optional[str] = None,
 ) -> tuple[str, list]:
-    if question_number == 1:
-        if lang == "fa":
-            return t('advisor_q1_question', lang), [(t('advisor_q1_choice_1_label', lang), t('advisor_q1_choice_1_answer', lang)), (t('advisor_q1_choice_2_label', lang), t('advisor_q1_choice_2_answer', lang)), (t('advisor_q1_choice_3_label', lang), t('advisor_q1_choice_3_answer', lang)), (t('advisor_q1_choice_4_label', lang), t('advisor_q1_choice_4_answer', lang))]
+    resolved_kind = question_kind or (
+        "purpose" if question_number == 1
+        else "volume" if question_number == 2
+        else "stability"
+    )
+    if resolved_kind == "purpose":
         return t('advisor_q1_question', lang), [(t('advisor_q1_choice_1_label', lang), t('advisor_q1_choice_1_answer', lang)), (t('advisor_q1_choice_2_label', lang), t('advisor_q1_choice_2_answer', lang)), (t('advisor_q1_choice_3_label', lang), t('advisor_q1_choice_3_answer', lang)), (t('advisor_q1_choice_4_label', lang), t('advisor_q1_choice_4_answer', lang))]
 
-    if question_number == 2:
-        if lang == "fa":
-            return t('advisor_q2_question', lang), [(t('advisor_q2_choice_1_label', lang), t('advisor_q2_choice_1_answer', lang)), (t('advisor_q2_choice_2_label', lang), t('advisor_q2_choice_2_answer', lang)), (t('advisor_q2_choice_3_label', lang), t('advisor_q2_choice_3_answer', lang)), (t('advisor_q2_choice_4_label', lang), t('advisor_q2_choice_4_answer', lang))]
+    if resolved_kind == "volume":
         return t('advisor_q2_question', lang), [(t('advisor_q2_choice_1_label', lang), t('advisor_q2_choice_1_answer', lang)), (t('advisor_q2_choice_2_label', lang), t('advisor_q2_choice_2_answer', lang)), (t('advisor_q2_choice_3_label', lang), t('advisor_q2_choice_3_answer', lang)), (t('advisor_q2_choice_4_label', lang), t('advisor_q2_choice_4_answer', lang))]
 
-    if lang == "fa":
-        return t('advisor_q3_question', lang), [(t('advisor_q3_choice_1_label', lang), t('advisor_q3_choice_1_answer', lang)), (t('advisor_q3_choice_2_label', lang), t('advisor_q3_choice_2_answer', lang))]
     return t('advisor_q3_question', lang), [(t('advisor_q3_choice_1_label', lang), t('advisor_q3_choice_1_answer', lang)), (t('advisor_q3_choice_2_label', lang), t('advisor_q3_choice_2_answer', lang))]
 
 
@@ -521,7 +596,7 @@ def get_ai_purchase_advisor_package_map(lang: str) -> dict:
     return package_map
 
 
-def build_ai_purchase_advisor_catalog(lang: str) -> list:
+def build_ai_purchase_advisor_catalog(lang: str, user_id: Optional[int] = None) -> list:
     catalog = []
     for key, (category, package) in get_ai_purchase_advisor_package_map(lang).items():
         category_name = (
@@ -544,6 +619,11 @@ def build_ai_purchase_advisor_catalog(lang: str) -> list:
             if lang == "fa"
             else package.get('description_en') or package.get('description') or ''
         )
+        eff_price, orig_price, disc_pct = get_ai_advisor_effective_price(
+            category,
+            package,
+            user_id=user_id,
+        )
         catalog.append({
             "id": key,
             "category": str(category_name)[:120],
@@ -552,7 +632,9 @@ def build_ai_purchase_advisor_catalog(lang: str) -> list:
             "package_description": str(package_description),
             "volume_gb": package.get('volume', 0),
             "days": package.get('days', 30),
-            "price_toman": int(package.get('price', 0) or 0),
+            "price_toman": eff_price,
+            "original_price_toman": orig_price,
+            "discount_percent": disc_pct,
             "ip_limit": package.get('ip_limit'),
         })
     return catalog
@@ -560,9 +642,11 @@ def build_ai_purchase_advisor_catalog(lang: str) -> list:
 
 def get_ai_purchase_advisor_eligible_packages(answers: list, lang: str) -> dict:
     package_map = get_ai_purchase_advisor_package_map(lang)
+    if not package_map:
+        return {}
     answer_text = get_ai_purchase_advisor_user_answers_text(answers)
     normalized = normalize_ai_user_text(answer_text)
-    volume_target = parse_ai_volume_gb(answer_text)
+    volume_target = extract_ai_advisor_volume_target(answers)
     wants_unlimited = bool(re.search(r"نامحدود|unlimited", normalized))
     accepts_closest_volume = bool(re.search(
         r"نزدیک(?:ترین)?|حجم دیگر|حجم متفاوت|هر حجمی|حجم مهم نیست|فرقی در حجم|"
@@ -572,39 +656,107 @@ def get_ai_purchase_advisor_eligible_packages(answers: list, lang: str) -> dict:
     duration_match = re.search(r"(\d+)\s*(?:روز|day|days)", normalized)
     duration_target = int(duration_match.group(1)) if duration_match else None
 
-    eligible = {}
-    for key, (category, package) in package_map.items():
-        volume = float(package.get('volume', 0) or 0)
-        days = int(package.get('days', 30) or 30)
-        if wants_unlimited and volume != 0:
-            continue
-        if volume_target is not None:
-            if volume_target == 0 and not wants_unlimited:
+    base_pool = package_map
+    if duration_target is not None:
+        dur_filtered = {
+            key: item for key, item in base_pool.items()
+            if int(item[1].get('days', 30) or 30) >= duration_target
+        }
+        if dur_filtered:
+            base_pool = dur_filtered
+
+    if wants_unlimited or volume_target == 0:
+        unlimited_pool = {
+            key: item for key, item in base_pool.items()
+            if float(item[1].get('volume', 0) or 0) == 0
+        }
+        eligible = unlimited_pool if unlimited_pool else dict(base_pool)
+    elif volume_target is not None and volume_target > 0:
+        by_cat: Dict[Any, List[Tuple[str, dict, dict, float]]] = {}
+        for key, (category, package) in base_pool.items():
+            vol = float(package.get('volume', 0) or 0)
+            if vol <= 0:
                 continue
-            if volume_target > 0 and (
-                volume == 0
-                or (volume < volume_target and not accepts_closest_volume)
-            ):
-                continue
-        if duration_target is not None and days < duration_target:
-            continue
-        eligible[key] = (category, package)
+            by_cat.setdefault(category.get('id'), []).append((key, category, package, vol))
+
+        ge_eligible: Dict[str, Tuple[dict, dict]] = {}
+        below_eligible: Dict[str, Tuple[dict, dict]] = {}
+        for entries in by_cat.values():
+            vols = [entry[3] for entry in entries]
+            exact = [v for v in vols if abs(v - volume_target) < 1e-6]
+            if exact:
+                target_tier = exact[0]
+                for key, cat, pkg, vol in entries:
+                    if abs(vol - target_tier) < 1e-6:
+                        ge_eligible[key] = (cat, pkg)
+            elif accepts_closest_volume:
+                target_tier = min(
+                    vols,
+                    key=lambda v: (abs(v - volume_target), 0 if v >= volume_target else 1, v),
+                )
+                for key, cat, pkg, vol in entries:
+                    if abs(vol - target_tier) < 1e-6:
+                        ge_eligible[key] = (cat, pkg)
+            else:
+                ge = [v for v in vols if v >= volume_target]
+                if ge:
+                    target_tier = min(ge)
+                    for key, cat, pkg, vol in entries:
+                        if abs(vol - target_tier) < 1e-6:
+                            ge_eligible[key] = (cat, pkg)
+                else:
+                    target_tier = max(vols)
+                    for key, cat, pkg, vol in entries:
+                        if abs(vol - target_tier) < 1e-6:
+                            below_eligible[key] = (cat, pkg)
+
+        if ge_eligible:
+            eligible = ge_eligible
+        elif below_eligible:
+            eligible = below_eligible
+        else:
+            eligible = dict(base_pool)
+    else:
+        eligible = dict(base_pool)
 
     purpose_answer = (
         str(answers[0].get('answer', ''))
         if answers and isinstance(answers[0], dict)
         else ""
     )
-    if purpose_answer.strip():
-        matching_intent = {
-            key: item for key, item in eligible.items()
-            if ai_purchase_advisor_intent_matches_package(
-                purpose_answer,
-                *item,
-            )
-        }
-        if matching_intent:
-            eligible = matching_intent
+    norm_purpose = normalize_ai_user_text(purpose_answer).strip()
+    if norm_purpose:
+        if re.search(r"گیم(?:ینگ)?|بازی|gaming|games?|wire\s*guard|وایر\s*گارد", norm_purpose, re.IGNORECASE):
+            gaming_matches = {
+                key: item for key, item in eligible.items()
+                if is_ai_purchase_advisor_gaming_package(*item)
+            }
+            if gaming_matches:
+                eligible = gaming_matches
+        else:
+            preset_q1_answers = {
+                normalize_ai_user_text(t(key, code)).strip()
+                for key in (
+                    'advisor_q1_choice_1_answer',
+                    'advisor_q1_choice_2_answer',
+                    'advisor_q1_choice_3_answer',
+                    'advisor_q1_choice_4_answer',
+                )
+                for code in ('fa', 'en')
+            }
+            if norm_purpose not in preset_q1_answers:
+                explicit_cat_matches = {}
+                for key, (category, package) in eligible.items():
+                    for cname in (category.get('name'), category.get('name_en')):
+                        norm_cname = normalize_ai_user_text(str(cname or "")).strip()
+                        if len(norm_cname) >= 3 and re.search(
+                            rf"(?<![a-z0-9\u0600-\u06ff]){re.escape(norm_cname)}(?![a-z0-9\u0600-\u06ff])",
+                            norm_purpose,
+                        ):
+                            explicit_cat_matches[key] = (category, package)
+                            break
+                if explicit_cat_matches:
+                    eligible = explicit_cat_matches
 
     return eligible
 
@@ -670,18 +822,53 @@ def choose_ai_recommended_package(
         if currency_match:
             budget = parse_ai_budget(" ".join(currency_match.groups()))
 
+    volume_target = extract_ai_advisor_volume_target(answers)
+
+    def _eff_price(item: Tuple[dict, dict]) -> int:
+        return get_ai_advisor_effective_price(item[0], item[1], user_id=user_id)[0]
+
+    def _rank_item(item: Tuple[dict, dict]):
+        _cat, pkg = item
+        vol = float(pkg.get('volume', 0) or 0)
+        days = int(pkg.get('days', 30) or 30)
+        price = _eff_price(item)
+        if volume_target is not None and volume_target > 0:
+            tier = (
+                0 if abs(vol - volume_target) < 1e-6
+                else (1 if vol >= volume_target else 2)
+            )
+            vol_diff = abs(vol - volume_target) if vol > 0 else float('inf')
+            return (tier, vol_diff, price, -days)
+        return (price, -days)
+
     # ─── ۱. اولویت نخست: اعمال پیشنهاد مستقیم هوش مصنوعی ───
     if selected_package_id:
         selected_key = str(selected_package_id).strip()
         if selected_key in eligible:
-            logger.info('🤖 AI suggestion approved and applied: %s', selected_key)
-            return eligible[selected_key]
+            chosen = eligible[selected_key]
+            if budget is None or _eff_price(chosen) <= budget:
+                logger.info('🤖 AI suggestion approved and applied: %s', selected_key)
+                return chosen
         if selected_key in package_map:
-            cat, pkg = package_map[selected_key]
-            pkg_price = int(pkg.get('price', 0) or 0)
-            if budget is None or pkg_price <= budget:
-                logger.info('🤖 AI suggestion from the active catalog approved: %s', selected_key)
-                return cat, pkg
+            sel_cat, _sel_pkg = package_map[selected_key]
+            sel_cat_id = str(sel_cat.get('id'))
+            same_cat_items = [
+                item for item in eligible.values()
+                if str(item[0].get('id')) == sel_cat_id
+            ]
+            if same_cat_items:
+                if budget is not None:
+                    within = [item for item in same_cat_items if _eff_price(item) <= budget]
+                    if within:
+                        same_cat_items = within
+                snapped = min(same_cat_items, key=_rank_item)
+                logger.info(
+                    '🤖 AI suggestion %s snapped to eligible same-category package %s:%s',
+                    selected_key,
+                    snapped[0].get('id'),
+                    snapped[1].get('id'),
+                )
+                return snapped
 
     # ─── ۲. منطق پشتیبان لوکال (در صورتی که هوش مصنوعی در دسترس نبود) ───
     is_sensitive_trade = bool(re.search(
@@ -737,18 +924,12 @@ def choose_ai_recommended_package(
     if budget is not None:
         within_budget = {
             key: item for key, item in eligible.items()
-            if int(item[1].get('price', 0) or 0) <= budget
+            if _eff_price(item) <= budget
         }
         if within_budget:
             eligible = within_budget
 
-    return min(
-        eligible.values(),
-        key=lambda item: (
-            int(item[1].get('price', 0) or 0),
-            -int(item[1].get('days', 30) or 30),
-        ),
-    )
+    return min(eligible.values(), key=_rank_item)
 
 
 def clean_ai_purchase_advisor_reason(text: Any, max_chars: int = 250) -> str:
@@ -782,6 +963,19 @@ def build_ai_purchase_advisor_fallback_reason(
     package: dict,
     lang: str,
 ) -> str:
+    volume_target = extract_ai_advisor_volume_target(answers)
+    pkg_vol = float(package.get('volume', 0) or 0)
+    if volume_target is not None and volume_target > 0 and pkg_vol > volume_target + 1e-6:
+        vol_display = format_package_volume(pkg_vol, lang)
+        req_display = format_package_volume(volume_target, lang)
+        if lang == "fa":
+            if is_tunnel_package(category, package):
+                return f"در سرویس تانل نزدیک‌ترین بسته به {req_display} همین پلن {vol_display} است."
+            return f"نزدیک‌ترین بستهٔ فعال به {req_display} همین پلن {vol_display} بود."
+        if is_tunnel_package(category, package):
+            return f"For Tunnel, {vol_display} is the closest active plan to your requested {req_display}."
+        return f"The closest active package to your requested {req_display} is {vol_display}."
+
     purpose_answer = (
         str(answers[0].get('answer', ''))
         if answers and isinstance(answers[0], dict)
@@ -853,9 +1047,10 @@ def build_ai_purchase_advisor_request(
 ) -> tuple[str, str]:
     answers = advisor.get('answers', [])
     eligible = get_ai_purchase_advisor_eligible_packages(answers, lang)
-    catalog = build_ai_purchase_advisor_catalog(lang)
+    catalog = build_ai_purchase_advisor_catalog(lang, user_id=user_id)
     eligible_ids = set(eligible)
     clarification_count = int(advisor.get('ai_clarification_count', 0))
+    requested_volume_gb = extract_ai_advisor_volume_target(answers)
 
     # دیتای تمیز، دقیق و بدون شلوغی برای هوش مصنوعی
     request_data = {
@@ -863,6 +1058,7 @@ def build_ai_purchase_advisor_request(
             {"question": str(item.get("question", "")), "answer": str(item.get("answer", ""))}
             for item in answers if isinstance(item, dict)
         ],
+        "requested_volume_gb": requested_volume_gb,
         "available_packages": [
             {
                 "id": p["id"],
@@ -873,6 +1069,7 @@ def build_ai_purchase_advisor_request(
                 "volume_gb": p["volume_gb"],
                 "days": p["days"],
                 "price_toman": p["price_toman"],
+                "discount_percent": p["discount_percent"],
             }
             for p in catalog
             if not eligible_ids or p["id"] in eligible_ids
@@ -1034,7 +1231,7 @@ def build_ai_purchase_advisor_result_text(
     reason = html.escape(clean_ai_purchase_advisor_reason(reason_value, max_chars=250))
     volume = format_package_volume(package.get('volume', 0), lang)
     days = package.get('days', 30)
-    price = int(package.get('price', 0) or 0)
+    price, _, _ = get_ai_advisor_effective_price(category, package, user_id=user_id)
     title = t('saved_recommendation_77f64b0456', lang) if saved_result else t('your_recommendation_7f43b658b6', lang)
     if invoice_order_id:
         response = (
@@ -1069,6 +1266,7 @@ async def send_ai_purchase_advisor_question(
             question_number,
             advisor.get('answers', []),
             lang,
+            question_kind=question_kind,
         )
     else:
         question = question_override.strip()[:240]
@@ -1115,10 +1313,13 @@ async def send_ai_purchase_advisor_question(
             ]
         ) if buttons else None
     if edit_message:
-        await edit_message.edit_text(
-            question_text,
-            reply_markup=question_markup,
-        )
+        try:
+            await edit_message.edit_text(
+                question_text,
+                reply_markup=question_markup,
+            )
+        except Exception:
+            await message.reply(question_text, reply_markup=question_markup)
     else:
         await message.reply(question_text, reply_markup=question_markup)
 
@@ -1128,133 +1329,180 @@ async def run_ai_purchase_advisor_turn(
     user_id: int,
     lang: str,
 ) -> None:
-    state = user_states.get(user_id, {})
-    advisor = state.get('purchase_advisor', {})
+    state = user_states.setdefault(user_id, {})
+    advisor = state.get('purchase_advisor')
+    if not isinstance(advisor, dict):
+        advisor = {'answers': [], 'question_count': 0}
+        state['purchase_advisor'] = advisor
     advisor['status'] = 'processing'
     user_states[user_id] = state
     processing = await message.reply(
         t('reviewing_your_answers_and_t_1eab3d19d0', lang)
     )
-    parsed = None
-    if gemini_client:
-        system_instruction, prompt = build_ai_purchase_advisor_request(
-            user_id, lang, advisor
+    retry_markup = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text=t('retry_5550d5f4fa', lang),
+            callback_data="ai_advisor_retry",
+            style="primary",
         )
-        response = await get_ai_response(
-            prompt,
-            system_instruction_override=system_instruction,
-            response_mime_type="application/json",
-            max_output_tokens=512,
-        )
-        parsed = parse_ai_purchase_advisor_response(response)
-    MAX_AI_CLARIFICATIONS = 2
-    clarification_count = int(advisor.get('ai_clarification_count', 0))
-    if (
-        parsed
-        and parsed.get('action') == "ask"
-        and clarification_count < MAX_AI_CLARIFICATIONS
-    ):
-        question = parsed.get('question')
-        choices = parsed.get('choices', [])
-        if isinstance(question, str) and question.strip() and isinstance(choices, list):
-            valid_choices = []
-            for choice in choices[:4]:
-                if isinstance(choice, dict):
-                    label = str(choice.get('label') or '').strip()[:32]
-                    answer = str(choice.get('answer') or label).strip()[:120]
-                    if label and answer:
-                        valid_choices.append((label, answer))
-                elif isinstance(choice, (list, tuple)) and len(choice) == 2:
-                    label = str(choice[0]).strip()[:32]
-                    answer = str(choice[1]).strip()[:120]
-                    if label and answer:
-                        valid_choices.append((label, answer))
-            if valid_choices:
-                advisor['ai_clarification_count'] = clarification_count + 1
-                await send_ai_purchase_advisor_question(
-                    message,
-                    user_id,
-                    lang,
-                    int(advisor.get('question_count', 0)) + 1,
-                    question_kind="ai_clarification",
-                    question_override=question,
-                    choices_override=valid_choices,
-                    edit_message=processing,
+    ]])
+    try:
+        parsed = None
+        if gemini_client:
+            system_instruction, prompt = build_ai_purchase_advisor_request(
+                user_id, lang, advisor
+            )
+            try:
+                response = await get_ai_response(
+                    prompt,
+                    system_instruction_override=system_instruction,
+                    response_mime_type="application/json",
+                    max_output_tokens=512,
                 )
-                return
-    if parsed is None or parsed.get('action') != "recommend":
-        logger.warning(
-            "⚠️ Gemini did not return a usable purchase-advisor recommendation for user %s; "
-            "using the local package selector",
-            user_id,
-        )
-        parsed = {"action": "recommend", "priority": "economy"}
+                parsed = parse_ai_purchase_advisor_response(response)
+            except Exception as exc:
+                logger.warning(
+                    "⚠️ Gemini request failed in purchase advisor for user %s: %s",
+                    user_id,
+                    exc,
+                )
+                parsed = None
+        MAX_AI_CLARIFICATIONS = 2
+        clarification_count = int(advisor.get('ai_clarification_count', 0))
+        if (
+            parsed
+            and parsed.get('action') == "ask"
+            and clarification_count < MAX_AI_CLARIFICATIONS
+        ):
+            question = parsed.get('question')
+            choices = parsed.get('choices', [])
+            if isinstance(question, str) and question.strip() and isinstance(choices, list):
+                valid_choices = []
+                for choice in choices[:4]:
+                    if isinstance(choice, dict):
+                        label = str(choice.get('label') or '').strip()[:32]
+                        answer = str(choice.get('answer') or label).strip()[:120]
+                        if label and answer:
+                            valid_choices.append((label, answer))
+                    elif isinstance(choice, (list, tuple)) and len(choice) == 2:
+                        label = str(choice[0]).strip()[:32]
+                        answer = str(choice[1]).strip()[:120]
+                        if label and answer:
+                            valid_choices.append((label, answer))
+                if valid_choices:
+                    advisor['ai_clarification_count'] = clarification_count + 1
+                    await send_ai_purchase_advisor_question(
+                        message,
+                        user_id,
+                        lang,
+                        int(advisor.get('question_count', 0)) + 1,
+                        question_kind="ai_clarification",
+                        question_override=question,
+                        choices_override=valid_choices,
+                        edit_message=processing,
+                    )
+                    return
+        if parsed is None or parsed.get('action') != "recommend":
+            logger.warning(
+                "⚠️ Gemini did not return a usable purchase-advisor recommendation for user %s; "
+                "using the local package selector",
+                user_id,
+            )
+            parsed = {"action": "recommend", "priority": "economy"}
 
-    action = parsed.get('action')
-    selected_package_id = str(parsed.get('selected_package_id') or "")
-    priority = str(parsed.get('priority') or "economy").lower()
-    recommendation = choose_ai_recommended_package(
-        user_id,
-        advisor.get('answers', []),
-        selected_package_id,
-        priority,
-        lang,
-    )
-    if not recommendation:
+        selected_package_id = str(parsed.get('selected_package_id') or "")
+        priority = str(parsed.get('priority') or "economy").lower()
+        recommendation = choose_ai_recommended_package(
+            user_id,
+            advisor.get('answers', []),
+            selected_package_id,
+            priority,
+            lang,
+        )
+        if not recommendation:
+            advisor['status'] = 'retry'
+            user_states[user_id] = state
+            try:
+                await processing.edit_text(
+                    t('no_active_package_matches_yo_f54cf9cd1b', lang),
+                    reply_markup=retry_markup,
+                )
+            except Exception:
+                await message.reply(
+                    t('no_active_package_matches_yo_f54cf9cd1b', lang),
+                    reply_markup=retry_markup,
+                )
+            return
+
+        category, package = recommendation
+        final_package_id = f"{category.get('id')}:{package.get('id')}"
+        model_reason = clean_ai_purchase_advisor_reason(parsed.get('reason'), max_chars=250)
+        reason = (
+            model_reason
+            if selected_package_id == final_package_id and model_reason
+            else build_ai_purchase_advisor_fallback_reason(
+                advisor.get('answers', []), category, package, lang
+            )
+        )
+        advisor.update({
+            "status": "recommended",
+            "category_id": category.get('id'),
+            "package_id": package.get('id'),
+            "reason": reason,
+            "priority": priority,
+        })
+        user_states[user_id] = state
+        persisted = save_ai_purchase_advisor_result(
+            user_id, advisor, category, package, reason
+        )
+        result = {
+            "category_id": category.get('id'),
+            "package_id": package.get('id'),
+            "answers": advisor.get('answers', []),
+            "reason": reason,
+            "question_count": advisor.get('question_count', 0),
+        }
+        text, keyboard = build_ai_purchase_advisor_result_text(
+            user_id, lang, result
+        )
+        if not persisted:
+            text += (
+                t('the_recommendation_is_ready_1220b1b935', lang)
+            )
+        try:
+            await processing.edit_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        except Exception:
+            await message.reply(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+    except Exception as exc:
+        logger.error(
+            "Error in run_ai_purchase_advisor_turn for user %s: %s",
+            user_id,
+            exc,
+            exc_info=True,
+        )
         advisor['status'] = 'retry'
         user_states[user_id] = state
-        await processing.edit_text(
-            t('no_active_package_matches_yo_f54cf9cd1b', lang),
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(
-                    text=t('retry_5550d5f4fa', lang),
-                    callback_data="ai_advisor_retry",
-                    style="primary",
+        try:
+            await processing.edit_text(
+                t('no_active_package_matches_yo_f54cf9cd1b', lang),
+                reply_markup=retry_markup,
+            )
+        except Exception:
+            try:
+                await message.reply(
+                    t('no_active_package_matches_yo_f54cf9cd1b', lang),
+                    reply_markup=retry_markup,
                 )
-            ]]),
-        )
-        return
-
-    category, package = recommendation
-    final_package_id = f"{category.get('id')}:{package.get('id')}"
-    model_reason = clean_ai_purchase_advisor_reason(parsed.get('reason'), max_chars=250)
-    reason = (
-        model_reason
-        if selected_package_id == final_package_id and model_reason
-        else build_ai_purchase_advisor_fallback_reason(
-            advisor.get('answers', []), category, package, lang
-        )
-    )
-    advisor.update({
-        "status": "recommended",
-        "category_id": category.get('id'),
-        "package_id": package.get('id'),
-        "reason": reason,
-        "priority": priority,
-    })
-    user_states[user_id] = state
-    persisted = save_ai_purchase_advisor_result(
-        user_id, advisor, category, package, reason
-    )
-    result = {
-        "category_id": category.get('id'),
-        "package_id": package.get('id'),
-        "answers": advisor.get('answers', []),
-        "reason": reason,
-        "question_count": advisor.get('question_count', 0),
-    }
-    text, keyboard = build_ai_purchase_advisor_result_text(
-        user_id, lang, result
-    )
-    if not persisted:
-        text += (
-            t('the_recommendation_is_ready_1220b1b935', lang)
-        )
-    await processing.edit_text(
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=keyboard,
-    )
+            except Exception:
+                pass
 
 
 @router.callback_query(F.data == "ai_purchase_advisor_start")
@@ -1363,29 +1611,37 @@ async def retry_ai_purchase_advisor(callback: CallbackQuery):
 async def answer_ai_purchase_advisor_option(callback: CallbackQuery):
     match = re.fullmatch(r"ai_advisor_answer_(\d+)_([a-zA-Z0-9]+)", callback.data or "")
     user_id = callback.from_user.id
+    lang = get_user(user_id).get('lang', 'fa')
     advisor = user_states.get(user_id, {}).get('purchase_advisor', {})
     if (
         not match
+        or not isinstance(advisor, dict)
         or advisor.get('status') != 'questions'
         or int(advisor.get('question_count', -1)) != int(match.group(1))
     ):
         await callback.answer(
-            t('this_option_is_no_longer_cur_73b8b65538', get_user(user_id).get('lang', 'fa')),
+            t('this_option_is_no_longer_cur_73b8b65538', lang),
             show_alert=True,
         )
         return
     answer = advisor.get('options', {}).get(match.group(2))
     if not answer:
-        await callback.answer(t('i18n_option_unavailable', get_user(user_id).get('lang', 'fa')), show_alert=True)
+        await callback.answer(t('i18n_option_unavailable', lang), show_alert=True)
         return
+    advisor['status'] = 'processing'
+    user_states[user_id]['purchase_advisor'] = advisor
     await callback.answer()
     if callback.message:
-        await callback.message.edit_reply_markup(reply_markup=None)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
         await handle_ai_purchase_advisor(
             callback.message,
             user_id,
-            get_user(user_id).get('lang', 'fa'),
+            lang,
             answer_override=answer,
+            from_option_callback=True,
         )
 
 
@@ -1394,12 +1650,16 @@ async def handle_ai_purchase_advisor(
     user_id: int,
     lang: str,
     answer_override: Optional[str] = None,
+    from_option_callback: bool = False,
 ) -> bool:
     state = user_states.get(user_id, {})
     advisor = state.get('purchase_advisor')
     user_answer = answer_override if answer_override is not None else (message.text or "")
 
-    if isinstance(advisor, dict) and advisor.get('status') == 'questions':
+    if isinstance(advisor, dict) and (
+        advisor.get('status') == 'questions'
+        or (from_option_callback and advisor.get('status') == 'processing')
+    ):
         question_kind = advisor.get('question_kind')
         answers = advisor.setdefault('answers', [])
         if not isinstance(answers, list):

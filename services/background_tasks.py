@@ -31,6 +31,12 @@ from db_storage import (
     _db_modified,
     _storage_lock,
 )
+from logging_setup import (
+    LOGS_DIR,
+    cleanup_old_rotated_logs,
+    get_managed_log_files,
+    safe_rotate_log_file,
+)
 from database import (
     users,
     orders,
@@ -498,11 +504,11 @@ async def send_disk_warning(chat_id: int, bot: Optional[Bot] = None) -> None:
     used_gb = used / (1024**3)
     total_gb = total / (1024**3)
     large_files = []
-    for file in ['bot_debug.log', 'events.log', 'bot_error.log']:
-        if os.path.exists(file):
-            size_mb = os.path.getsize(file) / (1024 * 1024)
+    for log_path in get_managed_log_files(include_legacy=True):
+        if os.path.exists(log_path):
+            size_mb = os.path.getsize(log_path) / (1024 * 1024)
             if size_mb > 1:
-                large_files.append(f"• {file}: {size_mb:.1f} MB")
+                large_files.append(f"• {os.path.relpath(log_path, '.')}: {size_mb:.1f} MB")
 
     if lang == "en":
         warning_msg = f"""
@@ -920,11 +926,11 @@ async def weekly_cleanup(bot: Optional[Bot] = None):
 
                         large_files = []
                         try:
-                            for file in ['bot_debug.log', 'events.log', 'bot_error.log']:
-                                if os.path.exists(file):
-                                    size_mb = os.path.getsize(file) / (1024 * 1024)
+                            for log_path in get_managed_log_files(include_legacy=True):
+                                if os.path.exists(log_path):
+                                    size_mb = os.path.getsize(log_path) / (1024 * 1024)
                                     if size_mb > 10:
-                                        large_files.append(f"{file} ({size_mb:.1f} MB)")
+                                        large_files.append(f"{os.path.relpath(log_path, '.')} ({size_mb:.1f} MB)")
                         except Exception:
                             pass
 
@@ -1234,23 +1240,10 @@ async def config_pool_monitor(bot: Optional[Bot] = None):
 
 def _rotate_logs_sync() -> tuple[int, int]:
     """اجرای همگام چرخش و پاک‌سازی لاگ‌ها در ترد جداگانه"""
-    base_names = ['bot_debug.log', 'events.log', 'bot_error.log']
-    search_dirs = []
-    for d in ('.', DATA_DIR):
-        abs_d = os.path.abspath(d)
-        if abs_d not in search_dirs:
-            search_dirs.append(abs_d)
-
-    log_paths = []
-    for directory in search_dirs:
-        for base_name in base_names:
-            log_paths.append((directory, base_name, os.path.join(directory, base_name)))
-
+    log_paths = get_managed_log_files(include_legacy=True)
     rotated_count = 0
-    deleted_count = 0
-    cutoff = time.time() - 30 * 24 * 3600
 
-    for directory, base_name, log_path in log_paths:
+    for log_path in log_paths:
         if os.path.exists(log_path):
             size = os.path.getsize(log_path)
             size_mb = size / (1024 * 1024)
@@ -1258,27 +1251,14 @@ def _rotate_logs_sync() -> tuple[int, int]:
 
             if size > 50 * 1024 * 1024:  # 50 MB
                 backup_name = f"{log_path}.{now_tehran().strftime('%Y%m%d_%H%M%S')}.old"
-                try:
-                    os.rename(log_path, backup_name)
-                except PermissionError:
-                    shutil.copy2(log_path, backup_name)
-                    with open(log_path, 'w', encoding='utf-8'):
-                        pass
-                rotated_count += 1
-                logger.info(f"🔄 Log rotation: {log_path} -> {backup_name}")
+                if safe_rotate_log_file(log_path, backup_name):
+                    rotated_count += 1
+                    logger.info(f"🔄 Log rotation: {log_path} -> {backup_name}")
 
-        if os.path.isdir(directory):
-            for old_file in os.listdir(directory):
-                if old_file.startswith(base_name) and old_file.endswith('.old'):
-                    file_path = os.path.join(directory, old_file)
-                    try:
-                        if os.path.getmtime(file_path) < cutoff:
-                            os.remove(file_path)
-                            deleted_count += 1
-                            logger.debug(f"🗑 Deleting old log file: {file_path}")
-                    except Exception as rm_err:
-                        logger.warning(f"Failed to delete old log file {file_path} : {rm_err}")
-
+    deleted_count = cleanup_old_rotated_logs(
+        30 * 24 * 3600,
+        directories=[LOGS_DIR, ".", DATA_DIR],
+    )
     return rotated_count, deleted_count
 
 

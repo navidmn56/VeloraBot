@@ -58,6 +58,7 @@ from user_manager import (
     get_user,
     get_admin_id_int,
     save_coupon_to_user_db,
+    resolve_category_package_discount,
 )
 from services.ai_service import (
     GeminiClient,
@@ -633,9 +634,12 @@ def build_ai_reply_keyboard(
     user = get_user(user_id)
     if user.get('registration_status') in ('approved', None) or user_id == ADMIN_ID_INT:
         if READY_PACKAGES.get('enabled', True):
+            current_user_state = user_states.get(user_id, {})
             for category in READY_PACKAGES.get('categories', []):
                 if not category.get('is_active', True):
                     continue
+                disc_info = resolve_category_package_discount(user_id, category, current_user_state)
+                eff_discount = max(0, min(100, int(disc_info.get('discount_percent') or 0)))
                 for package in category.get('packages', []):
                     if not package.get('is_active', True):
                         continue
@@ -646,7 +650,12 @@ def build_ai_reply_keyboard(
                         continue
                     volume = format_package_volume(package.get('volume', 0), lang)
                     days = package.get('days', 30)
-                    price = int(package.get('price', 0) or 0)
+                    raw_price = int(package.get('price', 0) or 0)
+                    price = (
+                        max(0, raw_price - (raw_price * eff_discount // 100))
+                        if eff_discount > 0
+                        else raw_price
+                    )
                     amount = t('toman_287614cf02', lang, fa_parts=lambda: (f'{price:,}',), en_parts=lambda: (f'{price:,}',))
                     package_name = (
                         package.get('name_fa') or package.get('name') or category.get('name')

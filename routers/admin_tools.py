@@ -51,6 +51,12 @@ from db_storage import (
     _db_modified,
     _storage_lock,
 )
+from logging_setup import (
+    LOGS_DIR,
+    cleanup_old_rotated_logs,
+    get_managed_log_files,
+    safe_truncate_log_file,
+)
 from database import (
     users,
     orders,
@@ -610,27 +616,16 @@ async def confirm_clear_logs(callback: CallbackQuery):
     errors = []
     try:
         def _clear_logs_sync() -> List[str]:
-            base_names = ['bot_debug.log', 'bot_error.log', 'bot.log']
-            seen = set()
-            candidates = []
-            for base_dir in ('.', DATA_DIR):
-                for name in base_names:
-                    p = os.path.abspath(os.path.join(base_dir, name))
-                    if p not in seen:
-                        seen.add(p)
-                        candidates.append(p)
+            candidates = get_managed_log_files(include_legacy=True)
             cleared = []
+            headers = [
+                f"=== Log cleared at: {now_tehran_iso()} ===\n",
+                "=== Last 100 lines before cleanup ===\n",
+            ]
             for log_file in candidates:
                 if os.path.exists(log_file):
-                    with open(log_file, 'r', encoding='utf-8', errors='ignore') as f:
-                        last_lines = list(deque(f, maxlen=100))
-
-                    with open(log_file, 'w', encoding='utf-8') as f:
-                        f.write(f"=== Log cleared at: {now_tehran_iso()} ===\n")
-                        f.write("=== Last 100 lines before cleanup ===\n")
-                        f.writelines(last_lines)
-
-                    label = f"📄 {os.path.basename(log_file)}"
+                    safe_truncate_log_file(log_file, keep_lines=100, header_lines=headers)
+                    label = f"📄 {os.path.relpath(log_file, '.')}"
                     if label not in cleared:
                         cleared.append(label)
             return cleared
@@ -768,39 +763,21 @@ def _auto_cleanup_logs_sync():
     total_lines_after = 0
     total_size_freed = 0
 
-    base_names = ['bot_debug.log', 'bot_error.log', 'bot.log', 'events.log']
-    seen = set()
-    candidates = []
-    for base_dir in ('.', DATA_DIR):
-        for name in base_names:
-            p = os.path.abspath(os.path.join(base_dir, name))
-            if p not in seen:
-                seen.add(p)
-                candidates.append(p)
-
+    candidates = get_managed_log_files(include_legacy=True)
     keep_lines = 500
     for log_file in candidates:
         if os.path.exists(log_file):
             try:
-                size_before = os.path.getsize(log_file)
-                tail = deque(maxlen=keep_lines)
-                lines_before = 0
-                with open(log_file, 'r', encoding='utf-8', errors='ignore') as f:
-                    for line in f:
-                        lines_before += 1
-                        tail.append(line)
-
-                last_lines = list(tail)
-                lines_after = len(last_lines)
+                lines_before, lines_after, size_before, size_after = safe_truncate_log_file(
+                    log_file,
+                    keep_lines=keep_lines,
+                    header_lines=lambda n: [
+                        f"=== Log auto cleaned: {now_tehran_iso()} ===\n",
+                        f"=== {n} last lines kept ===\n\n",
+                    ],
+                )
                 total_lines_before += lines_before
                 total_lines_after += lines_after
-
-                with open(log_file, 'w', encoding='utf-8') as f:
-                    f.write(f"=== Log auto cleaned: {now_tehran_iso()} ===\n")
-                    f.write(f"=== {lines_after} last lines kept ===\n\n")
-                    f.writelines(last_lines)
-
-                size_after = os.path.getsize(log_file)
                 size_freed = size_before - size_after
                 total_size_freed += size_freed
 
@@ -818,6 +795,8 @@ def _auto_cleanup_logs_sync():
                 error_msg = f"Error cleaning {os.path.basename(log_file)}: {str(e)[:50]}"
                 errors.append(error_msg)
                 logger.error(f"❌ {error_msg}")
+
+    cleanup_old_rotated_logs(max_age_seconds=2 * 86400, directories=[LOGS_DIR])
 
     _, _, free_after = shutil.disk_usage(".")
     free_gained_mb = (free_after - free_before) / (1024 * 1024)

@@ -2,6 +2,16 @@ import sys
 if __name__ == "__main__":
     sys.modules.setdefault("main", sys.modules[__name__])
 
+from logging_setup import (
+    CONSOLE_LOG_FORMAT,
+    DEBUG_LOG_FILE,
+    LOGS_DIR,
+    configure_logging,
+    register_sensitive_values,
+)
+
+configure_logging()
+
 user_ai_requests = {}
 from strings import t
 import asyncio
@@ -105,6 +115,13 @@ from config import (
     START_REACTION_EMOJI,
 )
 import config as app_config
+register_sensitive_values(
+    BOT_TOKEN,
+    LOG_BOT_TOKEN,
+    GEMINI_API_KEY,
+    SENAI_PANEL_PASSWORD,
+    getattr(app_config, "WG_PANEL_API_KEY", None),
+)
 from daily_usage_system import (
     gregorian_to_jalali,
     handle_daily_usage_request,
@@ -277,41 +294,13 @@ log_system = None
 shared_connector = None
 
 
-LOG_FORMAT = "%(asctime)s - %(levelname)s - %(name)s - %(message)s"
+LOG_FORMAT = CONSOLE_LOG_FORMAT
 LOG_LEVEL = logging.DEBUG if os.getenv("DEBUG_MODE", "").lower() in ("1", "true", "yes") else logging.INFO
 
-logging.basicConfig(
-    level=LOG_LEVEL,
-    format=LOG_FORMAT,
-    handlers=[logging.StreamHandler()]
-)
-root_logger = logging.getLogger()
-root_logger.setLevel(LOG_LEVEL)
-for handler in root_logger.handlers:
-    handler.setLevel(LOG_LEVEL)
-
-console_handler = next(
-    (
-        handler for handler in root_logger.handlers
-        if isinstance(handler, logging.StreamHandler)
-        and not isinstance(handler, logging.FileHandler)
-    ),
-    None,
-)
-if console_handler is None:
-    console_handler = logging.StreamHandler()
-    root_logger.addHandler(console_handler)
-console_handler.setLevel(LOG_LEVEL)
-console_formatter = logging.Formatter(LOG_FORMAT)
-console_formatter.converter = lambda timestamp: datetime.fromtimestamp(timestamp, TEHRAN_TZ).timetuple()
-console_handler.setFormatter(console_formatter)
-
-# امنیت لاگ: جلوگیری از لاگ شدن آپدیت‌های حساس تلگرام و توکن‌ها در کتابخانه‌های ثالث
-logging.getLogger("aiogram").setLevel(logging.WARNING)
-logging.getLogger("aiohttp").setLevel(logging.WARNING)
+configure_logging()
 
 logger = logging.getLogger(__name__)
-logger.setLevel(LOG_LEVEL)
+logger.setLevel(logging.DEBUG)
 
 bot_session = AiohttpSession(timeout=30)
 bot = Bot(token=BOT_TOKEN, session=bot_session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -600,6 +589,8 @@ class CustomLogger:
             logger.error(full_msg)
         elif event_type == 'WARNING':
             logger.warning(full_msg)
+        elif event_type == 'MESSAGE':
+            logger.debug(full_msg, extra={"is_event_log": True})
         else:
             logger.info(full_msg)
 
