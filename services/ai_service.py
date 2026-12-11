@@ -24,7 +24,7 @@ from config import (
     GEMINI_DAILY_LIMIT,
 )
 from db_storage import DATA_DIR, DB_FILES, save_json
-from database import users, configs_pool, save_all, now_tehran, now_tehran_iso
+from database import users, configs_pool, save_all, TEHRAN_TZ, now_tehran, now_tehran_iso
 from core.save_scheduler import schedule_save, schedule_file_save
 from user_manager import get_user
 
@@ -69,14 +69,22 @@ async def close_gemini_http_session() -> None:
         finally:
             _gemini_http_session = None
 
+MIN_GEMINI_CACHE_CHARS = 4096
 GEMINI_PROMPT_CACHE = {
     "fingerprint": None,
     "name": None,
     "expires_at": 0.0,
     "retry_after": 0.0,
     "disabled": False,
+    "entries": {},
 }
 GEMINI_PROMPT_CACHE_LOCK = asyncio.Lock()
+
+
+def _normalize_tehran_dt(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=TEHRAN_TZ)
+    return dt
 
 
 def get_gemini_client():
@@ -105,32 +113,52 @@ def set_ai_button_enabled(enabled: bool):
 
 
 async def get_gemini_prompt_cache(session: aiohttp.ClientSession, system_prompt: str) -> Optional[str]:
-    """Create and reuse Gemini's server-side cache for the stable system prompt."""
+    """Create and reuse Gemini's server-side cache when the system prompt meets the size threshold."""
+    if not system_prompt or len(system_prompt) < MIN_GEMINI_CACHE_CHARS:
+        return None
+
     fingerprint = hashlib.sha256(
         f"{GEMINI_MODEL}\0{system_prompt}".encode("utf-8")
     ).hexdigest()
+    entries = GEMINI_PROMPT_CACHE.setdefault("entries", {})
     now = time.monotonic()
-    if GEMINI_PROMPT_CACHE["fingerprint"] == fingerprint:
-        if GEMINI_PROMPT_CACHE["name"] and GEMINI_PROMPT_CACHE["expires_at"] > now:
-            return GEMINI_PROMPT_CACHE["name"]
-        if GEMINI_PROMPT_CACHE["disabled"] or GEMINI_PROMPT_CACHE["retry_after"] > now:
+    cached_entry = entries.get(fingerprint)
+    if isinstance(cached_entry, dict):
+        if cached_entry.get("name") and cached_entry.get("expires_at", 0.0) > now:
+            return cached_entry["name"]
+        if cached_entry.get("disabled") or cached_entry.get("retry_after", 0.0) > now:
             return None
 
     async with GEMINI_PROMPT_CACHE_LOCK:
+        entries = GEMINI_PROMPT_CACHE.setdefault("entries", {})
         now = time.monotonic()
-        if GEMINI_PROMPT_CACHE["fingerprint"] == fingerprint:
-            if GEMINI_PROMPT_CACHE["name"] and GEMINI_PROMPT_CACHE["expires_at"] > now:
-                return GEMINI_PROMPT_CACHE["name"]
-            if GEMINI_PROMPT_CACHE["disabled"] or GEMINI_PROMPT_CACHE["retry_after"] > now:
+        cached_entry = entries.get(fingerprint)
+        if isinstance(cached_entry, dict):
+            if cached_entry.get("name") and cached_entry.get("expires_at", 0.0) > now:
+                return cached_entry["name"]
+            if cached_entry.get("disabled") or cached_entry.get("retry_after", 0.0) > now:
                 return None
 
-        cache_url = (
-            "https://generativelanguage.googleapis.com/v1beta/cachedContents"
-            f"?key={GEMINI_API_KEY}"
-        )
+        cache_url = "https://generativelanguage.googleapis.com/v1beta/cachedContents"
+        headers = {"x-goog-api-key": GEMINI_API_KEY}
+
+        def _store_entry(entry_data: dict) -> None:
+            if len(entries) >= 8 and fingerprint not in entries:
+                oldest_key = next(iter(entries))
+                entries.pop(oldest_key, None)
+            entries[fingerprint] = entry_data
+            GEMINI_PROMPT_CACHE.update({
+                "fingerprint": fingerprint,
+                "name": entry_data.get("name"),
+                "expires_at": entry_data.get("expires_at", 0.0),
+                "retry_after": entry_data.get("retry_after", 0.0),
+                "disabled": entry_data.get("disabled", False),
+            })
+
         try:
             async with session.post(
                 cache_url,
+                headers=headers,
                 json={
                     "model": f"models/{GEMINI_MODEL}",
                     "displayName": "velorabot-system-prompt",
@@ -143,8 +171,7 @@ async def get_gemini_prompt_cache(session: aiohttp.ClientSession, system_prompt:
                     cache_data = await response.json()
                     cache_name = cache_data.get("name") if isinstance(cache_data, dict) else None
                     if cache_name:
-                        GEMINI_PROMPT_CACHE.update({
-                            "fingerprint": fingerprint,
+                        _store_entry({
                             "name": cache_name,
                             "expires_at": time.monotonic() + 3500,
                             "retry_after": 0.0,
@@ -153,8 +180,7 @@ async def get_gemini_prompt_cache(session: aiohttp.ClientSession, system_prompt:
                         logger.info('✅ Server-side caching for the main Gemini prompt enabled')
                         return cache_name
                     logger.warning('⚠️ Gemini cache was created, but the response contained no cache ID')
-                    GEMINI_PROMPT_CACHE.update({
-                        "fingerprint": fingerprint,
+                    _store_entry({
                         "name": None,
                         "expires_at": 0.0,
                         "retry_after": time.monotonic() + 300,
@@ -165,8 +191,7 @@ async def get_gemini_prompt_cache(session: aiohttp.ClientSession, system_prompt:
                         '⚠️ Failed to create Gemini prompt cache (HTTP %s); continuing this request with a regular prompt',
                         response.status,
                     )
-                    GEMINI_PROMPT_CACHE.update({
-                        "fingerprint": fingerprint,
+                    _store_entry({
                         "name": None,
                         "expires_at": 0.0,
                         "retry_after": time.monotonic() + 300,
@@ -174,8 +199,7 @@ async def get_gemini_prompt_cache(session: aiohttp.ClientSession, system_prompt:
                     })
         except (asyncio.TimeoutError, aiohttp.ClientError, json.JSONDecodeError) as error:
             logger.warning('⚠️ Failed to create prompt cache: %s', error)
-            GEMINI_PROMPT_CACHE.update({
-                "fingerprint": fingerprint,
+            _store_entry({
                 "name": None,
                 "expires_at": 0.0,
                 "retry_after": time.monotonic() + 60,
@@ -194,9 +218,10 @@ class GeminiClient:
     async def test_connection(self) -> Dict:
         """تست اتصال به Gemini API"""
         try:
-            url = f"{self.base_url}/models?key={self.api_key}"
+            url = f"{self.base_url}/models"
+            headers = {"x-goog-api-key": self.api_key}
             session = await get_gemini_http_session()
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as response:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as response:
                 if response.status == 200:
                     data = await response.json()
                     models = data.get('models', [])
@@ -212,7 +237,14 @@ class GeminiClient:
         except Exception as e:
             return {'success': False, 'error': str(e)}
     
-    async def chat(self, user_message: str, user_id: int = None, username: str = None, retry: int = 2) -> str:
+    async def chat(
+        self,
+        user_message: str,
+        user_id: int = None,
+        username: str = None,
+        retry: int = 2,
+        lang: Optional[str] = None,
+    ) -> str:
         """ارسال درخواست از مسیر مشترک AI با cache و ردکردن پاسخ ناقص."""
         from routers.ai_assistant import get_ai_response, build_ai_user_database_context
         user_context = ""
@@ -223,6 +255,7 @@ class GeminiClient:
             user_id,
             username,
             user_context=user_context,
+            lang=lang,
         )
 
 
@@ -295,7 +328,7 @@ class ConversationMemory:
         })
         if len(history) > 20:
             del history[:-20]
-        self.last_activity[user_id] = datetime.now()
+        self.last_activity[user_id] = now_tehran()
         self._persist_history(user_id)
     
     def get_history(self, user_id: int) -> list:
@@ -303,12 +336,44 @@ class ConversationMemory:
         history = self._load_history(user_id)
         if history and user_id not in self.last_activity:
             try:
-                self.last_activity[user_id] = datetime.fromisoformat(
-                    str(history[-1].get('timestamp'))
+                self.last_activity[user_id] = _normalize_tehran_dt(
+                    datetime.fromisoformat(str(history[-1].get('timestamp')))
                 )
             except (TypeError, ValueError):
-                self.last_activity[user_id] = datetime.now()
+                self.last_activity[user_id] = now_tehran()
         return history
+
+    def get_turns(self, user_id: int, max_messages: Optional[int] = None) -> List[Dict[str, str]]:
+        """Return bounded chronological multi-turn history formatted as Gemini user/model turns."""
+        history = self.get_history(user_id)
+        if not history:
+            return []
+        limit = max_messages if max_messages is not None else self.MAX_HISTORY_MESSAGES
+        recent = history[-limit:] if limit > 0 else history
+
+        total_len = 0
+        selected_rev: List[Dict[str, str]] = []
+        for msg in reversed(recent):
+            if not isinstance(msg, dict):
+                continue
+            role = "user" if msg.get('role') == 'user' else "model"
+            msg_text = str(msg.get('content', '')).strip()
+            if not msg_text:
+                continue
+            if len(msg_text) > self.MAX_MESSAGE_CHARS:
+                msg_text = msg_text[:self.MAX_MESSAGE_CHARS - 3].rstrip() + "..."
+            if selected_rev and total_len + len(msg_text) > self.MAX_CONTEXT_CHARS:
+                break
+            selected_rev.append({"role": role, "text": msg_text})
+            total_len += len(msg_text)
+
+        merged: List[Dict[str, str]] = []
+        for turn in reversed(selected_rev):
+            if merged and merged[-1]["role"] == turn["role"]:
+                merged[-1]["text"] += "\n" + turn["text"]
+            else:
+                merged.append(turn)
+        return merged
     
     def get_context(self, user_id: int, max_messages: Optional[int] = None) -> str:
         """دریافت متن کوتاه مکالمه برای ارسال به AI با اولویت جدیدترین پیام‌ها"""
@@ -372,15 +437,16 @@ class ConversationMemory:
             and isinstance(user.get(self.STORAGE_KEY), list)
             and user.get(self.STORAGE_KEY)
         ]
-        now = datetime.now()
+        now = now_tehran()
         active_users = 0
         for user_id, history in histories:
             try:
-                last_activity = datetime.fromisoformat(
-                    str(history[-1].get('timestamp'))
+                last_activity = _normalize_tehran_dt(
+                    datetime.fromisoformat(str(history[-1].get('timestamp')))
                 )
             except (AttributeError, TypeError, ValueError):
-                last_activity = self.last_activity.get(user_id, now)
+                fallback_dt = self.last_activity.get(user_id, now)
+                last_activity = _normalize_tehran_dt(fallback_dt) if isinstance(fallback_dt, datetime) else now
             if (now - last_activity).total_seconds() < 600:
                 active_users += 1
         return {
@@ -390,7 +456,43 @@ class ConversationMemory:
         }
 conversation_memory = ConversationMemory()
 
-def check_ai_limit(user_id: int) -> tuple:
+
+def persist_ai_usage() -> None:
+    """Persist today's AI request counters into configs_pool for restart survival."""
+    today = now_tehran().date().isoformat()
+    snapshot: Dict[str, Dict[str, Any]] = {}
+    for uid, entry in list(user_ai_requests.items()):
+        if isinstance(entry, dict) and entry.get('date') == today:
+            try:
+                cnt = max(0, int(entry.get('count', 0)))
+            except (TypeError, ValueError):
+                cnt = 0
+            snapshot[str(uid)] = {'date': today, 'count': cnt}
+    configs_pool['user_ai_requests'] = snapshot
+    schedule_file_save('configs', delay=2.0)
+
+
+def load_ai_usage_from_configs() -> int:
+    """Restore today's AI request counters from configs_pool in-place after DB load."""
+    today = now_tehran().date().isoformat()
+    stored = configs_pool.get('user_ai_requests')
+    loaded: Dict[Any, Any] = {}
+    if isinstance(stored, dict):
+        for raw_uid, entry in stored.items():
+            if not isinstance(entry, dict) or entry.get('date') != today:
+                continue
+            try:
+                cnt = max(0, int(entry.get('count', 0)))
+            except (TypeError, ValueError):
+                continue
+            uid_key: Any = int(raw_uid) if str(raw_uid).isdigit() else raw_uid
+            loaded[uid_key] = {'date': today, 'count': cnt}
+    user_ai_requests.clear()
+    user_ai_requests.update(loaded)
+    return len(loaded)
+
+
+def check_ai_limit(user_id: int, lang: Optional[str] = None) -> tuple:
     """بررسی محدودیت روزانه کاربر برای استفاده از AI
     
     Returns:
@@ -410,7 +512,13 @@ def check_ai_limit(user_id: int) -> tuple:
     remaining = daily_limit - used
     
     if remaining <= 0:
-        return False, 0, f"⚠️ شما به سقف {daily_limit} سوال در روز رسیده‌اید. فردا دوباره امتحان کنید."
+        eff_lang = lang or (get_user(user_id).get('lang', 'fa') if user_id else 'fa')
+        msg = (
+            f"⚠️ You have reached the daily limit of {daily_limit} questions. Please try again tomorrow."
+            if eff_lang == "en"
+            else f"⚠️ شما به سقف {daily_limit} سوال در روز رسیده‌اید. فردا دوباره امتحان کنید."
+        )
+        return False, 0, msg
     
     return True, remaining, None
 
@@ -425,20 +533,16 @@ def increment_ai_usage(user_id: int):
         user_ai_requests[user_id] = {'date': today, 'count': 0}
     
     user_ai_requests[user_id]['count'] += 1
+    persist_ai_usage()
 
 
 def reset_ai_limits():
     """ریست محدودیت‌های روزانه و پاکسازی تاریخچه روز قبل"""
-    global user_ai_requests
-    
     today = now_tehran().date().isoformat()
     before_count = sum(u['count'] for u in user_ai_requests.values() if u.get('date') == today)
     before_users = len([u for u in user_ai_requests.values() if u.get('date') == today])
-    user_ai_requests = {uid: data for uid, data in user_ai_requests.items() if data['date'] == today}
-    for uid in list(user_ai_requests.keys()):
-        if user_ai_requests[uid]['date'] == today:
-            user_ai_requests[uid]['count'] = 0
-    configs_pool['user_ai_requests'] = user_ai_requests
+    user_ai_requests.clear()
+    persist_ai_usage()
     conversation_memory.clear_all()
     schedule_save(2.0)
     
@@ -462,7 +566,7 @@ async def init_ai():
 
     logger.info('📡 checking Google Gemini service:')
     logger.info(f"   ├─ GEMINI_ENABLED: {GEMINI_ENABLED}")
-    logger.info(f"   ├─ GEMINI_API_KEY: {GEMINI_API_KEY[:15] if GEMINI_API_KEY and len(GEMINI_API_KEY) > 10 else 'NOT SET'}...")
+    logger.info(f"   ├─ GEMINI_API_KEY: {'SET' if GEMINI_API_KEY and GEMINI_API_KEY != 'AIzaSyDxxxxxxxxxxxxxxxxxx' and len(GEMINI_API_KEY) >= 30 else 'NOT SET'}")
     logger.info(f"   ├─ GEMINI_MODEL: {GEMINI_MODEL}")
     logger.info(f"   ├─ GEMINI_MAX_TOKENS: {GEMINI_MAX_TOKENS}")
     logger.info(f"   └─ GEMINI_DAILY_LIMIT: {GEMINI_DAILY_LIMIT}")
@@ -477,11 +581,15 @@ async def init_ai():
             logger.info('   ✅ API key exists (testing connection...)')
 
             try:
-                test_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
-                logger.info(f"   🌐 Sending test request to: {test_url[:60]}...")
+                test_url = "https://generativelanguage.googleapis.com/v1beta/models"
+                logger.info(f"   🌐 Sending test request to: {test_url}")
 
                 session = await get_gemini_http_session()
-                async with session.get(test_url, timeout=aiohttp.ClientTimeout(total=15)) as response:
+                async with session.get(
+                    test_url,
+                    headers={"x-goog-api-key": GEMINI_API_KEY},
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as response:
                         response_text = await response.text()
                         logger.info(f"   📥 Response received - Status: {response.status}")
 

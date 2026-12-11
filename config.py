@@ -181,8 +181,16 @@ def get_ready_packages_text(configs_data: dict, lang: str = "fa") -> str:
         cat_name = (cat.get('name_en') if lang == "en" else cat.get('name')) or cat.get('name', '') or ''
         cat_icon = cat.get('icon', '📦') or '📦'
         cat_desc = (cat.get('description_en') if lang == "en" else cat.get('description')) or cat.get('description', '') or ''
+        try:
+            cat_discount = max(0, min(99, int(cat.get('discount_percent') or 0)))
+        except (TypeError, ValueError):
+            cat_discount = 0
 
-        text += f"\n{cat_icon} {cat_name}\n"
+        if cat_discount > 0:
+            discount_tag = f" (🏷️ {cat_discount}% off)" if lang == "en" else f" (🏷️ {cat_discount}% تخفیف)"
+            text += f"\n{cat_icon} {cat_name}{discount_tag}\n"
+        else:
+            text += f"\n{cat_icon} {cat_name}\n"
 
         if cat_desc:
             text += f"   {cat_desc}\n"
@@ -196,14 +204,25 @@ def get_ready_packages_text(configs_data: dict, lang: str = "fa") -> str:
             pkg_days = pkg.get('days', 30) or 30
             pkg_price = pkg.get('price', 0) or 0
             pkg_ip = pkg.get('ip_limit', 0) or 0
+            eff_price = (
+                max(0, pkg_price - (pkg_price * cat_discount // 100))
+                if cat_discount > 0 and pkg_price > 0
+                else pkg_price
+            )
 
             volume_display = format_volume_for_prompt(pkg_volume, lang=lang)
             if lang == "en":
                 ip_display = "Unlimited" if pkg_ip == 0 else str(pkg_ip)
-                text += f"   • {volume_display} / {pkg_days} days / {pkg_price:,} Toman / {ip_display} IP\n"
+                if cat_discount > 0 and eff_price != pkg_price:
+                    text += f"   • {volume_display} / {pkg_days} days / {eff_price:,} Toman (original {pkg_price:,} Toman, {cat_discount}% off) / {ip_display} IP\n"
+                else:
+                    text += f"   • {volume_display} / {pkg_days} days / {pkg_price:,} Toman / {ip_display} IP\n"
             else:
                 ip_display = "نامحدود" if pkg_ip == 0 else str(pkg_ip)
-                text += f"   • {volume_display} / {pkg_days} روز / {pkg_price:,} تومان / {ip_display} IP\n"
+                if cat_discount > 0 and eff_price != pkg_price:
+                    text += f"   • {volume_display} / {pkg_days} روز / {eff_price:,} تومان (قیمت اصلی {pkg_price:,} تومان، {cat_discount}% تخفیف) / {ip_display} IP\n"
+                else:
+                    text += f"   • {volume_display} / {pkg_days} روز / {pkg_price:,} تومان / {ip_display} IP\n"
 
     return text
 

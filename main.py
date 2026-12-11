@@ -12,7 +12,6 @@ from logging_setup import (
 
 configure_logging()
 
-user_ai_requests = {}
 from strings import t
 import asyncio
 import hashlib
@@ -427,6 +426,7 @@ from routers import (
     check_ai_limit,
     increment_ai_usage,
     reset_ai_limits,
+    load_ai_usage_from_configs,
     user_ai_requests,
     get_gemini_client,
     gemini_error_message,
@@ -1157,6 +1157,7 @@ def load_ready_packages():
         
         
 def _sync_app_state_after_load():
+    load_ai_usage_from_configs()
     ai_settings = configs_pool.get('ai_settings', {})
     enabled = ai_settings.get('button_enabled', True)
     set_ai_button_enabled(enabled)

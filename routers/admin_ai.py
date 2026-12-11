@@ -43,6 +43,7 @@ from services.ai_service import (
     check_ai_limit,
     increment_ai_usage,
     reset_ai_limits,
+    persist_ai_usage,
     user_ai_requests,
     get_gemini_client,
     AI_FEATURE_ENABLED,
@@ -130,7 +131,7 @@ async def cmd_memory(message: Message):
         if conversation_memory.has_history(ADMIN_ID_INT):
             history = conversation_memory.get_history(ADMIN_ID_INT)
             history_text = "\n".join([
-                f"{'👤' if msg['role']=='user' else '🤖'} {msg['content'][:50]}..."
+                f"{'👤' if msg['role']=='user' else '🤖'} {html.escape(str(msg.get('content', ''))[:50])}..."
                 for msg in history[-5:]
             ])
         else:
@@ -172,7 +173,7 @@ async def cmd_memory(message: Message):
                     text = f"🧠 <b>تاریخچه کاربر {target_id}</b>\n\n"
                     for msg in history[-10:]:
                         role = "👤 کاربر" if msg['role'] == 'user' else "🤖 دستیار"
-                        text += f"{role}: {msg['content'][:100]}\n"
+                        text += f"{role}: {html.escape(str(msg.get('content', ''))[:100])}\n"
                     await message.reply(text, parse_mode=ParseMode.HTML)
                 else:
                     await message.reply(f"❌ کاربر {target_id} هیچ تاریخی ندارد")
@@ -521,6 +522,7 @@ async def cmd_reset_ai_limit(message: Message):
     
     if target_id in user_ai_requests or conversation_memory.has_history(target_id):
         user_ai_requests.pop(target_id, None)
+        persist_ai_usage()
         conversation_memory.clear(target_id)
         await message.reply(f"✅ محدودیت و حافظه AI کاربر {target_id} ریست شد!")
     else:

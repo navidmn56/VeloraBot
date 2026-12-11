@@ -27,7 +27,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
 )
 from aiogram.filters import Command
-from aiogram.enums import ParseMode
+from aiogram.enums import ParseMode, ChatAction
 
 import config as app_config
 from config import (
@@ -48,11 +48,13 @@ from database import (
     now_tehran,
     now_tehran_iso,
     get_valid_orders,
+    BLACKLIST,
     READY_PACKAGES,
     TEST_SERVICE_STATUS,
     USER_TEST_USAGE,
 )
 from core.save_scheduler import schedule_file_save
+from routers.force_join import check_membership
 from user_manager import (
     user_states,
     get_user,
@@ -341,28 +343,41 @@ def build_ai_user_database_context(user_id: int, message_text: str = "") -> str:
         "max_tests": test_settings.get('max_tests', TEST_SERVICE_STATUS.get('max_tests', 0)),
         "used_tests": USER_TEST_USAGE.get(str(user_id), {}).get('count', 0),
     }
-    return json.dumps(
-        {
-            'user': user_snapshot,
-            'recent_transactions': user_orders,
-            'transaction_count': transaction_count,
-            'requested_order_found': (
-                None
-                if not requested_order_id
-                else any(
-                    str(order.get('order_id')) == requested_order_id
-                    for order in user_orders
-                )
-            ),
-            'more_transactions_available': (
-                not requested_order_id and transaction_count > len(user_orders)
-            ),
-            'test_service_for_current_user': test_service,
-        },
+    payload_dict = {
+        'user': user_snapshot,
+        'recent_transactions': user_orders,
+        'transaction_count': transaction_count,
+        'requested_order_found': (
+            None
+            if not requested_order_id
+            else any(
+                str(order.get('order_id')) == requested_order_id
+                for order in user_orders
+            )
+        ),
+        'more_transactions_available': (
+            not requested_order_id and transaction_count > len(user_orders)
+        ),
+        'test_service_for_current_user': test_service,
+    }
+    serialized = json.dumps(
+        payload_dict,
         ensure_ascii=False,
         default=str,
         separators=(",", ":"),
     )
+    while len(serialized) > AI_MAX_USER_CONTEXT_CHARS and user_orders:
+        user_orders.pop()
+        payload_dict['more_transactions_available'] = (
+            not requested_order_id and transaction_count > len(user_orders)
+        )
+        serialized = json.dumps(
+            payload_dict,
+            ensure_ascii=False,
+            default=str,
+            separators=(",", ":"),
+        )
+    return serialized
 
 
 # ═══════════════════════════════════════════════════════════
@@ -694,6 +709,7 @@ def build_ai_reply_keyboard(
                         "volume": package.get('volume', 0),
                         "days": days,
                         "price": price,
+                        "original_price": raw_price,
                         "package_name": package_name,
                         "display_name": display_name,
                         "category_name": category_name,
@@ -938,6 +954,7 @@ def build_ai_reply_keyboard(
                 priced_candidates = [
                     action for action in response_candidates
                     if package_actions[action]["price"] == price_amount
+                    or package_actions[action].get("original_price") == price_amount
                 ]
                 response_candidates = priced_candidates
 
@@ -1443,6 +1460,182 @@ async def handle_ai_menu_action(callback: CallbackQuery):
 AI_MAX_USER_INPUT_CHARS = 500
 AI_MAX_USER_CONTEXT_CHARS = 900
 
+_AI_IN_FLIGHT_USERS: set[int] = set()
+_THINKING_CONFIG_UNSUPPORTED_MODELS: set[str] = set()
+_HTML_TAG_STRIP_RE = re.compile(
+    r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|a|br|p|div|span|h[1-6]|ul|ol|li)\b[^>]*>",
+    re.IGNORECASE,
+)
+
+
+class AIResponseText(str):
+    """String subclass carrying structured success/error metadata for AI responses."""
+
+    def __new__(
+        cls,
+        value: str,
+        is_error: bool = False,
+        is_incomplete: bool = False,
+        error_code: Optional[str] = None,
+    ):
+        obj = super().__new__(cls, value)
+        obj.is_error = bool(is_error)
+        obj.is_incomplete = bool(is_incomplete)
+        obj.error_code = error_code
+        return obj
+
+
+def _is_ai_error_response(answer: Any) -> Tuple[bool, bool]:
+    """Return (is_error, is_incomplete) without false-matching normal AI prose."""
+    if isinstance(answer, AIResponseText):
+        return bool(answer.is_error), bool(answer.is_incomplete)
+    text = str(answer or "")
+    is_incomplete = (
+        "پاسخ کامل تولید نشد" in text
+        or "incomplete response" in text.lower()
+    )
+    is_error = is_incomplete or text.startswith(("❌", "⏰", "⚠️ محدودیت", "⚠️ سرویس", "⚠️ Request limit", "⚠️ Service"))
+    return is_error, is_incomplete
+
+
+def _ai_error_text(code: str, lang: str, detail: str = "") -> AIResponseText:
+    is_en = (lang == "en")
+    if code == "incomplete":
+        msg = (
+            "⚠️ The complete response could not be generated. Please try again."
+            if is_en
+            else "⚠️ پاسخ کامل تولید نشد؛ لطفاً دوباره تلاش کنید."
+        )
+        return AIResponseText(msg, is_error=True, is_incomplete=True, error_code=code)
+    if code == "empty":
+        msg = (
+            "❌ Sorry, I couldn't find a suitable answer."
+            if is_en
+            else "❌ متأسفانه نتوانستم پاسخ مناسبی پیدا کنم."
+        )
+    elif code == "rate_limit":
+        msg = (
+            "⚠️ Request limit reached. Please wait a moment."
+            if is_en
+            else "⚠️ محدودیت درخواست. لطفاً چند لحظه صبر کنید."
+        )
+    elif code == "auth":
+        msg = (
+            "❌ Authentication error. Please check the API key."
+            if is_en
+            else "❌ خطای احراز هویت. لطفاً کلید API را بررسی کنید."
+        )
+    elif code == "unavailable":
+        msg = (
+            "⚠️ Service is busy. Please wait a moment."
+            if is_en
+            else "⚠️ سرویس شلوغ است. لطفاً چند لحظه صبر کنید."
+        )
+    elif code == "http_error":
+        msg = (
+            f"❌ Error communicating with AI. Code: {detail}"
+            if is_en
+            else f"❌ خطا در ارتباط با هوش مصنوعی. کد: {detail}"
+        )
+    elif code == "timeout":
+        msg = (
+            "⏰ Response timed out. Please try again."
+            if is_en
+            else "⏰ زمان پاسخگویی به پایان رسید. لطفاً دوباره تلاش کنید."
+        )
+    elif code == "network":
+        msg = (
+            f"❌ Network error: {detail}"
+            if is_en
+            else f"❌ خطای شبکه: {detail}"
+        )
+    elif code == "unexpected":
+        msg = (
+            f"❌ Error: {detail}"
+            if is_en
+            else f"❌ خطا: {detail}"
+        )
+    else:
+        msg = (
+            "❌ Unfortunately no AI service is available right now. Please try again later."
+            if is_en
+            else "❌ متأسفانه هیچ سرویس هوش مصنوعی در دسترس نیست. لطفاً بعداً تلاش کنید."
+        )
+    return AIResponseText(msg, is_error=True, is_incomplete=False, error_code=code)
+
+
+def _build_thinking_config(model_name: str) -> Optional[dict]:
+    if not model_name or model_name in _THINKING_CONFIG_UNSUPPORTED_MODELS:
+        return None
+    m = str(model_name).lower()
+    if "gemini-2.5-flash" in m:
+        return {"thinkingBudget": 0}
+    if "gemini-3" in m or "gemini-4" in m:
+        if "flash-lite" in m or "3.6-flash" in m or "3-flash" in m:
+            return {"thinkingLevel": "minimal"}
+        return {"thinkingLevel": "low"}
+    return None
+
+
+def _sanitize_ai_text_for_html(text: str) -> str:
+    cleaned = _HTML_TAG_STRIP_RE.sub("", str(text or ""))
+    cleaned = cleaned.replace("**", "").replace("*", "").replace("`", "")
+    lines = [line.strip() for line in cleaned.split("\n") if line.strip()]
+    cleaned = "\n".join(lines)
+    return html.escape(cleaned, quote=False)
+
+
+def _fit_telegram_html_message(
+    body_html: str,
+    prefix: str,
+    suffix: str,
+    limit: int = 4000,
+) -> str:
+    budget = max(100, limit - len(prefix) - len(suffix))
+    if len(body_html) <= budget:
+        return body_html
+    trimmed = body_html[:max(0, budget - 3)]
+    last_amp = trimmed.rfind("&")
+    if last_amp != -1 and ";" not in trimmed[last_amp:]:
+        trimmed = trimmed[:last_amp]
+    return trimmed.rstrip() + "..."
+
+
+async def _send_typing_safe(message: Message) -> None:
+    try:
+        bot_inst = getattr(message, "bot", None) or get_bot()
+        if bot_inst is not None and getattr(message, "chat", None):
+            await bot_inst.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+    except Exception:
+        pass
+
+
+async def _safe_edit_or_reply(
+    processing_msg: Optional[Message],
+    orig_message: Message,
+    text: str,
+    reply_markup: Any = None,
+    parse_mode: Optional[ParseMode] = ParseMode.HTML,
+) -> None:
+    if processing_msg is not None:
+        try:
+            await processing_msg.edit_text(
+                text,
+                parse_mode=parse_mode,
+                reply_markup=reply_markup,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        await orig_message.reply(
+            text,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup,
+        )
+    except Exception as exc:
+        logger.warning(f"Failed sending AI reply fallback: {exc}")
+
 
 async def get_ai_response(
     message_text: str,
@@ -1457,53 +1650,78 @@ async def get_ai_response(
     lang: Optional[str] = None,
 ) -> str:
     """دریافت پاسخ کامل از AI؛ با محدودیت کم کانتکس برای کنترل هزینه توکن."""
+    user_info = get_user(user_id) if (user_id and 'get_user' in globals()) else {}
+    effective_lang = lang or (user_info.get('lang', 'fa') if user_info else 'fa') or 'fa'
+
     if gemini_client:
         try:
+            is_structured_override = bool(system_instruction_override or response_mime_type)
             message_text = str(message_text or "").strip()
-            if len(message_text) > AI_MAX_USER_INPUT_CHARS:
+            if not is_structured_override and len(message_text) > AI_MAX_USER_INPUT_CHARS:
                 message_text = message_text[:AI_MAX_USER_INPUT_CHARS]
+
             if user_context and len(user_context) > AI_MAX_USER_CONTEXT_CHARS:
-                user_context = user_context[:AI_MAX_USER_CONTEXT_CHARS]
+                try:
+                    ctx_obj = json.loads(user_context)
+                    if isinstance(ctx_obj, dict) and isinstance(ctx_obj.get('recent_transactions'), list):
+                        txs = ctx_obj['recent_transactions']
+                        while len(user_context) > AI_MAX_USER_CONTEXT_CHARS and txs:
+                            txs.pop()
+                            ctx_obj['more_transactions_available'] = True
+                            user_context = json.dumps(
+                                ctx_obj,
+                                ensure_ascii=False,
+                                default=str,
+                                separators=(",", ":"),
+                            )
+                    if len(user_context) > AI_MAX_USER_CONTEXT_CHARS:
+                        user_context = ""
+                except Exception:
+                    user_context = user_context[:AI_MAX_USER_CONTEXT_CHARS]
+
             logger.info(f"🎯 Using Gemini: {message_text[:50]}...")
             max_tokens = (
                 max(512, min(max_output_tokens, 4096))
                 if max_output_tokens is not None
                 else max(512, min(GEMINI_MAX_TOKENS, 768))
             )
-            full_message = ""
-            has_prior_assistant_response = False
-            user_info = get_user(user_id) if (user_id and 'get_user' in globals()) else {}
-            effective_lang = lang or user_info.get('lang', 'fa') if user_info else (lang or 'fa')
 
+            prior_turns: List[Dict[str, str]] = []
+            has_prior_assistant_response = False
             if (
                 user_id
                 and remember_conversation
+                and not is_structured_override
                 and conversation_memory.has_history(user_id)
             ):
-                prior_history = conversation_memory.get_history(user_id)
+                prior_turns = conversation_memory.get_turns(user_id)
                 has_prior_assistant_response = any(
-                    item.get('role') == 'assistant'
-                    for item in prior_history
-                    if isinstance(item, dict)
+                    turn.get('role') == 'model' for turn in prior_turns
                 )
-                history = conversation_memory.get_context(user_id)
-                full_message += f"{history}\n\n"
+
             if user_id:
-                user_name = user_info.get('name', 'User' if effective_lang == 'en' else 'کاربر') if user_info else username or (f"User_{user_id}" if effective_lang == 'en' else f"کاربر_{user_id}")
-                full_message += f"{'User' if effective_lang == 'en' else 'کاربر'} {user_name}: {message_text}"
-            else:
-                full_message += f"{'User' if effective_lang == 'en' else 'کاربر'}: {message_text}"
-            is_greeting = _is_greeting_message(message_text)
-            full_message += (
-                "\n\n[RESPONSE RELEVANCE RULE: Respond directly and specifically to the user's latest message above. "
-                "Only reference prior conversation history if the latest message clearly relates to it. "
-                "If the user only sends a greeting (e.g. 'سلام', 'hi', 'hello'), reply with a brief friendly greeting "
-                "and ask how you can help; do NOT redirect to human support or bring up unrelated old topics.]"
-            )
-            if has_prior_assistant_response and not is_greeting:
-                full_message += (
-                    "\n[CONVERSATION CONTINUATION: Answer directly without repeating introductory phrases.]"
+                user_name = (
+                    user_info.get('name', 'User' if effective_lang == 'en' else 'کاربر')
+                    if user_info
+                    else username or (f"User_{user_id}" if effective_lang == 'en' else f"کاربر_{user_id}")
                 )
+                current_turn = f"{'User' if effective_lang == 'en' else 'کاربر'} {user_name}: {message_text}"
+            else:
+                current_turn = f"{'User' if effective_lang == 'en' else 'کاربر'}: {message_text}"
+
+            is_greeting = _is_greeting_message(message_text)
+            if not is_structured_override:
+                current_turn += (
+                    "\n\n[RESPONSE RELEVANCE RULE: Respond directly and specifically to the user's latest message above. "
+                    "Only reference prior conversation history if the latest message clearly relates to it. "
+                    "If the user only sends a greeting (e.g. 'سلام', 'hi', 'hello'), reply with a brief friendly greeting "
+                    "and ask how you can help; do NOT redirect to human support or bring up unrelated old topics.]"
+                )
+                if has_prior_assistant_response and not is_greeting:
+                    current_turn += (
+                        "\n[CONVERSATION CONTINUATION: Answer directly without repeating introductory phrases.]"
+                    )
+
             system_instruction = (
                 system_instruction_override
                 or app_config.generate_dynamic_system_prompt(lang=effective_lang)
@@ -1525,98 +1743,126 @@ async def get_ai_response(
                     "[/READ_ONLY_USER_DATABASE_SNAPSHOT]"
                 )
             if request_context:
-                full_message = "\n\n".join(request_context + [full_message])
+                current_turn = "\n\n".join(request_context + [current_turn])
 
-            if user_id and remember_conversation:
-                history = conversation_memory.get_history(user_id)
-                if not (
-                    history
-                    and history[-1].get('role') == 'user'
-                    and history[-1].get('content') == message_text
-                ):
-                    conversation_memory.add_message(
-                        user_id,
-                        'user',
-                        message_text,
-                    )
+            contents: List[Dict[str, Any]] = [
+                {"role": turn["role"], "parts": [{"text": turn["text"]}]}
+                for turn in prior_turns
+                if turn.get("text")
+            ]
+            if contents and contents[-1]["role"] == "user":
+                contents[-1]["parts"][0]["text"] += "\n\n" + current_turn
+            else:
+                contents.append({"role": "user", "parts": [{"text": current_turn}]})
 
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+            active_model = getattr(gemini_client, "model", None) or GEMINI_MODEL
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{active_model}:generateContent"
+            headers = {"x-goog-api-key": GEMINI_API_KEY}
 
             session = await get_gemini_http_session()
             cached_prompt_name = await get_gemini_prompt_cache(
                 session,
                 system_instruction,
             )
-            payload = {
-                "contents": [{
-                    "parts": [{"text": full_message}]
-                }],
-                "generationConfig": {
-                    "temperature": GEMINI_TEMPERATURE,
-                    "maxOutputTokens": max_tokens,
-                    "topP": 0.95,
-                    "topK": 40
-                }
+            generation_config: Dict[str, Any] = {
+                "temperature": GEMINI_TEMPERATURE,
+                "maxOutputTokens": max_tokens,
+                "topP": 0.95,
+                "topK": 40,
             }
             if response_mime_type:
-                payload["generationConfig"]["responseMimeType"] = response_mime_type
+                generation_config["responseMimeType"] = response_mime_type
+            thinking_cfg = _build_thinking_config(active_model)
+            if thinking_cfg is not None:
+                generation_config["thinkingConfig"] = thinking_cfg
+
+            payload: Dict[str, Any] = {
+                "contents": contents,
+                "generationConfig": generation_config,
+            }
             if cached_prompt_name:
                 payload["cachedContent"] = cached_prompt_name
             else:
                 payload["systemInstruction"] = {
                     "parts": [{"text": system_instruction}]
                 }
-            async with session.post(
-                url,
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=45)
-            ) as response:
 
-                if response.status == 200:
-                    data = await response.json()
-                    candidates = data.get('candidates', [])
+            async def _post_generate(req_payload: Dict[str, Any]) -> Tuple[int, str]:
+                async with session.post(
+                    url,
+                    headers=headers,
+                    json=req_payload,
+                    timeout=aiohttp.ClientTimeout(total=45),
+                ) as resp:
+                    status = resp.status
+                    body = await resp.text()
+                if (
+                    status == 400
+                    and "thinkingConfig" in req_payload.get("generationConfig", {})
+                    and "thinking" in body.lower()
+                ):
+                    _THINKING_CONFIG_UNSUPPORTED_MODELS.add(active_model)
+                    fallback_payload = dict(req_payload)
+                    fallback_gen = dict(req_payload["generationConfig"])
+                    fallback_gen.pop("thinkingConfig", None)
+                    fallback_payload["generationConfig"] = fallback_gen
+                    logger.info(
+                        "ℹ️ Model %s rejected thinkingConfig; retrying without it",
+                        active_model,
+                    )
+                    async with session.post(
+                        url,
+                        headers=headers,
+                        json=fallback_payload,
+                        timeout=aiohttp.ClientTimeout(total=45),
+                    ) as retry_resp:
+                        return retry_resp.status, await retry_resp.text()
+                return status, body
 
-                    if (
-                        candidates
-                        and candidates[0].get('finishReason') == "MAX_TOKENS"
-                    ):
-                        retry_tokens = min(max_tokens * 2, 4096)
+            status_code, raw_body = await _post_generate(payload)
+
+            if status_code == 200:
+                data = json.loads(raw_body)
+                candidates = data.get('candidates', [])
+
+                if (
+                    candidates
+                    and candidates[0].get('finishReason') == "MAX_TOKENS"
+                ):
+                    retry_tokens = min(max_tokens * 2, 4096)
+                    logger.warning(
+                        '⚠️ Gemini response reached the output limit; retrying with %s tokens',
+                        retry_tokens,
+                    )
+                    payload["generationConfig"]["maxOutputTokens"] = retry_tokens
+                    retry_status, retry_body = await _post_generate(payload)
+                    if retry_status != 200:
                         logger.warning(
-                            '⚠️ Gemini response reached the output limit; retrying with %s tokens',
-                            retry_tokens,
+                            '⚠️ Gemini retry failed; HTTP %s',
+                            retry_status,
                         )
-                        payload["generationConfig"]["maxOutputTokens"] = retry_tokens
-                        async with session.post(
-                            url,
-                            json=payload,
-                            timeout=aiohttp.ClientTimeout(total=45),
-                        ) as retry_response:
-                            if retry_response.status != 200:
-                                logger.warning(
-                                    '⚠️ Gemini retry failed; HTTP %s',
-                                    retry_response.status,
-                                )
-                                return "⚠️ پاسخ کامل تولید نشد؛ لطفاً دوباره تلاش کنید."
-                            retry_data = await retry_response.json()
-                            candidates = retry_data.get('candidates', [])
+                        return _ai_error_text("incomplete", effective_lang)
+                    retry_data = json.loads(retry_body)
+                    candidates = retry_data.get('candidates', [])
 
-                    if candidates:
-                        finish_reason = candidates[0].get('finishReason', '')
-                        if finish_reason != "STOP":
-                            logger.warning(
-                                '⚠️ Gemini response was incomplete; finish reason: %s',
-                                finish_reason or "Unknown",
-                            )
-                            return "⚠️ پاسخ کامل تولید نشد؛ لطفاً دوباره تلاش کنید."
+                if candidates:
+                    finish_reason = candidates[0].get('finishReason', '')
+                    if finish_reason != "STOP":
+                        logger.warning(
+                            '⚠️ Gemini response was incomplete; finish reason: %s',
+                            finish_reason or "Unknown",
+                        )
+                        return _ai_error_text("incomplete", effective_lang)
 
-                        parts = candidates[0].get('content', {}).get('parts', [])
-                        reply = "\n".join(
-                            part.get('text', '')
-                            for part in parts
-                            if isinstance(part, dict) and part.get('text')
-                        ).strip()
+                    parts = candidates[0].get('content', {}).get('parts', [])
+                    reply = "\n".join(
+                        part.get('text', '')
+                        for part in parts
+                        if isinstance(part, dict) and part.get('text') and not part.get('thought')
+                    ).strip()
 
-                        if reply:
+                    if reply:
+                        if response_mime_type != "application/json":
                             patterns_to_remove = [
                                 r'\*Iterative refinement\*:?',
                                 r'I\'ll help you with that\.?',
@@ -1647,64 +1893,74 @@ async def get_ai_response(
                             )
                             reply = reply.replace('**', '').replace('*', '').replace('`', '')
                             reply = re.sub(r'(?m)^[ \t]*#{1,6}[ \t]*', '', reply)
-                            reply = re.sub(r'<[^>]+>', '', reply)
+                            reply = _HTML_TAG_STRIP_RE.sub('', reply)
                             lines = [line.strip() for line in reply.split('\n') if line.strip()]
                             reply = '\n'.join(lines)
                             if has_prior_assistant_response:
                                 reply = strip_repeated_ai_greeting(reply)
 
-                            if not any('\u0600' <= c <= '\u06FF' for c in reply):
+                            if effective_lang == "fa" and not any('\u0600' <= c <= '\u06FF' for c in reply):
                                 logger.warning('⚠️ Gemini response was not in Persian; reusing the same response to avoid a duplicate request')
 
-                            if not reply:
-                                return "❌ متأسفانه نتوانستم پاسخ مناسبی پیدا کنم."
+                        if not reply:
+                            return _ai_error_text("empty", effective_lang)
 
-                            if user_id and remember_conversation:
-                                memory_reply = strip_ai_button_directives(reply)
-                                if not memory_reply:
-                                    memory_reply = (
-                                        "برای ادامه، از دکمه‌های پیشنهادی زیر استفاده کنید."
-                                    )
-                                conversation_memory.add_message(user_id, 'assistant', memory_reply)
+                        if user_id and remember_conversation and not is_structured_override:
+                            history = conversation_memory.get_history(user_id)
+                            if not (
+                                history
+                                and history[-1].get('role') == 'user'
+                                and history[-1].get('content') == message_text
+                            ):
+                                conversation_memory.add_message(
+                                    user_id,
+                                    'user',
+                                    message_text,
+                                )
+                            memory_reply = strip_ai_button_directives(reply)
+                            if not memory_reply:
+                                memory_reply = (
+                                    "Use the suggested buttons below to continue."
+                                    if effective_lang == "en"
+                                    else "برای ادامه، از دکمه‌های پیشنهادی زیر استفاده کنید."
+                                )
+                            conversation_memory.add_message(user_id, 'assistant', memory_reply)
 
-                            logger.info(f"✅ Gemini response received - length: {len(reply)} characters")
-                            return reply
+                        logger.info(f"✅ Gemini response received - length: {len(reply)} characters")
+                        return AIResponseText(reply, is_error=False)
 
-                        return "❌ متأسفانه نتوانستم پاسخ مناسبی پیدا کنم."
+                    return _ai_error_text("empty", effective_lang)
 
-                    return "❌ متأسفانه نتوانستم پاسخ مناسبی پیدا کنم."
-                elif response.status == 429:
-                    logger.warning("⚠️ Gemini Rate Limit")
-                    return "⚠️ محدودیت درخواست. لطفاً چند لحظه صبر کنید."
+                return _ai_error_text("empty", effective_lang)
+            elif status_code == 429:
+                logger.warning("⚠️ Gemini Rate Limit")
+                return _ai_error_text("rate_limit", effective_lang)
 
-                elif response.status == 403:
-                    logger.error('❌ Gemini 403 - Invalid key')
-                    return "❌ خطای احراز هویت. لطفاً کلید API را بررسی کنید."
+            elif status_code == 403:
+                logger.error('❌ Gemini 403 - Invalid key')
+                return _ai_error_text("auth", effective_lang)
 
-                elif response.status == 503:
-                    logger.warning('⚠️ Gemini 503 - Service unavailable')
-                    return "⚠️ سرویس شلوغ است. لطفاً چند لحظه صبر کنید."
+            elif status_code == 503:
+                logger.warning('⚠️ Gemini 503 - Service unavailable')
+                return _ai_error_text("unavailable", effective_lang)
 
-                else:
-                    error_text = await response.text()
-                    logger.error(f"❌ Gemini Error: {response.status} - {error_text[:200]}")
-                    return f"❌ خطا در ارتباط با هوش مصنوعی. کد: {response.status}"
-                        
+            else:
+                logger.error(f"❌ Gemini Error: {status_code} - {raw_body[:200]}")
+                return _ai_error_text("http_error", effective_lang, str(status_code))
+
         except asyncio.TimeoutError:
             logger.error('⏰ Gemini timeout')
-            return "⏰ زمان پاسخگویی به پایان رسید. لطفاً دوباره تلاش کنید."
-            
+            return _ai_error_text("timeout", effective_lang)
+
         except aiohttp.ClientError as e:
             logger.error(f"🌐 Gemini network error: {e}")
-            return f"❌ خطای شبکه: {str(e)[:100]}"
-            
+            return _ai_error_text("network", effective_lang, str(e)[:100])
+
         except Exception as e:
-            logger.error(f"❌ Unexpected Gemini error: {e}")
-            import traceback
-            traceback.print_exc()
-            return f"❌ خطا: {str(e)[:100]}"
-    
-    return "❌ متأسفانه هیچ سرویس هوش مصنوعی در دسترس نیست. لطفاً بعداً تلاش کنید."
+            logger.error(f"❌ Unexpected Gemini error: {e}", exc_info=True)
+            return _ai_error_text("unexpected", effective_lang, str(e)[:100])
+
+    return _ai_error_text("disabled", effective_lang)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1713,47 +1969,117 @@ async def get_ai_response(
 
 @router.message(Command("ai"))
 async def cmd_ai(message: Message):
+    if not getattr(message, "from_user", None):
+        return
     user_id = message.from_user.id
     lang = get_user(user_id).get('lang', 'fa')
-    ai_available = GEMINI_ENABLED and gemini_client
 
+    if user_id in BLACKLIST:
+        try:
+            notifier = _resolve_main_handler("notify_blacklisted_user")
+            await notifier(user_id, message)
+        except Exception:
+            await message.reply(t('access_blocked_96a5fa848b', lang))
+        return
+
+    if not await check_membership(user_id):
+        await message.reply(t('please_verify_your_membershi_28b48b1f0b', lang))
+        return
+
+    ai_available = (get_ai_button_enabled() or user_id == ADMIN_ID_INT) and GEMINI_ENABLED and bool(gemini_client)
     if not ai_available:
         text = t('ai_is_currently_unavailable_935532215d', lang)
         await message.reply(text)
         return
-    if not message.text or len(message.text.split()) < 2:
+
+    question = re.sub(r"^/ai(?:@\S+)?\s*", "", message.text or "", count=1, flags=re.IGNORECASE).strip()
+    if not question:
         text = t('b_ai_assistant_b_to_use_ai_s_8011912e0f', lang, fa_parts=lambda: (f'{GEMINI_DAILY_LIMIT}',), en_parts=lambda: (f'{GEMINI_DAILY_LIMIT}',))
         await message.reply(text, parse_mode=ParseMode.HTML)
         return
-    question = message.text.replace("/ai", "").strip()
-    if not question:
+
+    has_bad_word, bad_word, bad_lang = contains_bad_words(question)
+    if has_bad_word:
+        logger.warning(f"⛔ User {user_id} sent inappropriate content in /ai: {bad_word} ({bad_lang})")
+        await message.reply(t('please_use_appropriate_langu_17a69f3eba', lang))
         return
-    can_use, remaining, limit_msg = check_ai_limit(user_id)
-    if not can_use:
-        await message.reply(limit_msg)
+
+    if len(question) > AI_MAX_USER_INPUT_CHARS:
+        await message.reply(
+            t('ai_message_too_long', lang, fa_parts=lambda: (AI_MAX_USER_INPUT_CHARS,), en_parts=lambda: (AI_MAX_USER_INPUT_CHARS,))
+        )
         return
-    processing_msg = await message.reply(t('processing_your_question_cc5953d264', lang))
-    
+
+    if user_id in _AI_IN_FLIGHT_USERS:
+        wait_text = (
+            "⏳ Please wait, your previous request is still being processed..."
+            if lang == "en"
+            else "⏳ لطفاً صبر کنید، درخواست قبلی شما در حال پردازش است..."
+        )
+        await message.reply(wait_text)
+        return
+
+    _AI_IN_FLIGHT_USERS.add(user_id)
     try:
-        answer = await gemini_client.chat(question, user_id, message.from_user.username)
-        if answer.startswith(("❌", "⚠️", "⏰")):
-            await processing_msg.edit_text(
-                f"{answer}\n\n💡 محدودیت شما کاهش نیافت.",
+        can_use, remaining, limit_msg = check_ai_limit(user_id, lang=lang)
+        if not can_use:
+            await message.reply(limit_msg)
+            return
+        await _send_typing_safe(message)
+        processing_msg = await message.reply(t('processing_your_question_cc5953d264', lang))
+
+        try:
+            answer = await gemini_client.chat(
+                question,
+                user_id,
+                message.from_user.username,
+                lang=lang,
+            )
+            is_err, is_inc = _is_ai_error_response(answer)
+            if is_err or is_inc:
+                no_deduct_note = (
+                    "💡 Your daily limit was not reduced."
+                    if lang == "en"
+                    else "💡 محدودیت شما کاهش نیافت."
+                )
+                await _safe_edit_or_reply(
+                    processing_msg,
+                    message,
+                    f"{html.escape(str(answer))}\n\n{no_deduct_note}",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            increment_ai_usage(user_id)
+            star = premium_emoji('star', '🤖')
+            safe_ans = _sanitize_ai_text_for_html(answer)
+            base_len = len(t(
+                'b_ai_response_b_remaining_qu_ea19e7d7c0',
+                lang,
+                fa_parts=lambda: (f'{star}', '', f'{remaining - 1}', f'{GEMINI_DAILY_LIMIT}'),
+                en_parts=lambda: (f'{star}', '', f'{remaining - 1}', f'{GEMINI_DAILY_LIMIT}'),
+            ))
+            safe_ans = _fit_telegram_html_message(safe_ans, "", "", limit=max(500, 4000 - base_len))
+            response_text = t(
+                'b_ai_response_b_remaining_qu_ea19e7d7c0',
+                lang,
+                fa_parts=lambda: (f'{star}', f'{safe_ans}', f'{remaining - 1}', f'{GEMINI_DAILY_LIMIT}'),
+                en_parts=lambda: (f'{star}', f'{safe_ans}', f'{remaining - 1}', f'{GEMINI_DAILY_LIMIT}'),
+            )
+
+            await _safe_edit_or_reply(processing_msg, message, response_text, parse_mode=ParseMode.HTML)
+            logger.info(f"AI question from user {user_id}: {question[:50]}...")
+
+        except Exception as e:
+            logger.error(f"Error in AI response for user {user_id}: {e}")
+            await _safe_edit_or_reply(
+                processing_msg,
+                message,
+                t('error_processing_request_ple_30e1cc8c79', lang),
                 parse_mode=ParseMode.HTML,
             )
-            return
-
-        increment_ai_usage(user_id)
-        response_text = t('b_ai_response_b_remaining_qu_ea19e7d7c0', lang, fa_parts=lambda: (f"{premium_emoji('star', '🤖')}", f'{answer}', f'{remaining - 1}', f'{GEMINI_DAILY_LIMIT}'), en_parts=lambda: (f"{premium_emoji('star', '🤖')}", f'{answer}', f'{remaining - 1}', f'{GEMINI_DAILY_LIMIT}'))
-        
-        await processing_msg.edit_text(response_text, parse_mode=ParseMode.HTML)
-        logger.info(f"AI question from user {user_id}: {question[:50]}...")
-        
-    except Exception as e:
-        logger.error(f"Error in AI response for user {user_id}: {e}")
-        await processing_msg.edit_text(
-            t('error_processing_request_ple_30e1cc8c79', lang)
-        )
+    finally:
+        _AI_IN_FLIGHT_USERS.discard(user_id)
 
 
 def _build_smart_support_view(user_id: int) -> Tuple[str, InlineKeyboardMarkup]:
@@ -1884,11 +2210,15 @@ async def clear_ai_memory(callback: CallbackQuery):
     
     conversation_memory.clear(user_id)
     if coupon_applied and coupon_code:
+        user_states.setdefault(user_id, {})
         user_states[user_id]['coupon_code'] = coupon_code
         user_states[user_id]['coupon_applied'] = True
         user_states[user_id]['coupon_discount'] = coupon_discount
         logger.info(f"🏷️ [clear_ai_memory] Coupon {coupon_code} preserved")
-    await callback.message.delete()
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
     await start_ai_support_chat(callback)
 
 
@@ -1956,7 +2286,7 @@ async def process_ai_chat_message(message: Message):
         
         await message.reply(
             t('exited_ai_chat_6b3a3f3d40', lang),
-            reply_markup=get_main_keyboard(user_id == ADMIN_ID_INT, lang)
+            reply_markup=get_main_keyboard(user_id == ADMIN_ID_INT, lang, user_id)
         )
         return
     
@@ -1994,131 +2324,133 @@ async def process_ai_chat_message(message: Message):
         )
         return
 
-    daily_limit = GEMINI_DAILY_LIMIT
-    
-    can_use, remaining, limit_msg = check_ai_limit(user_id)
-    if not can_use:
-        await message.reply(limit_msg)
+    if user_id in _AI_IN_FLIGHT_USERS:
+        wait_text = (
+            "⏳ Please wait, your previous message is still being processed..."
+            if lang == "en"
+            else "⏳ لطفاً صبر کنید، پیام قبلی شما در حال پردازش است..."
+        )
+        await message.reply(wait_text)
         return
-    
-    processing_msg = await message.reply(t('processing_your_question_6418eb4599', lang))
-    
+
+    _AI_IN_FLIGHT_USERS.add(user_id)
     try:
-        message_text = message.text or ""
-        button_context = get_ai_button_context(user_id, lang, message_text)
-        answer = await asyncio.wait_for(
-            get_ai_response(
-                message_text,
-                user_id,
-                message.from_user.username,
-                button_context=button_context,
-                user_context=(
-                    build_ai_user_database_context(user_id, message_text)
-                    if should_include_ai_user_context(message_text, user_id)
-                    else ""
+        daily_limit = GEMINI_DAILY_LIMIT
+
+        can_use, remaining, limit_msg = check_ai_limit(user_id, lang=lang)
+        if not can_use:
+            await message.reply(limit_msg)
+            return
+
+        await _send_typing_safe(message)
+        processing_msg = await message.reply(t('processing_your_question_6418eb4599', lang))
+
+        try:
+            message_text = message.text or ""
+            button_context = get_ai_button_context(user_id, lang, message_text)
+            answer = await asyncio.wait_for(
+                get_ai_response(
+                    message_text,
+                    user_id,
+                    message.from_user.username,
+                    button_context=button_context,
+                    user_context=(
+                        build_ai_user_database_context(user_id, message_text)
+                        if should_include_ai_user_context(message_text, user_id)
+                        else ""
+                    ),
+                    lang=lang,
                 ),
-                lang=lang,
-            ),
-            timeout=90
-        )
-        
-        real_error_patterns = [
-            "❌",
-            "⏰",
-            "⚠️ محدودیت",
-            "⚠️ سرویس",
-            "محدودیت درخواست",
-            "Rate Limit",
-            "خطای احراز هویت",
-            "خطای شبکه",
-            "خطای غیرمنتظره",
-            "خطا در ارتباط",
-            "خطا در پردازش",
-            "زمان پاسخگویی به پایان رسید",
-            "تایم‌اوت",
-            "سرویس شلوغ است",
-        ]
-        
-        is_real_error = any(
-            answer.startswith(pattern) or pattern in answer 
-            for pattern in real_error_patterns
-        )
-        
-        is_incomplete = "پاسخ کامل نشد" in answer or "کوتاه‌تر بپرسید" in answer
-        is_incomplete = is_incomplete or "پاسخ کامل تولید نشد" in answer
-        
-        if is_real_error:
-            logger.warning(f"⚠️ The response was a genuine error; the limit was not reduced: {answer[:50]}...")
-            await processing_msg.edit_text(
-                t('your_limit_was_not_reduced_p_8447e5c2ee', lang, fa_parts=lambda: (f'{answer}',), en_parts=lambda: (f'{answer}',)),
-                parse_mode=ParseMode.HTML
+                timeout=90
             )
-            return
-        
-        if is_incomplete:
-            logger.warning("⚠️ The response is incomplete; the limit was not reduced")
-            await processing_msg.edit_text(
-                t('a_complete_response_was_not_99b312fd11', lang),
-                parse_mode=ParseMode.HTML
+
+            is_real_error, is_incomplete = _is_ai_error_response(answer)
+
+            if is_incomplete:
+                logger.warning("⚠️ The response is incomplete; the limit was not reduced")
+                await _safe_edit_or_reply(
+                    processing_msg,
+                    message,
+                    t('a_complete_response_was_not_99b312fd11', lang),
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            if is_real_error:
+                logger.warning(f"⚠️ The response was a genuine error; the limit was not reduced: {str(answer)[:50]}...")
+                safe_err = html.escape(str(answer))
+                await _safe_edit_or_reply(
+                    processing_msg,
+                    message,
+                    t('your_limit_was_not_reduced_p_8447e5c2ee', lang, fa_parts=lambda: (f'{safe_err}',), en_parts=lambda: (f'{safe_err}',)),
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            increment_ai_usage(user_id)
+            answer, reply_keyboard = build_ai_reply_keyboard(
+                answer,
+                user_id,
+                lang,
+                user_message=message.text or "",
             )
-            return
-        
-        increment_ai_usage(user_id)
-        answer, reply_keyboard = build_ai_reply_keyboard(
-            answer,
-            user_id,
-            lang,
-            user_message=message.text or "",
-        )
-        
-        lines = [line.strip() for line in answer.split('\n') if line.strip()]
-        formatted_answer = '\n'.join(lines)
-        formatted_answer = re.sub(r'<[^>]+>', '', formatted_answer)
-        formatted_answer = formatted_answer.replace('*', '').replace('`', '')
-        formatted_answer = formatted_answer.replace('**', '')
-        
-        remaining_display = max(0, remaining - 1)
 
-        if lang == "en":
-            response_text = f"""🤖 <b>AI Response:</b>
+            remaining_display = max(0, remaining - 1)
 
-{formatted_answer}
+            if lang == "en":
+                prefix = "🤖 <b>AI Response:</b>\n\n"
+                suffix = (
+                    f"\n\n━━━━━━━━━━━━━━━━━━━\n"
+                    f"📊 Remaining questions today: {remaining_display}/{daily_limit}\n"
+                    f"💡 Ask your next question...\n"
+                    f"❌ Send /cancel to exit."
+                )
+            else:
+                prefix = "🤖 <b>پاسخ هوش مصنوعی:</b>\n\n"
+                suffix = (
+                    f"\n\n━━━━━━━━━━━━━━━━━━━\n"
+                    f"📊 سوالات باقیمانده امروز: {remaining_display}/{daily_limit}\n"
+                    f"💡 سوال بعدی خود را بپرسید...\n"
+                    f"❌ برای خروج /cancel را ارسال کنید."
+                )
 
-━━━━━━━━━━━━━━━━━━━
-📊 Remaining questions today: {remaining_display}/{daily_limit}
-💡 Ask your next question...
-❌ Send /cancel to exit."""
-        else:
-            response_text = f"""🤖 <b>پاسخ هوش مصنوعی:</b>
+            formatted_answer = _fit_telegram_html_message(
+                _sanitize_ai_text_for_html(answer),
+                prefix,
+                suffix,
+                limit=4000,
+            )
+            response_text = f"{prefix}{formatted_answer}{suffix}"
 
-{formatted_answer}
+            await _safe_edit_or_reply(
+                processing_msg,
+                message,
+                response_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_keyboard,
+            )
 
-━━━━━━━━━━━━━━━━━━━
-📊 سوالات باقیمانده امروز: {remaining_display}/{daily_limit}
-💡 سوال بعدی خود را بپرسید...
-❌ برای خروج /cancel را ارسال کنید."""
-        
-        await processing_msg.edit_text(
-            response_text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=reply_keyboard,
-        )
-        
-        logger.info(f"✅ Full AI response sent to user {user_id} - length: {len(answer)} characters")
-        
-    except asyncio.TimeoutError:
-        logger.error(f"⏰ AI Chat timeout for user {user_id}")
-        await processing_msg.edit_text(
-            t('response_timeout_please_ask_49b3db124c', lang),
-            parse_mode=ParseMode.HTML
-        )
-        
-    except Exception as e:
-        logger.error(f"❌ Error in AI Chat: {e}", exc_info=True)
-        await processing_msg.edit_text(
-            t('error_please_try_again_later_a4f156c296', lang),
-            parse_mode=ParseMode.HTML
-        )
+            logger.info(f"✅ Full AI response sent to user {user_id} - length: {len(answer)} characters")
+
+        except asyncio.TimeoutError:
+            logger.error(f"⏰ AI Chat timeout for user {user_id}")
+            await _safe_edit_or_reply(
+                processing_msg,
+                message,
+                t('response_timeout_please_ask_49b3db124c', lang),
+                parse_mode=ParseMode.HTML,
+            )
+
+        except Exception as e:
+            logger.error(f"❌ Error in AI Chat: {e}", exc_info=True)
+            await _safe_edit_or_reply(
+                processing_msg,
+                message,
+                t('error_please_try_again_later_a4f156c296', lang),
+                parse_mode=ParseMode.HTML,
+            )
+    finally:
+        _AI_IN_FLIGHT_USERS.discard(user_id)
 
 
 async def auto_ai_response(message: Message):
@@ -2149,76 +2481,94 @@ async def auto_ai_response(message: Message):
         )
         return
 
-    daily_limit = GEMINI_DAILY_LIMIT
-    can_use, remaining, limit_msg = check_ai_limit(user_id)
-    
-    if not can_use:
-        await message.reply(limit_msg)
+    if user_id in _AI_IN_FLIGHT_USERS:
         return
-    
-    processing_msg = await message.reply(t('checking_your_question_ef8344325b', lang))
-    
+
+    _AI_IN_FLIGHT_USERS.add(user_id)
     try:
-        answer = await get_ai_response(
-            message.text or "",
-            user_id,
-            message.from_user.username,
-            button_context=get_ai_button_context(user_id, lang, message.text or ""),
-            user_context=(
-                build_ai_user_database_context(user_id, message.text or "")
-                if should_include_ai_user_context(message.text or "", user_id)
-                else ""
-            ),
-            lang=lang,
-        )
-        error_keywords = ["❌", "⚠️", "خطا", "متأسفانه", "Error", "متاسفانه"]
-        is_error = any(kw in answer for kw in error_keywords)
-        
-        if is_error:
-            logger.warning(f"⚠️ The automatic AI response was an error; the limit was not reduced: {answer[:50]}...")
-            await processing_msg.edit_text(
-                t('your_limit_was_not_reduced_p_8447e5c2ee', lang, fa_parts=lambda: (f'{answer}',), en_parts=lambda: (f'{answer}',)),
-                parse_mode=ParseMode.HTML
-            )
+        daily_limit = GEMINI_DAILY_LIMIT
+        can_use, remaining, limit_msg = check_ai_limit(user_id, lang=lang)
+
+        if not can_use:
+            await message.reply(limit_msg)
             return
-        
-        increment_ai_usage(user_id)
-        
-        answer, reply_keyboard = build_ai_reply_keyboard(
-            answer,
-            user_id,
-            lang,
-            user_message=message.text or "",
-            include_chat_controls=False,
-        )
 
-        answer = re.sub(r'<[^>]+>', '', answer)
-        answer = answer.replace('*', '').replace('`', '')
+        await _send_typing_safe(message)
+        processing_msg = await message.reply(t('checking_your_question_ef8344325b', lang))
 
-        remaining_display = max(0, remaining - 1)
-        if lang == "en":
-            response_text = f"""🤖 <b>Auto Response:</b>
+        try:
+            answer = await get_ai_response(
+                message.text or "",
+                user_id,
+                message.from_user.username,
+                button_context=get_ai_button_context(user_id, lang, message.text or ""),
+                user_context=(
+                    build_ai_user_database_context(user_id, message.text or "")
+                    if should_include_ai_user_context(message.text or "", user_id)
+                    else ""
+                ),
+                lang=lang,
+            )
+            is_err, is_inc = _is_ai_error_response(answer)
 
-{answer}
+            if is_err or is_inc:
+                logger.warning(f"⚠️ The automatic AI response was an error; the limit was not reduced: {str(answer)[:50]}...")
+                safe_err = html.escape(str(answer))
+                await _safe_edit_or_reply(
+                    processing_msg,
+                    message,
+                    t('your_limit_was_not_reduced_p_8447e5c2ee', lang, fa_parts=lambda: (f'{safe_err}',), en_parts=lambda: (f'{safe_err}',)),
+                    parse_mode=ParseMode.HTML,
+                )
+                return
 
-━━━━━━━━━━━━━━━━━━━━━━
-💡 For dedicated chat, use the «🤖 Chat with AI» button.
-📊 Remaining questions today: {remaining_display}/{daily_limit}"""
-        else:
-            response_text = f"""🤖 <b>پاسخ خودکار:</b>
+            increment_ai_usage(user_id)
 
-{answer}
+            answer, reply_keyboard = build_ai_reply_keyboard(
+                answer,
+                user_id,
+                lang,
+                user_message=message.text or "",
+                include_chat_controls=False,
+            )
 
-━━━━━━━━━━━━━━━━━━━━━━
-💡 برای چت اختصاصی، از دکمه «🤖 چت با AI» استفاده کنید.
-📊 سوالات باقیمانده امروز: {remaining_display}/{daily_limit}"""
-        
-        await processing_msg.edit_text(
-            response_text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=reply_keyboard,
-        )
-        
-    except Exception as e:
-        logger.error(f"Error in auto AI: {e}")
-        await processing_msg.delete()
+            remaining_display = max(0, remaining - 1)
+            if lang == "en":
+                prefix = "🤖 <b>Auto Response:</b>\n\n"
+                suffix = (
+                    f"\n\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"💡 For dedicated chat, use the «🤖 Chat with AI» button.\n"
+                    f"📊 Remaining questions today: {remaining_display}/{daily_limit}"
+                )
+            else:
+                prefix = "🤖 <b>پاسخ خودکار:</b>\n\n"
+                suffix = (
+                    f"\n\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"💡 برای چت اختصاصی، از دکمه «🤖 چت با AI» استفاده کنید.\n"
+                    f"📊 سوالات باقیمانده امروز: {remaining_display}/{daily_limit}"
+                )
+
+            formatted_answer = _fit_telegram_html_message(
+                _sanitize_ai_text_for_html(answer),
+                prefix,
+                suffix,
+                limit=4000,
+            )
+            response_text = f"{prefix}{formatted_answer}{suffix}"
+
+            await _safe_edit_or_reply(
+                processing_msg,
+                message,
+                response_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_keyboard,
+            )
+
+        except Exception as e:
+            logger.error(f"Error in auto AI: {e}")
+            try:
+                await processing_msg.delete()
+            except Exception:
+                pass
+    finally:
+        _AI_IN_FLIGHT_USERS.discard(user_id)
