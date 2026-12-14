@@ -1024,29 +1024,73 @@ class AlertSystem:
     # ═══════════════════════════════════════════
 
     def _build_alert_keyboard(self, order_id: int, lang: str, is_test: bool) -> InlineKeyboardMarkup:
-        return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
-                text=(
-                    t('buy_service_21bce537d0', lang)
-                ) if is_test else (
-                    t('renew_this_service_36501ac148', lang)
-                ),
-                callback_data="buy_service" if is_test else f"extend_service_{order_id}",
+        rows = []
+        if is_test:
+            rows.append([InlineKeyboardButton(
+                text=t('buy_service_21bce537d0', lang),
+                callback_data="buy_service",
                 style="success",
-            )],
-            [
-                InlineKeyboardButton(
-                    text=t('view_config_ad93d47d82', lang),
-                    callback_data=f"view_config_{order_id}",
+            )])
+        else:
+            quick_btn = None
+            quick_renew_enabled = True
+            try:
+                from services.conversion_engine import get_conversion_settings
+                quick_renew_enabled = bool(get_conversion_settings().get("quick_renew_button", True))
+            except Exception:
+                quick_renew_enabled = True
+            if quick_renew_enabled:
+                try:
+                    all_orders = self.get_orders() or {}
+                    ord_obj = all_orders.get(str(order_id))
+                    uid = ord_obj.get('user_id') if isinstance(ord_obj, dict) else None
+                    if uid:
+                        from routers.shop import get_user_last_purchased_package, format_package_volume
+                        last_pkg = get_user_last_purchased_package(uid, target_order_id=order_id)
+                        if last_pkg:
+                            l_cat, l_pkg = last_pkg
+                            vol_disp = format_package_volume(l_pkg.get('volume', 0), lang)
+                            days_val = l_pkg.get('days', 30)
+                            q_txt = (
+                                f"⚡ تمدید فوری همان بسته ({vol_disp} / {days_val} روز)"
+                                if lang == "fa"
+                                else f"⚡ Quick Renew Same ({vol_disp} / {days_val}d)"
+                            )
+                            quick_btn = InlineKeyboardButton(
+                                text=q_txt,
+                                callback_data=f"quick_extend_same_{order_id}_{l_cat.get('id')}_{l_pkg.get('id')}",
+                                style="success",
+                            )
+                except Exception as e:
+                    logger.debug(f"Quick extend alert button skipped: {e}")
+
+            if quick_btn is not None:
+                rows.append([quick_btn])
+                rows.append([InlineKeyboardButton(
+                    text="🔄 تمدید با بسته دیگر" if lang == "fa" else "🔄 Renew with Another Plan",
+                    callback_data=f"extend_service_{order_id}",
                     style="primary",
-                ),
-                InlineKeyboardButton(
-                    text=t('main_menu_0cdd07a7cc', lang),
-                    callback_data="back_to_main",
-                    style="danger",
-                ),
-            ],
+                )])
+            else:
+                rows.append([InlineKeyboardButton(
+                    text=t('renew_this_service_36501ac148', lang),
+                    callback_data=f"extend_service_{order_id}",
+                    style="success",
+                )])
+
+        rows.append([
+            InlineKeyboardButton(
+                text=t('view_config_ad93d47d82', lang),
+                callback_data=f"view_config_{order_id}",
+                style="primary",
+            ),
+            InlineKeyboardButton(
+                text=t('main_menu_0cdd07a7cc', lang),
+                callback_data="back_to_main",
+                style="danger",
+            ),
         ])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
     
     async def _notify_volume(
         self, 
@@ -1098,6 +1142,12 @@ class AlertSystem:
                 user_id, text, parse_mode="HTML", reply_markup=keyboard
             )
             logger.info(f"Volume alert {threshold_label} sent for order #{order_id}")
+            if exhausted:
+                try:
+                    from services.conversion_engine import record_service_expiry_event
+                    record_service_expiry_event(int(order_id), is_test=bool(is_test))
+                except Exception as _ce:
+                    logger.debug(f"record_service_expiry_event skipped: {_ce}")
             return True
         except Exception as e:
             logger.error(f"Error sending volume alert to user {user_id}: {e}")
@@ -1159,6 +1209,12 @@ class AlertSystem:
                 user_id, text, parse_mode="HTML", reply_markup=keyboard
             )
             logger.info(f"Expiry alert {notify_label} sent for order #{order_id}")
+            if expired:
+                try:
+                    from services.conversion_engine import record_service_expiry_event
+                    record_service_expiry_event(int(order_id), is_test=bool(is_test))
+                except Exception as _ce:
+                    logger.debug(f"record_service_expiry_event skipped: {_ce}")
             return True
         except Exception as e:
             logger.error(f"Error sending expiry alert to user {user_id}: {e}")

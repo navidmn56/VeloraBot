@@ -859,10 +859,12 @@ def resolve_category_package_discount(
     """
     Resolve effective discount and banner source for a user purchasing from `category`.
 
-    Precedence:
-    1. Valid active `admin_special` coupon overrides category discounts completely.
-    2. Otherwise, category `discount_percent > 0` applies and blocks regular coupons.
-    3. Otherwise, valid active regular coupon applies (using per-category override or base %).
+    Precedence (no discount stacking):
+    1. Valid active `admin_special` coupon overrides category & auto offers completely.
+    2. Otherwise, pick the single highest valid discount among:
+       - Category `discount_percent`
+       - Active regular coupon (per-category override or base %)
+       - Active personal / first-purchase / referral-invitee auto offer
     """
     state = user_state if isinstance(user_state, dict) else user_states.get(user_id, {})
     cat_id = category.get('id') if isinstance(category, dict) else None
@@ -917,6 +919,46 @@ def resolve_category_package_discount(
             'coupon_effective_discount': coupon_effective_discount,
             'category_discount': cat_discount,
             'is_admin_coupon': True,
+        }
+
+    auto_offer = None
+    try:
+        from services.conversion_engine import get_active_auto_offer_for_user
+        auto_offer = get_active_auto_offer_for_user(user_id)
+    except Exception:
+        auto_offer = None
+
+    auto_pct = int(auto_offer.get('discount_percent') or 0) if isinstance(auto_offer, dict) else 0
+    coupon_pct = coupon_effective_discount if coupon_valid else 0
+    best_existing_pct = max(cat_discount, coupon_pct)
+
+    if auto_pct > best_existing_pct:
+        return {
+            'discount_percent': auto_pct,
+            'discount_source': auto_offer.get('source', 'personal_offer'),
+            'banner_mode': 'auto_offer',
+            'auto_offer': auto_offer,
+            'auto_offer_reason': auto_offer.get('reason'),
+            'auto_offer_expires_at': auto_offer.get('expires_at'),
+            'coupon_valid': coupon_valid,
+            'coupon_code': coupon_code if coupon_valid else None,
+            'coupon_type': coupon_type if coupon_valid else None,
+            'coupon_effective_discount': coupon_effective_discount,
+            'category_discount': cat_discount,
+            'is_admin_coupon': False,
+        }
+
+    if coupon_valid and coupon_effective_discount > cat_discount:
+        return {
+            'discount_percent': coupon_effective_discount,
+            'discount_source': 'coupon',
+            'banner_mode': 'coupon',
+            'coupon_valid': True,
+            'coupon_code': coupon_code,
+            'coupon_type': coupon_type or 'normal',
+            'coupon_effective_discount': coupon_effective_discount,
+            'category_discount': cat_discount,
+            'is_admin_coupon': False,
         }
 
     if cat_discount > 0:

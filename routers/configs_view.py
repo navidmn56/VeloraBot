@@ -585,8 +585,28 @@ def get_config_view_keyboard(
 
     buttons = []
 
-    # ─── ردیف 1: تمدید همین سرویس ───
-    if not is_test:
+    # ─── ردیف 1: تمدید همین سرویس (یا تبدیل سرویس تست به خرید اصلی) ───
+    if is_test:
+        show_trial_cta = True
+        try:
+            from services.conversion_engine import get_conversion_settings
+            show_trial_cta = bool(get_conversion_settings().get("trial_config_upgrade_cta", True))
+        except Exception:
+            show_trial_cta = True
+        if show_trial_cta:
+            buttons.append([
+                InlineKeyboardButton(
+                    text="🚀 راضی بودی؟ خرید اشتراک اصلی" if lang == "fa" else "🚀 Loved It? Buy Full Plan",
+                    callback_data="buy_service",
+                    style="success",
+                ),
+                InlineKeyboardButton(
+                    text="✨ انتخاب هوشمند" if lang == "fa" else "✨ Smart Choice",
+                    callback_data="ai_purchase_advisor_start",
+                    style="primary",
+                ),
+            ])
+    else:
         buttons.append([InlineKeyboardButton(
             text=t('extend_this_service_473b3cd53a', lang),
             callback_data=f"extend_service_{order_id}",

@@ -413,6 +413,8 @@ from routers import (
     detect_safe_parse_mode,
     admin_broadcast_start,
     broadcast_type_selected,
+    admin_growth_router,
+    admin_growth_hub,
     advanced_search_users,
     format_search_results_text,
     get_search_results_keyboard,
@@ -563,6 +565,7 @@ dp.include_router(broadcast_router)
 dp.include_router(search_router)
 dp.include_router(admin_test_router)
 dp.include_router(admin_shop_router)
+dp.include_router(admin_growth_router)
 dp.include_router(admin_packages_router)
 dp.include_router(admin_tools_router)
 dp.include_router(ai_purchase_advisor_router)
@@ -1250,15 +1253,129 @@ async def errors_handler(event: types.ErrorEvent):
     return True
 
 def is_supported_deep_link(payload: Optional[str]) -> bool:
-    """تشخیص پارامترهای دیپ‌لینک پشتیبانی و تمدید اختصاصی کانفیگ."""
+    """تشخیص پارامترهای دیپ‌لینک پشتیبانی، تمدید و کمپین‌های خرید/تست/کوپن."""
     if not payload or not isinstance(payload, str):
         return False
     cleaned = payload.strip()
-    return (
-        cleaned == "support"
-        or cleaned.startswith("support_")
-        or cleaned.startswith("renew_")
-    )
+    if cleaned == "support" or cleaned.startswith(("support_", "renew_")):
+        return True
+    try:
+        from services.conversion_engine import get_conversion_settings
+        if not get_conversion_settings().get("campaign_deeplinks_enabled", True):
+            return False
+    except Exception:
+        pass
+    if cleaned in ("trial", "buy"):
+        return True
+    if re.fullmatch(r"cat_\d+", cleaned):
+        return True
+    if re.fullmatch(r"pkg_\d+_\d+", cleaned):
+        return True
+    if re.fullmatch(r"coupon_[A-Za-z0-9_-]{1,64}", cleaned):
+        return True
+    return False
+
+
+def get_real_social_proof_line(lang: str = "fa") -> str:
+    """بازگرداندن خط امتیاز واقعی کاربران (بر اساس حداقل تعداد نظر تنظیم‌شده در مرکز رشد)."""
+    min_reviews = 5
+    try:
+        from services.conversion_engine import get_conversion_settings
+        min_reviews = max(1, int(get_conversion_settings().get("social_proof_min_reviews") or 5))
+    except Exception:
+        min_reviews = 5
+    ratings = []
+    for fb in feedbacks.values():
+        if isinstance(fb, dict):
+            try:
+                r = float(fb.get("rating", 0))
+            except (TypeError, ValueError):
+                r = 0
+            if 1.0 <= r <= 5.0:
+                ratings.append(r)
+    if len(ratings) >= min_reviews:
+        avg = sum(ratings) / len(ratings)
+        if avg >= 4.0:
+            if lang == "fa":
+                return f"⭐ رضایت کاربران: <b>{avg:.1f} از ۵</b> (بر اساس {len(ratings)} نظر واقعی)"
+            return f"⭐ User Rating: <b>{avg:.1f}/5</b> ({len(ratings)} verified reviews)"
+    return ""
+
+
+def build_welcome_trust_block(user_id: int, lang: str = "fa") -> str:
+    """ساخت بلوک خوش‌آمدگویی اعتمادساز برای /start بدون تغییر ساختار پیام پایه."""
+    lines = []
+    try:
+        from services.conversion_engine import (
+            _user_has_paid_purchase,
+            format_auto_offer_banner,
+            get_active_auto_offer_for_user,
+            get_conversion_settings,
+        )
+        conv_settings = get_conversion_settings()
+        is_first_buyer = not _user_has_paid_purchase(user_id)
+
+        if conv_settings.get("onboarding_social_proof", True) and is_first_buyer:
+            if lang == "fa":
+                lines.append("⚡ تحویل آنی و خودکار بلافاصله پس از پرداخت")
+                if TEST_SERVICE_STATUS.get("enabled", False):
+                    lines.append("🎁 امکان دریافت سرویس تست رایگان پیش از خرید")
+                lines.append("📱 راهنمای اتصال کامل برای اندروید، آیفون و ویندوز")
+            else:
+                lines.append("⚡ Instant automatic delivery right after payment")
+                if TEST_SERVICE_STATUS.get("enabled", False):
+                    lines.append("🎁 Free trial available before you buy")
+                lines.append("📱 Step-by-step setup guides for Android, iOS & Windows")
+
+            sp = get_real_social_proof_line(lang)
+            if sp:
+                lines.append(sp)
+
+        offer = get_active_auto_offer_for_user(user_id)
+        banner = format_auto_offer_banner(offer, lang=lang)
+        if banner:
+            lines.append(banner)
+
+        user_obj = get_user(user_id)
+        if is_first_buyer and user_obj.get("referral_welcome_bonus_given") and int(user_obj.get("balance") or 0) > 0:
+            bal = int(user_obj.get("balance") or 0)
+            if lang == "fa":
+                lines.append(f"💰 هدیه دعوت به کیف پول شما واریز شد: <b>{bal:,} تومان</b>")
+            else:
+                lines.append(f"💰 Invite wallet bonus credited: <b>{bal:,} Toman</b>")
+    except Exception as e:
+        logger.debug(f"build_welcome_trust_block skipped: {e}")
+
+    if not lines:
+        return ""
+    return "\n\n" + "\n".join(lines)
+
+
+def _apply_two_sided_referral_to_new_user(new_user_id: int) -> None:
+    """اعمال هدیه/تخفیف خوش‌آمدگویی برای کاربر جدید دعوت‌شده (پس از ایجاد رکورد در users)."""
+    uid = str(new_user_id)
+    if uid not in users:
+        return
+    try:
+        from services.conversion_engine import (
+            get_conversion_settings,
+            grant_personal_flash_offer,
+        )
+        cfg = get_conversion_settings().get("two_sided_referral", {}) or {}
+        if not cfg.get("enabled"):
+            return
+        pct = int(cfg.get("invitee_discount_percent") or 0)
+        hrs = max(1, int(cfg.get("valid_hours") or 48))
+        bonus_toman = int(cfg.get("invitee_bonus_toman") or 0)
+
+        if pct > 0:
+            grant_personal_flash_offer(new_user_id, pct, hrs, reason="referral_invitee")
+        if bonus_toman > 0 and not users[uid].get("referral_welcome_bonus_given"):
+            add_balance(new_user_id, bonus_toman)
+            users[uid]["referral_welcome_bonus_given"] = True
+            schedule_file_save("users", delay=1.0)
+    except Exception as e:
+        logger.warning(f"Two-sided referral invitee reward warning for {new_user_id}: {e}")
 
 
 async def handle_start_deep_link(
@@ -1269,6 +1386,8 @@ async def handle_start_deep_link(
 ) -> bool:
     """اجرای مسیر دیپ‌لینک /start پس از عبور از بررسی‌های امنیتی و عضویت اجباری."""
     cleaned = (payload or "").strip()
+    lang = get_user(user_id).get("lang", "fa")
+
     if cleaned == "support" or cleaned.startswith("support_"):
         await send_smart_support_menu(message, user_id)
         return True
@@ -1280,6 +1399,163 @@ async def handle_start_deep_link(
             from_user=from_user or getattr(message, "from_user", None),
         )
         return True
+
+    try:
+        from services.conversion_engine import get_conversion_settings
+        if not get_conversion_settings().get("campaign_deeplinks_enabled", True):
+            return False
+    except Exception:
+        pass
+
+    if cleaned == "trial":
+        test_emoji, test_name = get_test_service_display(lang)
+        uid = str(user_id)
+        used_cnt = int((USER_TEST_USAGE.get(uid) or {}).get("count") or 0)
+        max_tests = int(get_user_test_settings(user_id).get("max_tests", TEST_SERVICE_STATUS.get("max_tests", 1)))
+        if not TEST_SERVICE_STATUS.get("enabled", False):
+            txt = (
+                "ℹ️ سرویس تست رایگان در حال حاضر غیرفعال است؛ می‌توانید بسته‌های آماده را ببینید:"
+                if lang == "fa"
+                else "ℹ️ Free trial is currently disabled. Browse our active plans below:"
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=t('buy_service_21bce537d0', lang), callback_data="buy_service", style="success")],
+                [InlineKeyboardButton(text=t('main_menu_0cdd07a7cc', lang), callback_data="back_to_main", style="primary")],
+            ])
+        elif used_cnt >= max_tests:
+            txt = (
+                "ℹ️ شما قبلاً از سهمیه تست رایگان خود استفاده کرده‌اید؛ برای خرید سرویس کامل اقدام کنید:"
+                if lang == "fa"
+                else "ℹ️ You have already used your free trial quota. Choose a full plan below:"
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=t('buy_service_21bce537d0', lang), callback_data="buy_service", style="success")],
+                [InlineKeyboardButton(text=t('main_menu_0cdd07a7cc', lang), callback_data="back_to_main", style="primary")],
+            ])
+        else:
+            txt = (
+                f"{test_emoji} <b>دریافت فوری {html.escape(test_name)}</b>\n\n"
+                "برای فعال‌سازی سریع سرویس تست روی دکمه زیر بزنید 👇"
+                if lang == "fa"
+                else f"{test_emoji} <b>Claim Your {html.escape(test_name)}</b>\n\n"
+                "Tap below to activate your free trial immediately 👇"
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=f"{test_emoji} {test_name}", callback_data="get_test_service", style="success")],
+                [InlineKeyboardButton(text=t('buy_service_21bce537d0', lang), callback_data="buy_service", style="primary")],
+            ])
+        await message.answer(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return True
+
+    if cleaned.startswith("coupon_"):
+        is_admin = (user_id == ADMIN_ID_INT)
+        raw_code = cleaned[7:]
+        norm_code, err = validate_coupon_input(raw_code)
+        if err or not norm_code or is_coupon_rate_limited(user_id):
+            await message.answer(
+                "❌ کد تخفیف نامعتبر است یا در دسترس نیست." if lang == "fa" else "❌ Invalid or unavailable coupon code.",
+                reply_markup=get_main_keyboard(is_admin, lang, user_id),
+            )
+            return True
+        if norm_code not in COUPONS:
+            record_failed_coupon_attempt(user_id)
+            await message.answer(
+                "❌ کد تخفیف یافت نشد." if lang == "fa" else "❌ Coupon code not found.",
+                reply_markup=get_main_keyboard(is_admin, lang, user_id),
+            )
+            return True
+        coupon = COUPONS[norm_code]
+        if coupon.get("coupon_type") == "admin_special" and coupon.get("locked_user_id") is None:
+            coupon["locked_user_id"] = user_id
+            save_coupons(COUPONS)
+        is_valid, reason = is_coupon_valid_for_user(norm_code, user_id)
+        if not is_valid:
+            await message.answer(
+                f"⚠️ امکان اعمال این کوپن نیست: {html.escape(str(reason))}" if lang == "fa" else f"⚠️ Coupon cannot be applied: {html.escape(str(reason))}",
+                reply_markup=get_main_keyboard(is_admin, lang, user_id),
+                parse_mode=ParseMode.HTML,
+            )
+            return True
+        discount = coupon.get("discount", 0)
+        st = user_states.setdefault(user_id, {})
+        st["coupon_code"] = norm_code
+        st["coupon_discount"] = discount
+        st["coupon_applied"] = True
+        save_coupon_to_user_db(user_id)
+        txt = (
+            f"🏷️ <b>کد تخفیف <code>{html.escape(norm_code)}</code> ({discount}٪) فعال شد!</b>\n\nهمین الان می‌تونی بسته‌ت رو با تخفیف بخری 👇"
+            if lang == "fa"
+            else f"🏷️ <b>Coupon <code>{html.escape(norm_code)}</code> ({discount}% OFF) Activated!</b>\n\nPick your plan below with the discount applied 👇"
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🛒 خرید سرویس با تخفیف" if lang == "fa" else "🛒 Shop with Discount", callback_data="buy_service", style="success")],
+            [InlineKeyboardButton(text=t('main_menu_0cdd07a7cc', lang), callback_data="back_to_main", style="primary")],
+        ])
+        await message.answer(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return True
+
+    if cleaned == "buy" or cleaned.startswith(("cat_", "pkg_")):
+        can_purchase, msg = can_user_purchase(user_id)
+        if not can_purchase:
+            await message.answer(msg if lang == "fa" else t('i18n_pending_admin_approval', lang), reply_markup=get_back_only_keyboard(lang))
+            return True
+        if not is_shop_open():
+            await message.answer(
+                f"🛒 <b>{t('shop_is_temporarily_closed_c2da3aaaf1', lang)}</b>\n\n{get_shop_status_message(lang)}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=get_back_only_keyboard(lang),
+            )
+            return True
+
+        from types import SimpleNamespace
+        from routers.orders import _MessageCallbackAdapter
+        loading_msg = await message.answer("⏳ ...")
+        eff_user = from_user or getattr(message, "from_user", None) or SimpleNamespace(id=user_id)
+
+        if cleaned == "buy":
+            adapter = _MessageCallbackAdapter(message=loading_msg, from_user=eff_user, data="show_ready_categories")
+            await show_ready_categories(adapter)
+            return True
+
+        if cleaned.startswith("cat_"):
+            try:
+                cat_id = int(cleaned.split("_")[1])
+            except (ValueError, IndexError):
+                cat_id = None
+            cat_exists = cat_id is not None and any(
+                c.get("id") == cat_id and c.get("is_active", True)
+                for c in READY_PACKAGES.get("categories", [])
+            )
+            if cat_exists:
+                adapter = _MessageCallbackAdapter(message=loading_msg, from_user=eff_user, data=f"show_category_packages_{cat_id}")
+                await show_category_packages(adapter)
+            else:
+                adapter = _MessageCallbackAdapter(message=loading_msg, from_user=eff_user, data="show_ready_categories")
+                await show_ready_categories(adapter)
+            return True
+
+        if cleaned.startswith("pkg_"):
+            try:
+                parts = cleaned.split("_")
+                cat_id, pkg_id = int(parts[1]), int(parts[2])
+            except (ValueError, IndexError):
+                cat_id, pkg_id = None, None
+            pkg_exists = (
+                cat_id is not None and pkg_id is not None
+                and any(
+                    c.get("id") == cat_id and c.get("is_active", True)
+                    and any(p.get("id") == pkg_id and p.get("is_active", True) for p in c.get("packages", []))
+                    for c in READY_PACKAGES.get("categories", [])
+                )
+            )
+            if pkg_exists:
+                adapter = _MessageCallbackAdapter(message=loading_msg, from_user=eff_user, data=f"buy_package_{cat_id}_{pkg_id}")
+                await buy_specific_package(adapter)
+            else:
+                adapter = _MessageCallbackAdapter(message=loading_msg, from_user=eff_user, data="show_ready_categories")
+                await show_ready_categories(adapter)
+            return True
+
     return False
 
 
@@ -1402,6 +1678,9 @@ async def cmd_start(message: Message):
             }
             logger.info(f"👤 New user created: {user_name} (ID: {user_id}) - status: pending (awaiting approval)")
         
+        if referred_by is not None:
+            _apply_two_sided_referral_to_new_user(user_id)
+
         schedule_file_save('users', delay=1.0)
         
     else:
@@ -1523,9 +1802,9 @@ async def cmd_start(message: Message):
                 from_user=message.from_user,
             )
             return
-        text = format_start_greeting(user_name_escaped, lang, premium_emoji('rocket', '🚀'))
+        text = format_start_greeting(user_name_escaped, lang, premium_emoji('rocket', '🚀')) + build_welcome_trust_block(user_id, lang)
         
-        await message.answer(text, reply_markup=get_main_keyboard(False, lang, user_id))
+        await message.answer(text, reply_markup=get_main_keyboard(False, lang, user_id), parse_mode=ParseMode.HTML)
         return
     if users[uid].get('approved_by_admin', False) or users[uid].get('has_purchased', False):
         coupon_data = load_coupon_from_user_db(user_id)
@@ -1564,9 +1843,9 @@ async def cmd_start(message: Message):
                 from_user=message.from_user,
             )
             return
-        text = format_start_greeting(user_name_escaped, lang, premium_emoji('rocket', '🚀'))
+        text = format_start_greeting(user_name_escaped, lang, premium_emoji('rocket', '🚀')) + build_welcome_trust_block(user_id, lang)
         
-        await message.answer(text, reply_markup=get_main_keyboard(False, lang, user_id))
+        await message.answer(text, reply_markup=get_main_keyboard(False, lang, user_id), parse_mode=ParseMode.HTML)
         return
     
     # ============ مسیر 3: کاربر در انتظار تایید ============
@@ -3184,7 +3463,7 @@ async def check_referral_bonus(user_id: int):
         
         
 def _build_optional_channel_button(lang: str, user_id: int = None) -> Optional[InlineKeyboardButton]:
-    """ساخت دکمه عضویت اختیاری در کانال با تغییر هوشمند متن بر اساس وضعیت عضویت و عضویت اجباری."""
+    """ساخت دکمه عضویت اختیاری در کانال با تغییر هوشمند متن بر اساس وضعیت عضویت، عضویت اجباری و پاداش."""
     fj_settings = configs_pool.get('force_join_settings', {}) or {}
     opt_ch = fj_settings.get('optional_channel', {}) or {}
     if not (opt_ch.get('enabled') and opt_ch.get('url')):
@@ -3196,15 +3475,54 @@ def _build_optional_channel_button(lang: str, user_id: int = None) -> Optional[I
         lang,
         joined_or_forced=bool(force_join_active or is_joined),
     )
+    try:
+        from services.conversion_engine import get_conversion_settings
+        reward_cfg = get_conversion_settings().get('optional_channel_reward', {}) or {}
+        reward_granted = bool(get_user(user_id).get('optional_channel_reward_granted', False)) if user_id else False
+        if reward_cfg.get('enabled') and not reward_granted:
+            if reward_cfg.get('reward_type') == 'discount':
+                pct = int(reward_cfg.get('discount_percent') or 10)
+                btn_text = f"🎁 {btn_text} (+{pct}%)"
+            else:
+                amt = int(reward_cfg.get('amount_toman') or 10000)
+                btn_text = (
+                    f"🎁 {btn_text} (+{amt:,} ت هدیه)"
+                    if lang == "fa"
+                    else f"🎁 {btn_text} (+{amt:,} T Gift)"
+                )
+    except Exception:
+        pass
     opt_style = opt_ch.get('style') if opt_ch.get('style') in (None, 'primary', 'success', 'danger') else None
     return InlineKeyboardButton(text=btn_text, url=str(opt_ch['url']), style=opt_style)
 
 
+def _build_optional_channel_row(lang: str, user_id: int = None) -> List[InlineKeyboardButton]:
+    opt_btn = _build_optional_channel_button(lang, user_id)
+    if opt_btn is None:
+        return []
+    row = [opt_btn]
+    try:
+        if user_id:
+            from services.conversion_engine import get_conversion_settings
+            reward_cfg = get_conversion_settings().get('optional_channel_reward', {}) or {}
+            reward_granted = bool(get_user(user_id).get('optional_channel_reward_granted', False))
+            if reward_cfg.get('enabled') and not reward_granted:
+                row.append(InlineKeyboardButton(
+                    text="✅ دریافت هدیه عضویت" if lang == "fa" else "✅ Claim Gift",
+                    callback_data="claim_optional_channel_reward",
+                    style="success",
+                ))
+    except Exception:
+        pass
+    return row
+
+
 def get_main_keyboard(is_admin: bool = False, lang: str = "fa", user_id: int = None) -> InlineKeyboardMarkup:
-    """کیبورد اصلی با پشتیبانی از وضعیت تایید کاربر و سقف تست"""
+    """کیبورد اصلی با پشتیبانی از وضعیت تایید کاربر، سقف تست و اولویت‌بندی کاربر جدید"""
     show_approval_warning = False
     is_approved = True
-    
+    is_first_time_buyer = False
+
     if user_id and not is_admin:
         user = get_user(user_id)
         if user.get('registration_status') in ['cancelled', 'rejected']:
@@ -3215,148 +3533,116 @@ def get_main_keyboard(is_admin: bool = False, lang: str = "fa", user_id: int = N
             is_approved = can_purchase
             if not is_approved:
                 show_approval_warning = True
-    
+        if is_approved:
+            try:
+                from services.conversion_engine import _user_has_paid_purchase
+                is_first_time_buyer = not _user_has_paid_purchase(user_id)
+            except Exception:
+                is_first_time_buyer = int(user.get('total_purchases') or 0) == 0
+
     # ═══════════════════════════════════════════
     # ✅ بررسی سقف تست کاربر
     # ═══════════════════════════════════════════
     can_take_test = True
-    
     if user_id and not is_admin:
         try:
             uid = str(user_id)
             user_test_data = USER_TEST_USAGE.get(uid, {})
             test_count = user_test_data.get('count', 0)
-            
             user_settings = get_user_test_settings(user_id)
             max_tests = user_settings.get('max_tests', TEST_SERVICE_STATUS.get('max_tests', 1))
-            
             can_take_test = test_count < max_tests
         except Exception as e:
             logger.warning(f"Error checking test limit for user {user_id}: {e}")
             can_take_test = True
-    
-    if lang == "fa":
-        buttons = []
-        
-        # ─── ردیف هشدار تایید ادمین (اگه لازم بود) ───
-        if show_approval_warning:
-            buttons.append([
-                InlineKeyboardButton(
-                    text=t('pending_admin_approval_0b9778ef12', lang),
-                    callback_data="noop",
-                    style="danger"
-                )
-            ])
-        
-        # ─── ردیف ۱: خرید سرویس (تنها) ───
+
+    buttons = []
+
+    if show_approval_warning:
         buttons.append([
             InlineKeyboardButton(
-                text=t('buy_service_21bce537d0', lang),
-                callback_data="buy_service" if is_approved else "noop",
-                style="success" if is_approved else "danger"
+                text=t('pending_admin_approval_0b9778ef12', lang),
+                callback_data="noop",
+                style="danger"
             )
         ])
-        
-        # ─── ردیف ۲: حساب کاربری | کانفیگ‌های من ───
-        buttons.append([
-            InlineKeyboardButton(text=t('my_configs_c510960766', lang), callback_data="my_configs", style="primary"),
-            InlineKeyboardButton(text=t('my_account_ded04b7927', lang), callback_data="my_account" if is_approved else "noop", style="primary")
-            
-        ])
-        
-        # ─── ردیف ۳: اعمال کوپن | افزایش موجودی ───
-        buttons.append([
-            InlineKeyboardButton(text=t('apply_coupon_4e5f8d4d2b', lang), callback_data="apply_coupon", style="primary"),
-            InlineKeyboardButton(text=t('increase_balance_81c62efc81', lang), callback_data="increase_balance" if is_approved else "noop", style="primary")
-        ])
-        
-        # ─── ردیف ۴: دعوت از دوستان | پشتیبانی هوشمند ───
-        row_4 = [
-            InlineKeyboardButton(text=t('invite_friends_f6c5d030ec', lang), callback_data="invite_friends", style="primary"),
-            InlineKeyboardButton(text=t('smart_support_d861be9ab3', lang), callback_data="ai_chat", style="primary"),
-        ]
-        buttons.append(row_4)
-        
-        test_emoji, test_name = get_test_service_display(lang)
-        # ─── ردیف ۵: سرویس تست / خوش‌آمد (فقط اگه تست باقی مونده) ───
-        if TEST_SERVICE_STATUS.get('enabled', False) and can_take_test:
-            buttons.append([
-                InlineKeyboardButton(text=f"{test_emoji} {test_name}", callback_data="get_test_service", style="primary")
-            ])
 
-        opt_btn = _build_optional_channel_button(lang, user_id)
-        if opt_btn is not None:
-            buttons.append([opt_btn])
+    # ─── ردیف ۱: خرید سرویس ───
+    buttons.append([
+        InlineKeyboardButton(
+            text=t('buy_service_21bce537d0', lang),
+            callback_data="buy_service" if is_approved else "noop",
+            style="success" if is_approved else "danger"
+        )
+    ])
 
-        # ─── ردیف ۶: تغییر زبان ───
-        buttons.append([
-            InlineKeyboardButton(text=t('change_language_d5c2ea5f9d', lang), callback_data="change_language")
-        ])
-    
-    else:
-        buttons = []
-        
-        # ─── ردیف هشدار تایید ادمین (اگه لازم بود) ───
-        if show_approval_warning:
-            buttons.append([
-                InlineKeyboardButton(
-                    text=t('pending_admin_approval_0b9778ef12', lang),
-                    callback_data="noop",
-                    style="danger"
-                )
-            ])
-        
-        # ─── ردیف ۱: خرید سرویس (تنها) ───
-        buttons.append([
-            InlineKeyboardButton(
-                text=t('buy_service_21bce537d0', lang),
-                callback_data="buy_service" if is_approved else "noop",
-                style="success" if is_approved else "danger"
-            )
-        ])
-        
-        # ─── ردیف ۲: حساب کاربری | کانفیگ‌های من ───
-        buttons.append([
-            InlineKeyboardButton(text=t('my_configs_c510960766', lang), callback_data="my_configs", style="primary"),
-            InlineKeyboardButton(text=t('my_account_ded04b7927', lang), callback_data="my_account" if is_approved else "noop", style="primary")
-            
-        ])
-        
-        # ─── ردیف ۳: اعمال کوپن | افزایش موجودی ───
-        buttons.append([
-            InlineKeyboardButton(text=t('apply_coupon_4e5f8d4d2b', lang), callback_data="apply_coupon", style="primary"),
-            InlineKeyboardButton(text=t('increase_balance_81c62efc81', lang), callback_data="increase_balance" if is_approved else "noop", style="primary")
-        ])
-        
-        # ─── ردیف ۴: دعوت از دوستان | پشتیبانی هوشمند ───
-        row_4 = [
-            InlineKeyboardButton(text=t('invite_friends_f6c5d030ec', lang), callback_data="invite_friends", style="primary"),
-            InlineKeyboardButton(text=t('smart_support_d861be9ab3', lang), callback_data="ai_chat", style="primary"),
-        ]
-        buttons.append(row_4)
-        
-        test_emoji, test_name = get_test_service_display(lang)
-        # ─── ردیف ۵: سرویس تست / خوش‌آمد (فقط اگه تست باقی مونده) ───
-        if TEST_SERVICE_STATUS.get('enabled', False) and can_take_test:
-            buttons.append([
-                InlineKeyboardButton(text=f"{test_emoji} {test_name}", callback_data="get_test_service", style="primary")
-            ])
+    test_emoji, test_name = get_test_service_display(lang)
+    show_test_btn = bool(TEST_SERVICE_STATUS.get('enabled', False) and can_take_test)
 
-        opt_btn = _build_optional_channel_button(lang, user_id)
-        if opt_btn is not None:
-            buttons.append([opt_btn])
+    # ─── مسیر سریع کاربر جدید (Onboarding): تست رایگان + انتخاب هوشمند در ردیف ۲ ───
+    first_buyer_priority = True
+    try:
+        from services.conversion_engine import get_conversion_settings
+        first_buyer_priority = bool(get_conversion_settings().get("first_buyer_menu_priority", True))
+    except Exception:
+        first_buyer_priority = True
 
-        # ─── ردیف ۶: تغییر زبان ───
+    placed_test_early = False
+    if is_first_time_buyer and first_buyer_priority:
+        onboarding_row = []
+        if show_test_btn:
+            onboarding_row.append(InlineKeyboardButton(
+                text=f"{test_emoji} {test_name}",
+                callback_data="get_test_service",
+                style="success",
+            ))
+            placed_test_early = True
+        onboarding_row.append(InlineKeyboardButton(
+            text="✨ مشاور انتخاب بسته" if lang == "fa" else "✨ Smart Advisor",
+            callback_data="ai_purchase_advisor_start",
+            style="primary",
+        ))
+        buttons.append(onboarding_row)
+
+    # ─── ردیف ۲: کانفیگ‌های من | حساب کاربری ───
+    buttons.append([
+        InlineKeyboardButton(text=t('my_configs_c510960766', lang), callback_data="my_configs", style="primary"),
+        InlineKeyboardButton(text=t('my_account_ded04b7927', lang), callback_data="my_account" if is_approved else "noop", style="primary")
+    ])
+
+    # ─── ردیف ۳: اعمال کوپن | افزایش موجودی ───
+    buttons.append([
+        InlineKeyboardButton(text=t('apply_coupon_4e5f8d4d2b', lang), callback_data="apply_coupon", style="primary"),
+        InlineKeyboardButton(text=t('increase_balance_81c62efc81', lang), callback_data="increase_balance" if is_approved else "noop", style="primary")
+    ])
+
+    # ─── ردیف ۴: دعوت از دوستان | پشتیبانی هوشمند ───
+    buttons.append([
+        InlineKeyboardButton(text=t('invite_friends_f6c5d030ec', lang), callback_data="invite_friends", style="primary"),
+        InlineKeyboardButton(text=t('smart_support_d861be9ab3', lang), callback_data="ai_chat", style="primary"),
+    ])
+
+    # ─── ردیف ۵: سرویس تست (برای کاربران بازگشتی که هنوز تست نگرفته‌اند) ───
+    if show_test_btn and not placed_test_early:
         buttons.append([
-            InlineKeyboardButton(text=t('change_language_d5c2ea5f9d', lang), callback_data="change_language")
+            InlineKeyboardButton(text=f"{test_emoji} {test_name}", callback_data="get_test_service", style="primary")
         ])
-    
-    # ─── ردیف آخر: پنل ادمین (فقط ادمین) ───
+
+    opt_row = _build_optional_channel_row(lang, user_id)
+    if opt_row:
+        buttons.append(opt_row)
+
+    # ─── ردیف ۶: تغییر زبان ───
+    buttons.append([
+        InlineKeyboardButton(text=t('change_language_d5c2ea5f9d', lang), callback_data="change_language")
+    ])
+
+    # ─── ردیف آخر: پنل ادمین ───
     if is_admin:
         buttons.append([
             InlineKeyboardButton(text=f"👑 {t('admin_panel_44cb2a095d', lang)}", callback_data="admin_panel")
         ])
-    
+
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 # [Phase 2.1] get_test_service moved to routers/admin_test.py
@@ -4116,6 +4402,9 @@ def get_admin_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
 
         # ─── فروشگاه، بسته‌ها و مالی ───
         _row(
+            InlineKeyboardButton(text="🚀 مرکز رشد و فروش" if lang == "fa" else "🚀 Growth & Conversion Hub", callback_data="admin_growth_hub", style="success"),
+        ),
+        _row(
             InlineKeyboardButton(text=t('shop_management_5571340840', lang), callback_data="admin_shop_settings"),
             InlineKeyboardButton(text=t('sms_auto_pay_82c3524eb8', lang), callback_data="admin_sms_payment"),
         ),
@@ -4615,11 +4904,19 @@ async def use_coupon(message: Message):
         logger.info(f"✅ [use_coupon] Admin coupon {code} with discount {discount}% for user {user_id} applied (used {user_used_count + 1}/{max_usage})")
         save_coupon_to_user_db(user_id)
 
-        success_buttons = InlineKeyboardMarkup(inline_keyboard=[
+        return_pkg = user_states[user_id].pop('return_to_package', None)
+        admin_rows = []
+        if isinstance(return_pkg, (list, tuple)) and len(return_pkg) == 2:
+            admin_rows.append([InlineKeyboardButton(
+                text="✅ ادامه پرداخت همین بسته با تخفیف" if lang == "fa" else "✅ Continue to This Package",
+                callback_data=f"buy_package_{return_pkg[0]}_{return_pkg[1]}",
+                style="success"
+            )])
+        admin_rows.extend([
             [InlineKeyboardButton(
                 text=t('buy_service_21bce537d0', lang),
                 callback_data="buy_service",
-                style="success"
+                style="success" if not admin_rows else "primary"
             )],
             [InlineKeyboardButton(
                 text=t('main_menu_0cdd07a7cc', lang),
@@ -4627,6 +4924,7 @@ async def use_coupon(message: Message):
                 style="primary"
             )]
         ])
+        success_buttons = InlineKeyboardMarkup(inline_keyboard=admin_rows)
 
         msg_text = t('b_admin_coupon_applied_succe_9bbdb687fa', lang, fa_parts=lambda: (f"{premium_emoji('success', '✅')}", f"{premium_emoji('label', '🏷️')}", f'{code}', f"{premium_emoji('discount', '💳')}", f'{discount}', f"{premium_emoji('count', '🔢')}", f'{remaining_text}', f"{premium_emoji('shopping_cart', '🛒')}"), en_parts=lambda: (f"{premium_emoji('success', '✅')}", f"{premium_emoji('label', '🏷️')}", f'{code}', f"{premium_emoji('discount', '💳')}", f'{discount}', f"{premium_emoji('count', '🔢')}", f'{remaining_text}', f"{premium_emoji('shopping_cart', '🛒')}"))
         cat_ov = format_coupon_category_discounts_lines(coupon, READY_PACKAGES.get('categories', []), lang)
@@ -4750,13 +5048,20 @@ async def handle_coupon_code_input(message: Message):
         return
 
     # ✅ بررسی فرمت، محدودیت نرخ و کد هدیه بسته
-    back_button = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text=t('main_menu_0cdd07a7cc', lang),
-            callback_data="back_to_main",
-            style="primary"
-        )]
-    ])
+    ret_pkg_back = (user_states.get(user_id, {}) or {}).get('return_to_package')
+    back_rows = []
+    if isinstance(ret_pkg_back, (list, tuple)) and len(ret_pkg_back) == 2:
+        back_rows.append([InlineKeyboardButton(
+            text="🔙 بازگشت به همان بسته" if lang == "fa" else "🔙 Back to Package",
+            callback_data=f"buy_package_{ret_pkg_back[0]}_{ret_pkg_back[1]}",
+            style="success",
+        )])
+    back_rows.append([InlineKeyboardButton(
+        text=t('main_menu_0cdd07a7cc', lang),
+        callback_data="back_to_main",
+        style="primary",
+    )])
+    back_button = InlineKeyboardMarkup(inline_keyboard=back_rows)
 
     code, handled = await _prepare_coupon_code_or_redeem_gift(
         message, user_id, lang, message.text or "", back_button, clear_awaiting=True
@@ -4849,11 +5154,19 @@ async def handle_coupon_code_input(message: Message):
 
         save_coupon_to_user_db(user_id)
 
-        success_buttons = InlineKeyboardMarkup(inline_keyboard=[
+        return_pkg = user_states[user_id].pop('return_to_package', None)
+        admin_rows = []
+        if isinstance(return_pkg, (list, tuple)) and len(return_pkg) == 2:
+            admin_rows.append([InlineKeyboardButton(
+                text="✅ ادامه پرداخت همین بسته با تخفیف" if lang == "fa" else "✅ Continue to This Package",
+                callback_data=f"buy_package_{return_pkg[0]}_{return_pkg[1]}",
+                style="success"
+            )])
+        admin_rows.extend([
             [InlineKeyboardButton(
                 text=t('buy_service_21bce537d0', lang),
                 callback_data="buy_service",
-                style="success"
+                style="success" if not admin_rows else "primary"
             )],
             [InlineKeyboardButton(
                 text=t('main_menu_0cdd07a7cc', lang),
@@ -4861,6 +5174,7 @@ async def handle_coupon_code_input(message: Message):
                 style="primary"
             )]
         ])
+        success_buttons = InlineKeyboardMarkup(inline_keyboard=admin_rows)
 
         msg_text = t('b_admin_coupon_applied_b_cod_db47ed9e6e', lang, fa_parts=lambda: (f"{premium_emoji('success', '✅')}", f"{premium_emoji('label', '🏷️')}", f'{code}', f"{premium_emoji('discount', '💳')}", f'{discount}', f"{premium_emoji('count', '🔢')}", f'{remaining}', f"{premium_emoji('shopping_cart', '🛒')}"), en_parts=lambda: (f"{premium_emoji('success', '✅')}", f"{premium_emoji('label', '🏷️')}", f'{code}', f"{premium_emoji('discount', '💳')}", f'{discount}', f"{premium_emoji('count', '🔢')}", f'{remaining}')),
         cat_ov = format_coupon_category_discounts_lines(coupon, READY_PACKAGES.get('categories', []), lang)
@@ -4952,11 +5266,19 @@ async def handle_coupon_code_input(message: Message):
     save_coupon_to_user_db(user_id)
     logger.info(f"✅ [coupon_input] coupon {code} with discount {discount}% for user {user_id} applied")
 
-    success_buttons = InlineKeyboardMarkup(inline_keyboard=[
+    return_pkg = user_states[user_id].pop('return_to_package', None)
+    reg_rows = []
+    if isinstance(return_pkg, (list, tuple)) and len(return_pkg) == 2:
+        reg_rows.append([InlineKeyboardButton(
+            text="✅ ادامه پرداخت همین بسته با تخفیف" if lang == "fa" else "✅ Continue to This Package",
+            callback_data=f"buy_package_{return_pkg[0]}_{return_pkg[1]}",
+            style="success"
+        )])
+    reg_rows.extend([
         [InlineKeyboardButton(
             text=t('buy_service_21bce537d0', lang),
             callback_data="buy_service",
-            style="success"
+            style="success" if not reg_rows else "primary"
         )],
         [InlineKeyboardButton(
             text=t('main_menu_0cdd07a7cc', lang),
@@ -4964,6 +5286,7 @@ async def handle_coupon_code_input(message: Message):
             style="primary"
         )]
     ])
+    success_buttons = InlineKeyboardMarkup(inline_keyboard=reg_rows)
 
     msg_text = t('b_coupon_applied_b_code_code_6370aec08f', lang, fa_parts=lambda: (f"{premium_emoji('success', '✅')}", f"{premium_emoji('label', '🏷️')}", f'{code}', f"{premium_emoji('discount', '💳')}", f'{discount}', f"{premium_emoji('count', '🔢')}", f'{remaining}', f"{premium_emoji('shopping_cart', '🛒')}"), en_parts=lambda: (f"{premium_emoji('success', '✅')}", f"{premium_emoji('label', '🏷️')}", f'{code}', f"{premium_emoji('discount', '💳')}", f'{discount}', f"{premium_emoji('count', '🔢')}", f'{remaining}', f"{premium_emoji('shopping_cart', '🛒')}"))
     cat_ov = format_coupon_category_discounts_lines(coupon, READY_PACKAGES.get('categories', []), lang)
@@ -6272,16 +6595,24 @@ async def handle_text_messages(message: Message):
         text = (message.text or "").strip()
         
         if text == '/cancel':
-            user_states[user_id].pop('awaiting_coupon_code', None)
+            st_u = user_states.get(user_id, {})
+            st_u.pop('awaiting_coupon_code', None)
+            ret_pkg = st_u.pop('return_to_package', None)
+            cancel_rows = []
+            if isinstance(ret_pkg, (list, tuple)) and len(ret_pkg) == 2:
+                cancel_rows.append([InlineKeyboardButton(
+                    text="🔙 بازگشت به همان بسته" if lang == "fa" else "🔙 Back to Package",
+                    callback_data=f"buy_package_{ret_pkg[0]}_{ret_pkg[1]}",
+                    style="success",
+                )])
+            cancel_rows.append([InlineKeyboardButton(
+                text=t('main_menu_0cdd07a7cc', lang),
+                callback_data="back_to_main",
+                style="primary",
+            )])
             await message.reply(
                 t('coupon_input_cancelled_fa93687800', lang),
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(
-                        text=t('main_menu_0cdd07a7cc', lang),
-                        callback_data="back_to_main",
-                        style="primary"
-                    )
-                ]])
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=cancel_rows)
             )
             return
         
@@ -6490,6 +6821,17 @@ async def handle_admin_special_states(message: Message, user_state: dict):
             ]])
             await message.reply(t('cancelled_68c51319f6', lang), reply_markup=kb)
             return
+        elif user_state.get('awaiting_growth_setting'):
+            back_m = (user_state.get('awaiting_growth_setting') or {}).get('back_menu', 'general')
+            user_states.pop(admin_id, None)
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="🔙 بازگشت" if lang == "fa" else "🔙 Back",
+                    callback_data=f"growth_menu_{back_m}",
+                )
+            ]])
+            await message.reply(t('cancelled_68c51319f6', lang), reply_markup=kb)
+            return
         else:
             await message.reply(
                 t('i18n_admin_cancel_help', lang)
@@ -6523,6 +6865,9 @@ async def handle_admin_special_states(message: Message, user_state: dict):
         await admin_coupon_create_process(message)
     elif user_state.get('awaiting_coupon_cat_discount'):
         await admin_coupon_cat_discount_save(message)
+    elif user_state.get('awaiting_growth_setting'):
+        from routers.admin_growth import growth_save_numeric_setting
+        await growth_save_numeric_setting(message)
     else:
         logger.debug(f"Admin - message ignored: {message.text}")
 
@@ -7482,7 +7827,16 @@ async def admin_stats(callback: CallbackQuery):
     approved = [o for o in valid_orders.values() if o.get('status') == 'approved']
     pending = [o for o in valid_orders.values() if o.get('status') == 'pending']
     
-    total_revenue = sum(o.get('price', 0) for o in approved)
+    total_revenue = sum(
+        int(o.get('price', 0) or 0)
+        for o in approved
+        if str(o.get('type', '')).lower() != 'balance_charge' and not o.get('is_test')
+    )
+    total_topups = sum(
+        int(o.get('base_price') or o.get('amount') or o.get('price') or 0)
+        for o in approved
+        if str(o.get('type', '')).lower() == 'balance_charge'
+    )
     total_balance = sum(u.get('balance', 0) for u in users.values())
     available_configs = get_available_configs_count()
     total_used_gb = 0
@@ -7664,8 +8018,13 @@ async def admin_stats(callback: CallbackQuery):
         if panel_stats_available else t('failed_to_retrieve_panel_inf_ced5427e01', lang)
     )
     text = t('b_system_statistics_b_code_c_196cc9120a', lang, fa_parts=lambda: (f'{now}', f'{total_users}', f'{len(valid_orders)}', f'{len(approved)}', f'{len(pending)}', f'{total_revenue:,}', f'{total_balance:,}', f'{category_text_fa}', f'{custom_order_count}', f'{panel_text}', f'{available_configs}'), en_parts=lambda: (f'{now}', f'{total_users}', f'{len(valid_orders)}', f'{len(approved)}', f'{len(pending)}', f'{total_revenue:,}', f'{total_balance:,}', f'{category_text_en}', f'{custom_order_count}', f'{panel_text}', f'{available_configs}'))
+    if lang == "fa":
+        text += f"\n💳 <b>مجموع شارژ کیف پول:</b> <code>{total_topups:,} تومان</code>"
+    else:
+        text += f"\n💳 <b>Total Wallet Top-Ups:</b> <code>{total_topups:,} Toman</code>"
     
     buttons = [
+        [InlineKeyboardButton(text="📊 قیف تبدیل و فروش" if lang == "fa" else "📊 Conversion Funnel", callback_data="growth_funnel_30", style="success")],
         [InlineKeyboardButton(text=t('refresh_cda5094083', lang), callback_data="admin_stats")],
         [InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_panel")]
     ]

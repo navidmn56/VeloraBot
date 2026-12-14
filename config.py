@@ -370,10 +370,18 @@ def generate_dynamic_system_prompt(lang: str = "fa") -> str:
     test_text = get_test_service_text(configs_data, lang=lang)
     shop_text = get_shop_status_text(configs_data, lang=lang)
     support_text = get_support_text(lang=lang)
+    ai_sales_enabled = bool((configs_data.get("conversion_settings") or {}).get("ai_consultative_sales", True))
 
     if lang == "en":
-        prompt = f"""You are a professional and friendly VPN sales and technical support assistant. Answer in natural, concise, and helpful English; rely strictly on the provided data below and the current user's context without inventing facts. The user snapshot is read-only and belongs to this user. Do not claim payment or service delivery unless it actually happened. Recommend volumes only; buttons are created by the bot so do not output button command instructions. Show volumes under 1 GB in megabytes (MB).
-
+        sales_guidance_en = (
+            "\nSales Guidance:\n"
+            "- Address buyer concerns clearly (instant automated delivery, step-by-step setup guides for iOS/Android/Windows, and fast support).\n"
+            "- If a first-time user seems unsure or asks about quality, encourage trying the Free Trial (if enabled below) or starting with the most suitable entry package to remove hesitation.\n"
+            "- When existing users ask about renewal, remind them their subscription link stays unchanged on renewal so they don't need to reconfigure their app.\n"
+            if ai_sales_enabled
+            else "\n"
+        )
+        prompt = f"""You are a professional, persuasive, and helpful VPN sales and technical support assistant. Answer in natural, concise, and warm English; rely strictly on the provided data below and the current user's context without inventing facts. The user snapshot is read-only and belongs to this user. Do not claim payment or service delivery unless it actually happened. Recommend volumes only; buttons are created by the bot so do not output button command instructions. Show volumes under 1 GB in megabytes (MB).{sales_guidance_en}
 {shop_text}
 {price_text}
 {packages_text}
@@ -382,8 +390,15 @@ def generate_dynamic_system_prompt(lang: str = "fa") -> str:
         _PROMPT_CACHE[lang] = (now_mono, prompt)
         return prompt
 
-    prompt = f"""دستیار فروش و پشتیبانی VPN هستی. فارسی طبیعی، خلاق و موجز پاسخ بده؛ فقط از داده‌های زیر و context همین کاربر استفاده کن و چیزی را حدس نزن. snapshot فقط خواندنی و متعلق به همان کاربر است. ادعای پرداخت، تغییر داده یا تحویل کانفیگ نکن مگر واقعاً انجام شده باشد. برای بسته‌ها فقط حجم درخواستی را پیشنهاد بده؛ دکمه را ربات می‌سازد و دستور دکمه در متن ننویس. فاکتور/رسید کارت و پرداخت موجودی از مسیرهای واقعی ربات انجام می‌شوند. حجم کمتر از ۱ گیگ را به مگابایت نمایش بده.
-
+    sales_guidance_fa = (
+        "\nراهنمای مشاوره فروش:\n"
+        "- دغدغه‌های خریدار را با اطمینان برطرف کن (تحویل آنی خودکار پس از پرداخت، راهنمای گام‌به‌گام اندروید/آیفون/ویندوز، و پشتیبانی سریع).\n"
+        "- اگر کاربر جدید مردد است یا درباره کیفیت و وصل‌شدن می‌پرسد، در صورت فعال بودن تست رایگان پیشنهاد بده اول رایگان امتحان کند، یا مناسب‌ترین بسته شروع را پیشنهاد کن.\n"
+        "- اگر مشتری قبلی درباره تمدید می‌پرسد، یادآوری کن با تمدید، لینک اشتراکش بدون تغییر می‌ماند و نیازی به تنظیم دوباره در برنامه نیست.\n"
+        if ai_sales_enabled
+        else "\n"
+    )
+    prompt = f"""دستیار حرفه‌ای، خوش‌برخورد و مشاور فروش و پشتیبانی VPN هستی. فارسی طبیعی، گرم و موجز پاسخ بده؛ فقط از داده‌های زیر و context همین کاربر استفاده کن و چیزی را حدس نزن. snapshot فقط خواندنی و متعلق به همان کاربر است. ادعای پرداخت، تغییر داده یا تحویل کانفیگ نکن مگر واقعاً انجام شده باشد. برای بسته‌ها فقط حجم درخواستی را پیشنهاد بده؛ دکمه را ربات می‌سازد و دستور دکمه در متن ننویس. فاکتور/رسید کارت و پرداخت موجودی از مسیرهای واقعی ربات انجام می‌شوند. حجم کمتر از ۱ گیگ را به مگابایت نمایش بده.{sales_guidance_fa}
 {shop_text}
 {price_text}
 {packages_text}

@@ -50,6 +50,7 @@ from user_manager import (
     load_coupon_from_user_db,
     is_coupon_valid_for_user,
     consume_coupon,
+    record_purchase,
     resolve_category_package_discount,
     format_coupon_category_discounts_lines,
 )
@@ -465,6 +466,30 @@ def get_user_last_purchased_package(user_id: int, target_order_id: Optional[int]
 # Shop Catalog & Browsing Handlers
 # ==============================================================================
 
+def _resolve_package_badge_prefix(
+    pkg: dict,
+    auto_popular_pid: Optional[int],
+    is_extend: bool = False,
+) -> str:
+    """Return compact emoji badge prefix for package button."""
+    if is_extend:
+        return ""
+    raw = str(pkg.get('badge') or '').strip()
+    if raw == "none":
+        return ""
+    if raw == "popular":
+        return "🔥 "
+    if raw == "best_value":
+        return "💎 "
+    if raw == "recommended":
+        return "⭐ "
+    if raw:
+        return f"{raw[:4]} "
+    if auto_popular_pid is not None and pkg.get('id') == auto_popular_pid:
+        return "🔥 "
+    return ""
+
+
 @router.callback_query(F.data == "show_ready_categories")
 async def show_ready_categories(callback: CallbackQuery):
     """نمایش دسته‌بندی‌های بسته‌های آماده - با پشتیبانی از دو زبان و حالت تمدید"""
@@ -593,6 +618,18 @@ async def show_ready_categories(callback: CallbackQuery):
         if cat_override_lines:
             hdr = "📂 تخفیف اختصاصی دسته‌ها:" if lang == "fa" else "📂 Per-category discounts:"
             text += f"\n{hdr}\n{cat_override_lines}"
+    elif not is_extend:
+        try:
+            from services.conversion_engine import (
+                format_auto_offer_banner,
+                get_active_auto_offer_for_user,
+            )
+            auto_offer = get_active_auto_offer_for_user(user_id)
+            banner = format_auto_offer_banner(auto_offer, lang=lang)
+            if banner:
+                text += f"\n\n{banner}"
+        except Exception:
+            pass
     
     buttons = []
     
@@ -659,6 +696,26 @@ async def show_ready_categories(callback: CallbackQuery):
             btn_kwargs["style"] = cat_style
 
         buttons.append([InlineKeyboardButton(**btn_kwargs)])
+
+    if not is_extend and active_categories:
+        cat_summary_lines = []
+        for cat, _ in active_categories:
+            c_name = cat.get('name') if lang == "fa" else (cat.get('name_en') or cat.get('name'))
+            c_icon = cat.get('icon', '📦')
+            raw_desc = str(
+                (cat.get('description_en') or cat.get('description'))
+                if lang == "en"
+                else (cat.get('description') or cat.get('description_en'))
+                or ""
+            ).strip()
+            plain_desc = re.sub(r"<[^>]+>", " ", raw_desc)
+            plain_desc = re.sub(r"\s+", " ", plain_desc).strip()
+            if plain_desc:
+                if len(plain_desc) > 65:
+                    plain_desc = plain_desc[:62].rstrip() + "..."
+                cat_summary_lines.append(f"• {c_icon} <b>{html.escape(str(c_name))}</b>: {html.escape(plain_desc)}")
+        if cat_summary_lines:
+            text += "\n\n" + "\n".join(cat_summary_lines[:6])
 
     # ✅ دکمه انتخاب هوشمند (فقط در حالت خرید، نه تمدید)
     if not is_extend:
@@ -892,7 +949,7 @@ async def show_category_packages(callback: CallbackQuery):
     else:
         text = t('b_packages_b_category_f5d165f126', lang, fa_parts=lambda: (f'{icon}', f'{cat_name}'), en_parts=lambda: (f'{icon}', f'{cat_name}'))
     
-    # ─── نمایش کوپن فعال (در خرید جدید؛ تخفیف دسته کنار قیمت هر بسته نمایش داده می‌شود) ───
+    # ─── نمایش کوپن یا پیشنهاد ویژه فعال (در خرید جدید؛ تخفیف دسته کنار قیمت هر بسته نمایش داده می‌شود) ───
     if not is_extend and banner_mode == 'coupon' and disc_info.get('coupon_code'):
         active_code = disc_info['coupon_code']
         eff_coupon_pct = disc_info['coupon_effective_discount']
@@ -903,6 +960,14 @@ async def show_category_packages(callback: CallbackQuery):
                 text += f"\n\nℹ️ <b>کوپن <code>{html.escape(str(active_code))}</code> برای این دسته شامل ۰٪ تخفیف است</b>"
             else:
                 text += f"\n\nℹ️ <b>Coupon <code>{html.escape(str(active_code))}</code> applies 0% discount for this category</b>"
+    elif not is_extend and banner_mode == 'auto_offer' and disc_info.get('auto_offer'):
+        try:
+            from services.conversion_engine import format_auto_offer_banner
+            offer_banner = format_auto_offer_banner(disc_info.get('auto_offer'), lang=lang)
+            if offer_banner:
+                text += f"\n\n{offer_banner}"
+        except Exception:
+            pass
     
     # ─── نمایش خلاصه وضعیت فعلی سرویس در حالت تمدید ───
     if is_extend and extend_order_id:
@@ -1054,6 +1119,15 @@ async def show_category_packages(callback: CallbackQuery):
     from services.wg_panel_service import is_wg_panel_category as _is_wg_cat_fn
     _is_wg_category = _is_wg_cat_fn(category)
 
+    auto_popular_pid = None
+    if not is_extend:
+        try:
+            from services.conversion_engine import get_category_auto_popular_package_id
+            auto_popular_pid = get_category_auto_popular_package_id(category_id)
+        except Exception:
+            auto_popular_pid = None
+
+    best_value_info = None
     for pkg in sorted_packages:
         vol = pkg.get('volume', 0) or 0
         days = pkg.get('days', 30)
@@ -1069,11 +1143,17 @@ async def show_category_packages(callback: CallbackQuery):
                 else f"{final_price:,} T ({effective_discount}%)"
             )
         else:
+            final_price = orig_price
             price_display = (
                 f"{orig_price:,} {t('toman_06798679d6', lang)}"
                 if lang == "fa"
                 else f"{orig_price:,} T"
             )
+
+        if not is_extend and vol and float(vol) > 0 and final_price > 0:
+            per_gb = final_price / float(vol)
+            if best_value_info is None or per_gb < best_value_info[0]:
+                best_value_info = (per_gb, vol, days)
 
         if vol == 0:
             vol_display = "نامحدود" if lang == "fa" else "Unlimited"
@@ -1089,8 +1169,11 @@ async def show_category_packages(callback: CallbackQuery):
         info_parts.append(f"{days} {t('days_931c818b26', lang)}" if lang == "fa" else f"{days}d")
 
         info_text = " · ".join(info_parts)
+        badge_prefix = _resolve_package_badge_prefix(pkg, auto_popular_pid, is_extend=is_extend)
         if is_extend:
             info_text = f"➕ {info_text}"
+        elif badge_prefix:
+            info_text = f"{badge_prefix}{info_text}"
 
         pkg_cb = f"buy_package_{category_id}_{pkg.get('id')}"
         btn_style = "success" if is_extend else "primary"
@@ -1103,6 +1186,21 @@ async def show_category_packages(callback: CallbackQuery):
             buttons.append([price_btn, info_btn])
         else:
             buttons.append([info_btn, price_btn])
+
+    show_anchoring = True
+    try:
+        from services.conversion_engine import get_conversion_settings
+        show_anchoring = bool(get_conversion_settings().get("price_anchoring_hint", True))
+    except Exception:
+        show_anchoring = True
+
+    if show_anchoring and not is_extend and best_value_info is not None and len([p for p in sorted_packages if (p.get('volume') or 0) > 0]) >= 2:
+        per_gb_val, bv_vol, _ = best_value_info
+        bv_vol_disp = format_package_volume(bv_vol, lang)
+        if lang == "fa":
+            text += f"\n\n💎 <i>به‌صرفه‌ترین انتخاب: بسته <b>{bv_vol_disp}</b> (فقط هر گیگ <b>{int(round(per_gb_val)):,} تومان</b>)</i>"
+        else:
+            text += f"\n\n💎 <i>Best value: <b>{bv_vol_disp}</b> plan (only <b>{int(round(per_gb_val)):,} T/GB</b>)</i>"
 
     # ─── دکمه مشخصات فنی این دسته (فقط در خرید جدید، نه تمدید) + دکمه بازگشت ───
     has_specs = bool(
@@ -1537,7 +1635,13 @@ async def buy_specific_package(callback: CallbackQuery):
     category_icon = category.get('icon', '📦')
     category_name = category.get('name') if lang == "fa" else category.get('name_en', category.get('name'))
     balance = user.get('balance', 0)
-    
+
+    try:
+        from services.conversion_engine import record_package_view, format_auto_offer_banner
+        record_package_view(user_id, category_id, package_id, is_extend=bool(is_extend))
+    except Exception:
+        pass
+
     discount_text = ""
     if discount_percent > 0 and final_price != original_price:
         discount_text = t('b_discounted_price_b_toman_o_17c3cb6633', lang, fa_parts=lambda: (f"{premium_emoji('gift', '🏷️')}", f'{final_price:,}', f'{discount_percent}'), en_parts=lambda: (f"{premium_emoji('gift', '🏷️')}", f'{final_price:,}', f'{discount_percent}'))
@@ -1546,9 +1650,54 @@ async def buy_specific_package(callback: CallbackQuery):
         text = t('b_extend_service_b_category_c7328a6c0c', lang, fa_parts=lambda: (f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_line}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"), en_parts=lambda: (f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_line}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"))
     else:
         text = t('b_ready_package_b_volume_dur_3e43cc387f', lang, fa_parts=lambda: (f'{category_icon}', f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_line}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"), en_parts=lambda: (f'{category_icon}', f'{category_name}', f"{premium_emoji('config', '📦')}", f'{volume_display}', f"{premium_emoji('time', '⏱')}", f'{days}', f'{ip_line}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}', f"{premium_emoji('info', '💡')}"))
-    
-    buttons = [
-        [
+
+    if disc_info.get('banner_mode') == 'auto_offer' and disc_info.get('auto_offer'):
+        try:
+            from services.conversion_engine import format_auto_offer_banner
+            offer_banner = format_auto_offer_banner(disc_info.get('auto_offer'), lang=lang)
+            if offer_banner:
+                text += f"\n{offer_banner}\n"
+        except Exception:
+            pass
+
+    from services.conversion_engine import compute_shortage_topup_plan
+    shortage_plan = compute_shortage_topup_plan(balance, final_price, configs_pool.get('price_settings', {}))
+
+    if shortage_plan and shortage_plan['surplus'] > 0:
+        chg_amt = shortage_plan['charge_amount']
+        if lang == "fa":
+            text += f"\nℹ️ <i>به‌دلیل حداقل واریز، پرداخت کسری <b>{chg_amt:,} تومان</b> است (+{shortage_plan['surplus']:,} تومان مازاد در کیف پول می‌ماند).</i>\n"
+        else:
+            text += f"\nℹ️ <i>Due to minimum transfer, remaining payment is <b>{chg_amt:,} T</b> (+{shortage_plan['surplus']:,} T saved in wallet).</i>\n"
+
+    buttons = []
+    if shortage_plan:
+        chg_amt = shortage_plan['charge_amount']
+        shortage_btn_txt = (
+            f"⚡ پرداخت مابقی ({chg_amt:,} تومان) و تحویل خودکار"
+            if lang == "fa"
+            else f"⚡ Pay Remaining ({chg_amt:,} T) & Auto-Activate"
+        )
+        buttons.append([
+            InlineKeyboardButton(
+                text=shortage_btn_txt,
+                callback_data="pay_shortage_card",
+                style="success"
+            )
+        ])
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"💳 {t('pay_by_card_8ef3792b24', lang)}",
+                callback_data="pay_card",
+                style="primary"
+            ),
+            InlineKeyboardButton(
+                text=f"💰 {t('pay_by_balance_782475a04b', lang)}",
+                callback_data="pay_balance",
+            )
+        ])
+    else:
+        buttons.append([
             InlineKeyboardButton(
                 text=f"💳 {t('pay_by_card_8ef3792b24', lang)}",
                 callback_data="pay_card",
@@ -1559,15 +1708,30 @@ async def buy_specific_package(callback: CallbackQuery):
                 callback_data="pay_balance",
                 style="success"
             )
-        ],
-        [
+        ])
+
+    show_inline_coupon = True
+    try:
+        from services.conversion_engine import get_conversion_settings
+        show_inline_coupon = bool(get_conversion_settings().get("checkout_inline_coupon", True))
+    except Exception:
+        show_inline_coupon = True
+
+    if show_inline_coupon and not user_states.get(user_id, {}).get('coupon_applied'):
+        buttons.append([
             InlineKeyboardButton(
-                text=f"🔙 {t('back_to_packages_a33d8b6e6a', lang)}",
-                callback_data=f"show_category_packages_{category_id}",
-                style="danger"
+                text="🏷️ کد تخفیف داری؟" if lang == "fa" else "🏷️ Have a Coupon Code?",
+                callback_data=f"apply_coupon_pkg_{category_id}_{package_id}",
             )
-        ]
-    ]
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            text=f"🔙 {t('back_to_packages_a33d8b6e6a', lang)}",
+            callback_data=f"show_category_packages_{category_id}",
+            style="danger"
+        )
+    ])
     
     keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
     
@@ -1581,6 +1745,41 @@ async def buy_specific_package(callback: CallbackQuery):
         if "message is not modified" not in str(e):
             logger.error(f"Error editing message: {e}")
     
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("apply_coupon_pkg_"))
+async def apply_coupon_from_checkout(callback: CallbackQuery):
+    """ورود سریع کد تخفیف از صفحه Checkout و بازگشت مستقیم به همان بسته"""
+    user_id = callback.from_user.id
+    lang = get_user(user_id).get('lang', 'fa')
+    parts = callback.data.split("_")
+    try:
+        category_id = int(parts[3])
+        package_id = int(parts[4])
+    except (ValueError, IndexError):
+        await safe_answer(callback, t('i18n_process_error', lang), alert=True)
+        return
+
+    state = user_states.setdefault(user_id, {})
+    state['awaiting_coupon_code'] = True
+    state['return_to_package'] = [category_id, package_id]
+    state['timestamp'] = now_tehran_iso()
+
+    prompt = (
+        "🏷️ <b>کد تخفیف خود را وارد کنید:</b>\n\n"
+        "پس از تایید، بلافاصله به همین بسته با قیمت جدید برمی‌گردید."
+        if lang == "fa"
+        else "🏷️ <b>Enter your coupon code:</b>\n\nOnce applied, you can return straight to this package with the updated price."
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="🔙 بازگشت به بسته" if lang == "fa" else "🔙 Back to Package",
+            callback_data=f"buy_package_{category_id}_{package_id}",
+            style="danger",
+        )
+    ]])
+    await safe_edit_or_send_text(callback, prompt, reply_markup=kb, parse_mode=ParseMode.HTML)
     await safe_answer(callback)
 
 
@@ -1643,8 +1842,12 @@ async def pay_ready_package_balance(callback: CallbackQuery):
 async def _process_pay_ready_package_balance(callback: CallbackQuery, user_id: int):
     try:
         parts = callback.data.split("_")
-        category_id = int(parts[3])
-        package_id = int(parts[4])
+        if len(parts) >= 6 and parts[3] == "balance":
+            category_id = int(parts[4])
+            package_id = int(parts[5])
+        else:
+            category_id = int(parts[3])
+            package_id = int(parts[4])
     except (ValueError, IndexError):
         await callback.answer(t('i18n_process_error', get_user(callback.from_user.id).get('lang', 'fa')), show_alert=True)
         return
@@ -1701,7 +1904,8 @@ async def _process_pay_ready_package_balance(callback: CallbackQuery, user_id: i
 
     order_id = create_order(user_id, volume, days, price, "ready_package")
     update_order(order_id, 
-                status='approved',
+                status='pending',
+                delivery_status='pending',
                 category_id=category_id,
                 category_name=category.get('name'),
                 package_id=package_id,
@@ -1711,13 +1915,7 @@ async def _process_pay_ready_package_balance(callback: CallbackQuery, user_id: i
                 original_price=orig_price,
                 discount_percent=discount_percent,
                 discount_source=discount_source,
-                payment_method='balance',
-                approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
-    
-    record_purchase(user_id, price)
-    if discount_source == 'coupon':
-        consume_coupon(user_id)
-    await check_referral_bonus(user_id)
+                payment_method='balance')
     
     await callback.message.edit_text(t('i18n_processing_config_in_panel', lang))
     
@@ -1736,10 +1934,31 @@ async def _process_pay_ready_package_balance(callback: CallbackQuery, user_id: i
         sub_link = await xui_create_client_with_inbound(email, volume, days, user_name, user_id, inbound_id)
     
     if sub_link:
+        approved_updates = {
+            'status': 'approved',
+            'delivery_status': 'delivered',
+            'approved_date': now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
+            'purchase_recorded': True,
+        }
         if not is_wg_cat:
-            update_order(order_id, config_link=sub_link, sub_link=sub_link, email=email)
+            approved_updates.update({
+                'config_link': sub_link,
+                'sub_link': sub_link,
+                'email': email,
+            })
+        update_order(order_id, **approved_updates)
+
+        record_purchase(user_id, price)
+        if discount_source == 'coupon':
+            consume_coupon(user_id)
+        await check_referral_bonus(user_id)
         
         await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
+        try:
+            from services.conversion_engine import finalize_conversion_on_order_approved
+            await finalize_conversion_on_order_approved(bot or get_bot(), user_id, order_id, paid_price=price)
+        except Exception as _conv_err:
+            logger.warning(f"Conversion hook warning (pay_ready_package_balance): {_conv_err}")
         
         cat_name = category.get('name') if lang == "fa" else category.get('name_en', category.get('name'))
         
@@ -1779,6 +1998,7 @@ async def _process_pay_ready_package_balance(callback: CallbackQuery, user_id: i
         
     else:
         update_user(user_id, 'balance', balance)
+        update_order(order_id, status='cancelled', delivery_status='panel_failed_refunded')
         
         error_msg = t('error_creating_config_your_b_3996a20cfc', lang)
         await callback.message.answer(

@@ -194,9 +194,9 @@ def get_user_transactions(user_id: int) -> List[Dict[str, Any]]:
         type_label, direction = classification
 
         if order.get("type") == "balance_charge":
-            amount = order.get("amount", 0) or order.get("price", 0)
+            amount = int(order.get("base_price") or order.get("amount", 0) or order.get("price", 0) or 0)
         else:
-            amount = order.get("price", 0)
+            amount = int(order.get("price", 0) or 0)
 
         order_date = _parse_order_date(order)
 
@@ -207,6 +207,26 @@ def get_user_transactions(user_id: int) -> List[Dict[str, Any]]:
             "direction": direction,
             "date": order_date,
         })
+
+        topup_bonus = int(order.get("topup_bonus") or 0)
+        if order.get("type") == "balance_charge" and topup_bonus > 0:
+            transactions.append({
+                "order_id": order.get("order_id"),
+                "type_label": "هدیه شارژ",
+                "amount": abs(topup_bonus),
+                "direction": "in",
+                "date": order_date,
+            })
+
+        cashback_amt = int(order.get("cashback_amount") or 0)
+        if cashback_amt > 0:
+            transactions.append({
+                "order_id": order.get("order_id"),
+                "type_label": "کش‌بک وفاداری",
+                "amount": abs(cashback_amt),
+                "direction": "in",
+                "date": order_date,
+            })
 
     transactions.sort(key=lambda t: t["date"] or datetime.min, reverse=True)
     return transactions
@@ -221,6 +241,8 @@ def _get_en_label(fa_label: str) -> str:
         "خرید کانفیگ": "Purchase",
         "تمدید سرویس": "Extend",
         "شارژ حساب": "Charge",
+        "هدیه شارژ": "Top-up Bonus",
+        "کش‌بک وفاداری": "Loyalty Cashback",
     }.get(fa_label, fa_label)
 
 

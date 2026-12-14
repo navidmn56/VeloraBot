@@ -51,8 +51,21 @@ from user_manager import (
     debug_coupon_state,
     COUPONS,
     add_balance,
+    resolve_category_package_discount,
 )
-from balance_system import approve_balance
+from balance_system import approve_balance, format_shortage_admin_block
+
+
+def _cancel_sms_res_safe(order_id: Optional[int]) -> None:
+    if not order_id:
+        return
+    try:
+        import main
+        sms_mgr = getattr(main, "sms_payment_manager", None)
+        if sms_mgr is not None:
+            sms_mgr.db.cancel_reservation(int(order_id))
+    except Exception:
+        pass
 from routers.force_join import check_membership
 from routers.shop import check_shop_status_and_notify, format_package_volume
 from routers.orders import (
@@ -310,31 +323,21 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
     else:
         vol = user.get('volume', 1)
         days = user.get('days', 30)
-        original_price = calculate_price(vol, days)
-        final_price = original_price
-        discount_percent = 0
-        discount_source = 'none'
+        original_price = int(calculate_price(vol, days) or 0)
+        disc_info = resolve_category_package_discount(user_id, None, full_state)
+        discount_percent = int(disc_info.get('discount_percent') or 0)
+        discount_source = disc_info.get('discount_source', 'none')
+        final_price = (
+            max(0, original_price - (original_price * discount_percent // 100))
+            if discount_percent > 0
+            else original_price
+        )
         order_type = "purchase"
         category_name = None
         category_id = None
         package_id = None
-        coupon_code = full_state.get('coupon_code')
-        coupon_applied = full_state.get('coupon_applied', False)
-        
-        if coupon_applied and coupon_code:
-            is_valid, reason = is_coupon_valid_for_user(coupon_code, user_id)
-            if is_valid:
-                coupon_obj = COUPONS.get(coupon_code)
-                discount_percent = (coupon_obj.get('discount', 0) if coupon_obj else full_state.get('coupon_discount', 0)) or 0
-                if discount_percent > 0:
-                    final_price = max(0, original_price - (original_price * discount_percent // 100))
-                    discount_source = 'coupon'
-            else:
-                logger.warning(f"⚠️ [pay_balance] Invalid coupon: {reason}")
-                if user_id in user_states:
-                    user_states[user_id].pop('coupon_code', None)
-                    user_states[user_id].pop('coupon_discount', None)
-                    user_states[user_id].pop('coupon_applied', None)
+        coupon_code = disc_info.get('coupon_code') or full_state.get('coupon_code')
+        coupon_applied = bool(disc_info.get('coupon_valid'))
         
         volume_display = (t('unlimited_b72dd6e126', lang)) if vol == 0 else f"{vol} GB"
         logger.info(f"🛒 [pay_balance] Custom purchase: {volume_display}/{days}days - price: {final_price:,}tomans")
@@ -371,24 +374,72 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             logger.warning(f"⚠️ Error sending sticker: {e}")
         
         # ==================== 3) متن + دکمه‌ها ====================
+        from services.conversion_engine import compute_shortage_topup_plan
+        shortage_plan = compute_shortage_topup_plan(balance, final_price, configs_pool.get('price_settings', {}))
+
         text = (
             t('b_insufficient_balance_b_pri_bfeaf3048a', lang, fa_parts=lambda: (f'{final_price:,}', f'{balance:,}', f'{shortage:,}'), en_parts=lambda: (f'{final_price:,}', f'{balance:,}', f'{shortage:,}'))
         )
+        if shortage_plan:
+            chg_amt = shortage_plan['charge_amount']
+            surplus_amt = shortage_plan['surplus']
+            if lang == "fa":
+                text += f"\n\n💡 <i>نیازی به شارژ کل مبلغ نیست! می‌توانید فقط <b>{chg_amt:,} تومان</b> کسری را کارت به کارت کنید تا بسته بلافاصله فعال شود.</i>"
+                if surplus_amt > 0:
+                    text += f"\nℹ️ <i>(به‌دلیل حداقل واریز مجاز، +{surplus_amt:,} تومان مازاد در کیف پول شما ذخیره می‌شود.)</i>"
+            else:
+                text += f"\n\n💡 <i>No need to pay the full amount—pay only <b>{chg_amt:,} Toman</b> below to activate automatically.</i>"
+                if surplus_amt > 0:
+                    text += f"\nℹ️ <i>(+{surplus_amt:,} Toman extra from minimum top-up rule stays in your wallet.)</i>"
+
         btn_increase = t('increase_balance_693da7ac44', lang)
         btn_main = t('main_menu_0cdd07a7cc', lang)
-        
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
+
+        kb_rows = []
+        if shortage_plan:
+            chg_amt = shortage_plan['charge_amount']
+            shortage_label = (
+                f"⚡ پرداخت فقط کسری ({chg_amt:,} تومان) و تحویل خودکار"
+                if lang == "fa"
+                else f"⚡ Pay Shortage ({chg_amt:,} T) & Auto-Activate"
+            )
+            kb_rows.append([InlineKeyboardButton(
+                text=shortage_label,
+                callback_data="pay_shortage_card",
+                style="success"
+            )])
+        full_card_label = (
+            f"💳 پرداخت کامل ({final_price:,} تومان) با کارت"
+            if lang == "fa"
+            else f"💳 Pay Full Amount ({final_price:,} T) by Card"
+        )
+        kb_rows.append([InlineKeyboardButton(
+            text=full_card_label,
+            callback_data="pay_card",
+            style="primary"
+        )])
+        back_pkg_cb = (
+            f"buy_package_{category_id}_{package_id}"
+            if (is_ready_package and category_id is not None and package_id is not None)
+            else "buy_service"
+        )
+        kb_rows.append([
+            InlineKeyboardButton(
                 text=btn_increase,
                 callback_data="increase_balance",
-                style="success"
-            )],
-            [InlineKeyboardButton(
-                text=btn_main,
-                callback_data="back_to_main",
-                style="primary"
-            )]
+            ),
+            InlineKeyboardButton(
+                text="🔙 بازگشت به بسته" if lang == "fa" else "🔙 Back to Package",
+                callback_data=back_pkg_cb,
+            ),
         ])
+        kb_rows.append([InlineKeyboardButton(
+            text=btn_main,
+            callback_data="back_to_main",
+            style="danger"
+        )])
+
+        keyboard = InlineKeyboardMarkup(inline_keyboard=kb_rows)
         
         try:
             await callback.message.answer(
@@ -542,8 +593,14 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
                             payment_label=free_lbl)
             
             record_purchase(user_id, final_price)
+            update_order(order_id, purchase_recorded=True)
             if discount_source == 'coupon':
                 consume_coupon(user_id)
+            try:
+                from services.conversion_engine import finalize_conversion_on_order_approved
+                await finalize_conversion_on_order_approved(callback.bot or bot, user_id, order_id, paid_price=final_price)
+            except Exception as _conv_err:
+                logger.warning(f"Conversion hook warning (pay_balance extend): {_conv_err}")
             
             # پاکسازی state
             if user_id in user_states:
@@ -727,8 +784,14 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
                         payment_label=free_lbl)
         
         record_purchase(user_id, final_price)
+        update_order(order_id, purchase_recorded=True)
         if discount_source == 'coupon':
             consume_coupon(user_id)
+        try:
+            from services.conversion_engine import finalize_conversion_on_order_approved
+            await finalize_conversion_on_order_approved(callback.bot or bot, user_id, order_id, paid_price=final_price)
+        except Exception as _conv_err:
+            logger.warning(f"Conversion hook warning (pay_balance purchase): {_conv_err}")
         
         if final_price > 0:
             referral_result = await check_referral_bonus(user_id)
@@ -871,8 +934,15 @@ async def admin_get_config(message: Message):
     
     update_order(order_id, status='approved', config_link=config_link,
                  approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
+    _cancel_sms_res_safe(order_id)
     record_purchase(user_id, price)
+    update_order(order_id, purchase_recorded=True)
     await check_referral_bonus(user_id)
+    try:
+        from services.conversion_engine import finalize_conversion_on_order_approved
+        await finalize_conversion_on_order_approved(message.bot or bot, user_id, order_id, paid_price=price)
+    except Exception as _conv_err:
+        logger.warning(f"Conversion hook warning (admin_get_config): {_conv_err}")
     
     await send_config_with_qr_option(user_id, order_id, volume, days, price, config_link, lang)
     
@@ -910,6 +980,7 @@ async def cancel_payment(callback: CallbackQuery):
         
         if pending_order.get('status') == 'awaiting_payment':
             update_order(pending_order['order_id'], status='cancelled')
+            _cancel_sms_res_safe(pending_order['order_id'])
             logger.info(f"Order #{pending_order['order_id']} cancelled")
             
             if log_system:
@@ -1075,6 +1146,7 @@ async def handle_receipt(message: Message):
         for old_o in old_orders:
             old_id = old_o.get('order_id')
             update_order(old_id, status='cancelled')
+            _cancel_sms_res_safe(old_id)
             logger.info(f"🗑 Old order #{old_id} was canceled because a newer order exists")
         
         try:
@@ -1208,6 +1280,9 @@ async def handle_receipt(message: Message):
     elif order_type == 'balance_charge':
         admin_text += "💰 <b>نوع: شارژ حساب</b>\n"
         admin_text += f"💳 <b>مبلغ شارژ:</b> {expected_price:,} تومان\n"
+        shortage_block = format_shortage_admin_block(pending, 'fa')
+        if shortage_block:
+            admin_text += f"━━━━━━━━━━━━━━━━━━━━━━\n{shortage_block}\n"
         
     elif order_type in ['ready_package', 'category_purchase']:
         category_name_display = category_name or "بسته آماده"
@@ -1600,6 +1675,7 @@ async def custom_payment_receipt_confirm(callback: CallbackQuery):
                 payment_method='custom_payment_receipt',
                 amount=amount,
                 approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
+    _cancel_sms_res_safe(oid)
     await update_user_receipt_review_status(order, 'approved')
     add_balance(user_id, amount)
     if log_system:
@@ -1749,6 +1825,12 @@ async def custom_payment_receipt(callback: CallbackQuery):
         text = t('b_custom_payment_order_b_use_f95ec48eee', lang, fa_parts=lambda: (f'{oid}', f'{user_id}', f'{expected_amount:,}', f'{expected_amount}'), en_parts=lambda: (f'{oid}', f'{user_id}', f'{expected_amount:,}', f'{expected_amount}'))
     else:
         text = t('b_custom_payment_order_b_use_9b42716ff6', lang, fa_parts=lambda: (f'{oid}', f'{user_id}'), en_parts=lambda: (f'{oid}', f'{user_id}'))
+
+    if order.get('is_shortage_topup'):
+        if lang == "fa":
+            text += "\n\n⚠️ <b>توجه (سفارش شارژ کسری):</b> تایید با پرداخت دلخواه فقط مبلغ واردشده را به کیف پول اضافه می‌کند و بسته مرتبط به‌صورت خودکار فعال <u>نخواهد</u> شد."
+        else:
+            text += "\n\n⚠️ <b>Note (Shortage Order):</b> Custom amount approval only credits the wallet and will <u>not</u> auto-activate the linked package."
     
     buttons = [[InlineKeyboardButton(
         text=t('cancel_a82655b92b', lang),

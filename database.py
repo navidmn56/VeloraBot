@@ -813,6 +813,7 @@ def reset_database_collections() -> None:
         'default_inbound_ids': configs_pool.get('default_inbound_ids', []),
         'auto_backup_settings': configs_pool.get('auto_backup_settings', {}),
         'package_gift_codes': configs_pool.get('package_gift_codes', {}),
+        'conversion_settings': configs_pool.get('conversion_settings', {}),
     }
     users.clear()
     orders.clear()

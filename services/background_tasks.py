@@ -1437,6 +1437,39 @@ async def github_update_monitor(bot: Optional[Bot] = None):
             await sleep_interruptible("github_update_checker", 120.0)
 
 
+async def conversion_engine_worker(bot: Optional[Bot] = None):
+    """اجرای دوره‌ای موتور افزایش نرخ تبدیل، تبدیل تست، ریکاوری سبد رهاشده و بازگشت مشتری"""
+    logger.info("Conversion & recovery engine worker started")
+    from services.conversion_engine import run_conversion_engine_cycle
+
+    await sleep_interruptible("conversion_engine", 45.0)
+
+    while True:
+        try:
+            await wait_until_task_enabled("conversion_engine")
+            force = consume_force_run("conversion_engine")
+
+            if is_task_enabled("conversion_engine") or force:
+                started = record_task_start("conversion_engine")
+                try:
+                    await run_conversion_engine_cycle(bot or get_bot())
+                    record_task_finish("conversion_engine", started)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as inner_err:
+                    record_task_finish("conversion_engine", started, str(inner_err))
+                    logger.warning(f"Conversion engine cycle warning: {inner_err}")
+
+            await sleep_interruptible("conversion_engine", get_task_interval("conversion_engine"))
+
+        except asyncio.CancelledError:
+            logger.info("Conversion engine worker canceled")
+            break
+        except Exception as e:
+            logger.error(f"Error in conversion engine worker: {e}", exc_info=True)
+            await sleep_interruptible("conversion_engine", 120.0)
+
+
 def start_background_tasks(bot: Bot) -> list[asyncio.Task]:
     """ایجاد و راه‌اندازی تمام تسک‌های پس‌زمینه با نام‌گذاری دقیق جهت مانیتورینگ"""
     set_bot(bot)
@@ -1460,6 +1493,7 @@ def start_background_tasks(bot: Bot) -> list[asyncio.Task]:
         asyncio.create_task(daily_usage_collector_worker(), name="daily_usage_collector"),
         asyncio.create_task(server_guard_worker(bot=bot), name="server_guard"),
         asyncio.create_task(github_update_monitor(bot=bot), name="github_update_checker"),
+        asyncio.create_task(conversion_engine_worker(bot=bot), name="conversion_engine"),
         asyncio.create_task(watch_pending_or_result_update(bot=bot, initial_delay=2.0), name="startup_update_result_reporter"),
     ]
 

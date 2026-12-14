@@ -257,6 +257,21 @@ TASK_DEFINITIONS: List[Dict[str, Any]] = [
         "impact_fa": "بسیار کم (درخواست سبک با ETag بدون مصرف سقف API)",
         "impact_en": "Very low (ETag conditional polling with minimal network overhead)",
     },
+    {
+        "id": "conversion_engine",
+        "essential": False,
+        "default_interval": 300,
+        "min_interval": 60,
+        "max_interval": 3600,
+        "presets": [60, 180, 300, 600, 900, 1800],
+        "icon": "🚀",
+        "name_fa": "موتور هوشمند تبدیل و ریکاوری فروش",
+        "name_en": "Conversion & Cart Recovery Engine",
+        "desc_fa": "پیگیری خودکار کاربران تست رایگان، یادآوری سبدهای رهاشده، و بازگشت مشتریان منقضی‌شده با رعایت ساعات سکوت.",
+        "desc_en": "Automatically follows up trial users, recovers abandoned checkouts, and runs win-back campaigns respecting quiet hours.",
+        "impact_fa": "کم (اجرای سبک بر اساس تنظیمات مرکز رشد ادمین)",
+        "impact_en": "Low (controlled directly from the Admin Growth Hub)",
+    },
 ]
 
 _TASK_DEF_MAP: Dict[str, Dict[str, Any]] = {t["id"]: t for t in TASK_DEFINITIONS}

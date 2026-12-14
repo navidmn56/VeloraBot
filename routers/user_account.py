@@ -9,10 +9,11 @@ import re
 import sys
 from datetime import datetime
 from typing import Any, Optional
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from aiogram import Router, F, Bot
-from aiogram.types import CallbackQuery, Message, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import CallbackQuery, Message, InlineKeyboardMarkup, InlineKeyboardButton, CopyTextButton
 from aiogram.enums import ParseMode
 
 from database import orders, configs_pool, referrals, BLACKLIST, get_valid_orders
@@ -312,6 +313,8 @@ def _build_order_details_text(order: dict, lang: str) -> str:
         "free_extend": ("تمدید رایگان", "Free renewal"),
         "balance_extend": ("کیف پول", "Wallet"),
         "custom_payment_receipt": ("کارت‌به‌کارت", "Bank transfer"),
+        "sms_card_auto": ("کارت‌به‌کارت خودکار", "Auto bank transfer"),
+        "balance_shortage_auto": ("کیف پول + پرداخت کسری", "Wallet + shortage auto-pay"),
     }
     raw_payment_method = str(order.get("payment_method") or "").strip()
     if not raw_payment_method:
@@ -403,6 +406,12 @@ def _build_order_details_text(order: dict, lang: str) -> str:
     lines.append(t('b_approved_b_d62b0021e2', lang, fa_parts=lambda: (f'{approved_at}',), en_parts=lambda: (f'{approved_at}',)))
     if parent_order_id:
         lines.append(t('b_renewal_for_b_cb99e241b4', lang, fa_parts=lambda: (f'{html.escape(str(parent_order_id))}',), en_parts=lambda: (f'{html.escape(str(parent_order_id))}',)))
+    if order.get("auto_purchase_order_id"):
+        aoid = html.escape(str(order.get("auto_purchase_order_id")))
+        lines.append(f"⚡ <b>سفارش فعال‌شده خودکار:</b> #{aoid}" if lang == "fa" else f"⚡ <b>Auto-Activated Order:</b> #{aoid}")
+    if order.get("source_shortage_order_id"):
+        soid = html.escape(str(order.get("source_shortage_order_id")))
+        lines.append(f"💳 <b>شارژ کسری مرتبط:</b> #{soid}" if lang == "fa" else f"💳 <b>Linked Shortage Top-Up:</b> #{soid}")
     if rejection:
         lines.append(t('b_rejection_reason_b_e8ed3647cc', lang, fa_parts=lambda: (f'{rejection}',), en_parts=lambda: (f'{rejection}',)))
     if order_type != "balance_charge":
@@ -727,11 +736,56 @@ async def invite_friends(callback: CallbackQuery):
     logger.debug(f"User {user_id} views their invite link - referral count: {ref_count} - reward: {referral_bonus:,}")
 
     text = t('b_invite_friends_b_your_invi_8b6ba2592b', lang, fa_parts=lambda: (f"{premium_emoji('invite', '👥')}", f"{premium_emoji('link', '🔗')}", f'{link}', f"{premium_emoji('gift', '🎁')}", f'{referral_bonus:,}', f"{premium_emoji('users', '👥')}", f'{ref_count}'), en_parts=lambda: (f"{premium_emoji('invite', '👥')}", f"{premium_emoji('link', '🔗')}", f'{link}', f"{premium_emoji('gift', '🎁')}", f'{referral_bonus:,}', f"{premium_emoji('users', '👥')}", f'{ref_count}'))
+
+    try:
+        from services.conversion_engine import get_conversion_settings
+        two_ref = get_conversion_settings().get("two_sided_referral", {}) or {}
+        if two_ref.get("enabled"):
+            inv_pct = int(two_ref.get("invitee_discount_percent") or 0)
+            inv_bonus = int(two_ref.get("invitee_bonus_toman") or 0)
+            gift_parts = []
+            if inv_pct > 0:
+                gift_parts.append(f"{inv_pct}٪ تخفیف خرید اول" if lang == "fa" else f"{inv_pct}% off first purchase")
+            if inv_bonus > 0:
+                gift_parts.append(f"{inv_bonus:,} تومان اعتبار هدیه" if lang == "fa" else f"{inv_bonus:,} Toman welcome credit")
+            if gift_parts:
+                joined_gifts = " + ".join(gift_parts)
+                if lang == "fa":
+                    text += f"\n🎉 <b>هدیه برای دوستانت:</b> هر کسی با لینک تو بیاد <b>{joined_gifts}</b> می‌گیره!"
+                else:
+                    text += f"\n🎉 <b>Gift for Your Friends:</b> Anyone joining via your link gets <b>{joined_gifts}</b>!"
+    except Exception:
+        pass
+
+    share_msg = (
+        "🚀 یک VPN سریع و پایدار با تحویل آنی و امکان تست رایگان! از لینک من وارد شو:"
+        if lang == "fa"
+        else "🚀 Fast, reliable VPN with instant delivery & free trial! Join with my invite link:"
+    )
+    share_url = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(share_msg, safe='')}"
+    invite_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="📤 ارسال سریع به دوستان" if lang == "fa" else "📤 Share with Friends",
+            url=share_url,
+            style="success",
+        )],
+        [InlineKeyboardButton(
+            text="📋 کپی لینک دعوت" if lang == "fa" else "📋 Copy Invite Link",
+            copy_text=CopyTextButton(text=link),
+            style="primary",
+        )],
+        [InlineKeyboardButton(
+            text=t('back_14968ad63f', lang),
+            callback_data="back_to_main",
+            style="danger",
+        )],
+    ])
+
     try:
         await callback.message.delete()
     except Exception as e:
         logger.debug(f"Failed to delete the previous message: {e}")
-    await callback.message.answer(text, reply_markup=get_back_only_keyboard(lang), parse_mode=ParseMode.HTML)
+    await callback.message.answer(text, reply_markup=invite_kb, parse_mode=ParseMode.HTML)
 
     await safe_answer(callback)
 

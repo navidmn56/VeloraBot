@@ -465,7 +465,7 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
     await update_user_receipt_review_status(order, 'approved')
     
     await check_referral_bonus(uid)
-    if order.get('discount_source') not in ('category', 'none'):
+    if order.get('discount_source') == 'coupon':
         coupon_consumed = consume_coupon(uid)
     else:
         coupon_consumed = False
@@ -600,6 +600,11 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
                 pass
             
             await send_sticker(uid, 'order_approved', '✅')
+            try:
+                from services.conversion_engine import finalize_conversion_on_order_approved
+                await finalize_conversion_on_order_approved(bot, uid, oid, paid_price=price)
+            except Exception as _conv_err:
+                logger.warning(f"Conversion hook warning (confirm_approve_package extend): {_conv_err}")
             
             success_text = t('b_service_extended_successfu_220b88ae9b', lang)
             
@@ -695,6 +700,11 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
                 pass
             
             await send_config_with_qr_option(uid, oid, vol, days, price, sub, lang)
+            try:
+                from services.conversion_engine import finalize_conversion_on_order_approved
+                await finalize_conversion_on_order_approved(bot, uid, oid, paid_price=price)
+            except Exception as _conv_err:
+                logger.warning(f"Conversion hook warning (confirm_approve_package new): {_conv_err}")
             
             try:
                 await bot.send_message(
@@ -946,7 +956,7 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
     _cancel_sms_reservation_safe(oid)
     await update_user_receipt_review_status(order, 'approved')
     
-    if order.get('discount_source') not in ('category', 'none'):
+    if order.get('discount_source') == 'coupon':
         coupon_consumed = consume_coupon(uid)
         if coupon_consumed:
             logger.info(f"🏷️ Coupon for order #{oid} consumed")
@@ -998,6 +1008,11 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
             success = False
         
         if success:
+            try:
+                from services.conversion_engine import finalize_conversion_on_order_approved
+                await finalize_conversion_on_order_approved(bot, uid, oid, paid_price=price)
+            except Exception as _conv_err:
+                logger.warning(f"Conversion hook warning (confirm_approve_with_inbound extend): {_conv_err}")
             if uid in user_states:
                 user_states[uid].pop('is_extend', None)
                 user_states[uid].pop('extend_order_id', None)
@@ -1105,6 +1120,11 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
             )
             
             await send_config_with_qr_option(uid, oid, vol, days, price, sub, lang)
+            try:
+                from services.conversion_engine import finalize_conversion_on_order_approved
+                await finalize_conversion_on_order_approved(bot, uid, oid, paid_price=price)
+            except Exception as _conv_err:
+                logger.warning(f"Conversion hook warning (confirm_approve_with_inbound new): {_conv_err}")
             
             try:
                 await bot.send_message(
@@ -1432,6 +1452,11 @@ async def _approve_direct_impl(callback: CallbackQuery, order_id: int):
             lang = get_user(user_id).get('lang', 'fa')
             
             await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
+            try:
+                from services.conversion_engine import finalize_conversion_on_order_approved
+                await finalize_conversion_on_order_approved(bot, user_id, order_id, paid_price=price)
+            except Exception as _conv_err:
+                logger.warning(f"Conversion hook warning (approve_direct): {_conv_err}")
             
             try:
                 await bot.send_message(user_id,
@@ -2303,6 +2328,19 @@ async def cancel_order_admin(callback: CallbackQuery):
     user_name_raw = user_info.get('name', f'کاربر_{user_id}')
     user_name_escaped = html.escape(user_name_raw)
     text = t('b_cancel_order_by_admin_b_us_78aa3d5d2f', lang, fa_parts=lambda: (f'{order_id}', f'{user_name_escaped}', f'{user_id}', f"{order.get('volume', 0)}", f"{order.get('days', 0)}", f"{order.get('price', 0):,}", f"{order.get('status', 'نامشخص')}"), en_parts=lambda: (f'{order_id}', f'{user_name_escaped}', f'{user_id}', f"{order.get('volume', 0)}", f"{order.get('days', 0)}", f"{order.get('price', 0):,}", f"{order.get('status', 'Unknown')}"))
+    will_refund = (order.get('status') == 'approved' and order.get('type') != 'balance_charge')
+    if lang == "fa":
+        text += (
+            f"\n\n💰 <i>پس از تایید لغو، مبلغ <b>{int(order.get('price') or 0):,} تومان</b> به کیف پول کاربر بازگردانده می‌شود.</i>"
+            if will_refund
+            else "\n\nℹ️ <i>این سفارش هنوز تایید نهایی نشده یا از نوع شارژ است؛ با لغو آن، مبلغی به کیف پول کاربر اضافه <b>نمی‌شود</b>.</i>"
+        )
+    else:
+        text += (
+            f"\n\n💰 <i>Confirming cancellation will refund <b>{int(order.get('price') or 0):,} Toman</b> to the user's wallet.</i>"
+            if will_refund
+            else "\n\nℹ️ <i>No balance will be refunded for unapproved or top-up orders.</i>"
+        )
     
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -2360,30 +2398,24 @@ async def confirm_cancel_order_admin(callback: CallbackQuery):
         coupon_code = user_state.get('coupon_code')
         coupon_applied = True
     old_status = order.get('status', 'unknown')
-    price = order.get('price', 0)
+    if old_status in ('cancelled', 'rejected', 'deleted'):
+        await callback.answer(
+            "⚠️ این سفارش قبلاً لغو یا رد شده است." if lang == "fa" else "⚠️ Order is already cancelled or rejected.",
+            show_alert=True,
+        )
+        return
+
+    price = int(order.get('price', 0) or 0)
     volume = order.get('volume', 0)
     days = order.get('days', 0)
     order_type = order.get('type', 'purchase')
-    should_refund = False
-    refund_amount = 0
-    if old_status == 'approved':
-        should_refund = True
-        refund_amount = price
-        logger.info(f"💰 Order #{order_id} had been approved - returned {price:,}tomans")
-    
-    elif old_status == 'pending':
-        should_refund = True
-        refund_amount = price
-        logger.info(f"💰 Order #{order_id} awaiting approval (receipt sent) - refunded {price:,}tomans")
-    
-    elif old_status == 'pending_balance_charge':
-        should_refund = True
-        refund_amount = price
-        logger.info(f"💰 Order #{order_id} top-up request - refund {price:,}tomans")
-    elif old_status == 'awaiting_payment':
-        should_refund = False
-        refund_amount = 0
-        logger.info(f"ℹ️ Order #{order_id} is awaiting payment - no balance will be refunded")
+    # Only refund approved paid service orders (never unapproved receipts or balance_charge orders)
+    should_refund = bool(old_status == 'approved' and order_type != 'balance_charge' and price > 0)
+    refund_amount = price if should_refund else 0
+    if should_refund:
+        logger.info(f"💰 Order #{order_id} had been approved - returning {refund_amount:,} tomans")
+    else:
+        logger.info(f"ℹ️ Order #{order_id} cancelled without wallet refund (status={old_status}, type={order_type})")
     update_order(order_id, status='cancelled')
     _cancel_sms_reservation_safe(order_id)
     
@@ -2450,6 +2482,8 @@ async def confirm_cancel_order_admin(callback: CallbackQuery):
         user_id)
     if old_status == 'awaiting_payment':
         refund_status = "❌ کاربر هنوز پرداختی انجام نداده بود - موجودی برگشت داده نشد"
+    elif old_status in ('pending', 'pending_balance_charge'):
+        refund_status = "ℹ️ فیش تایید نشده بود - بدون تغییر موجودی"
     elif should_refund:
         refund_status = f"✅ موجودی کاربر برگشت داده شد ({refund_amount:,} تومان)"
     else:
@@ -2614,6 +2648,11 @@ async def _fulfill_vpn_order_impl(
 
         _finalize_coupon_and_referral()
         await check_referral_bonus(user_id)
+        try:
+            from services.conversion_engine import finalize_conversion_on_order_approved
+            await finalize_conversion_on_order_approved(bot, user_id, order_id, paid_price=price)
+        except Exception as _conv_err:
+            logger.warning(f"Conversion hook warning (fulfill_vpn_order extend): {_conv_err}")
 
         if user_id in user_states and isinstance(user_states[user_id], dict):
             for k in ("is_extend", "extend_order_id", "current_volume", "current_days"):
@@ -2660,6 +2699,11 @@ async def _fulfill_vpn_order_impl(
         )
         _finalize_coupon_and_referral()
         await check_referral_bonus(user_id)
+        try:
+            from services.conversion_engine import finalize_conversion_on_order_approved
+            await finalize_conversion_on_order_approved(bot, user_id, order_id, paid_price=price)
+        except Exception as _conv_err:
+            logger.warning(f"Conversion hook warning (fulfill_vpn_order wg): {_conv_err}")
 
         await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
         try:
@@ -2711,6 +2755,11 @@ async def _fulfill_vpn_order_impl(
         update_order(order_id, **update_fields)
         _finalize_coupon_and_referral()
         await check_referral_bonus(user_id)
+        try:
+            from services.conversion_engine import finalize_conversion_on_order_approved
+            await finalize_conversion_on_order_approved(bot, user_id, order_id, paid_price=price)
+        except Exception as _conv_err:
+            logger.warning(f"Conversion hook warning (fulfill_vpn_order xui): {_conv_err}")
 
         await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
         try:

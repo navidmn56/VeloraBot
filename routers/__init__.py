@@ -495,6 +495,11 @@ from routers.admin_updater import (
     bot_update_force,
     bot_update_dismiss,
 )
+from routers.admin_growth import (
+    router as admin_growth_router,
+    set_bot as set_admin_growth_bot,
+    admin_growth_hub,
+)
 
 
 def set_bot_for_all_routers(bot: Bot):
@@ -517,6 +522,7 @@ def set_bot_for_all_routers(bot: Bot):
     set_admin_orders_bot(bot)
     set_admin_tasks_bot(bot)
     set_admin_updater_bot(bot)
+    set_admin_growth_bot(bot)
 
 
 __all__ = [
@@ -534,6 +540,9 @@ __all__ = [
     "task_mgr_server_check",
     "admin_updater_router",
     "set_admin_updater_bot",
+    "admin_growth_router",
+    "set_admin_growth_bot",
+    "admin_growth_hub",
     "bot_update_menu",
     "bot_update_now",
     "bot_update_force",

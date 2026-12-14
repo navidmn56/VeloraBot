@@ -204,22 +204,41 @@ def _is_safe_broadcast_url(raw_url: str) -> bool:
     )
 
 
-def _broadcast_recipient_ids() -> list:
-    recipient_ids = []
-    for stored_id, user_data in users.items():
-        try:
-            user_id = int(stored_id)
-        except (TypeError, ValueError):
-            continue
-        if user_id <= 0 or user_id in BLACKLIST or str(user_id) in BLACKLIST:
-            continue
-        if isinstance(user_data, dict):
-            if user_data.get("is_active") is False:
+_BROADCAST_SEGMENTS = {
+    "all": ("👥 همه کاربران", "👥 All Users"),
+    "leads": ("🆕 استارت‌زده ولی نخریده", "🆕 Leads (No Purchase)"),
+    "trial_no_buy": ("🧪 تست گرفته ولی نخریده", "🧪 Trial Non-Buyers"),
+    "churned": ("💤 منقضی / بدون سرویس فعال", "💤 Churned / Expired"),
+    "active_buyers": ("⭐ مشتریان فعال", "⭐ Active Subscribers"),
+    "has_balance": ("💰 دارای موجودی کیف پول", "💰 Users with Wallet Balance"),
+}
+
+
+def _get_segment_label(segment: str, lang: str = "fa") -> str:
+    pair = _BROADCAST_SEGMENTS.get(segment) or _BROADCAST_SEGMENTS["all"]
+    return pair[0] if lang == "fa" else pair[1]
+
+
+def _broadcast_recipient_ids(segment: str = "all") -> list:
+    try:
+        from services.conversion_engine import get_segment_user_ids
+        return get_segment_user_ids(segment)
+    except Exception:
+        recipient_ids = []
+        for stored_id, user_data in users.items():
+            try:
+                user_id = int(stored_id)
+            except (TypeError, ValueError):
                 continue
-            if user_data.get("registration_status") in {"cancelled", "rejected"}:
+            if user_id <= 0 or user_id in BLACKLIST or str(user_id) in BLACKLIST:
                 continue
-        recipient_ids.append(user_id)
-    return list(dict.fromkeys(recipient_ids))
+            if isinstance(user_data, dict):
+                if user_data.get("is_active") is False:
+                    continue
+                if user_data.get("registration_status") in {"cancelled", "rejected"}:
+                    continue
+            recipient_ids.append(user_id)
+        return list(dict.fromkeys(recipient_ids))
 
 
 def _broadcast_keyboard(
@@ -609,19 +628,28 @@ async def _is_admin_broadcasting(message: Message) -> bool:
 @router.callback_query(F.data == "admin_broadcast")
 @admin_only
 async def admin_broadcast_start(callback: CallbackQuery):
-    """شروع ارسال پیام همگانی با انتخاب نوع"""
+    """شروع ارسال پیام همگانی با انتخاب گروه مخاطب (بخش‌بندی هوشمند)"""
     lang = get_user(callback.from_user.id).get('lang', 'fa')
-    
-    text = t('b_broadcast_message_b_select_be5f0d2a0f', lang)
-    
-    buttons = [
-        [InlineKeyboardButton(text=t('text_f2e36ab0e8', lang), callback_data="broadcast_type_text")],
-        [InlineKeyboardButton(text=t('photo_b8d47e3a2a', lang), callback_data="broadcast_type_photo")],
-        [InlineKeyboardButton(text=t('file_86a40c11c8', lang), callback_data="broadcast_type_file")],
-        [InlineKeyboardButton(text=t('audio_f6dac719fd', lang), callback_data="broadcast_type_audio")],
-        [InlineKeyboardButton(text=t('cancel_ed04d2e1eb', lang), callback_data="admin_panel")]
-    ]
-    
+
+    text = (
+        "📢 <b>ارسال پیام همگانی هدفمند</b>\n\n"
+        "ابتدا گروه مخاطبان مورد نظر خود را انتخاب کنید:"
+        if lang == "fa"
+        else "📢 <b>Segmented Broadcast</b>\n\nFirst select your target audience segment:"
+    )
+
+    buttons = []
+    for seg_key in _BROADCAST_SEGMENTS:
+        cnt = len(_broadcast_recipient_ids(seg_key))
+        lbl = _get_segment_label(seg_key, lang)
+        buttons.append([InlineKeyboardButton(
+            text=f"{lbl} ({cnt:,})",
+            callback_data=f"broadcast_seg_{seg_key}",
+            style="primary" if seg_key != "all" else "success",
+        )])
+
+    buttons.append([InlineKeyboardButton(text=t('cancel_ed04d2e1eb', lang), callback_data="admin_panel", style="danger")])
+
     await callback.message.edit_text(
         text,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
@@ -630,15 +658,71 @@ async def admin_broadcast_start(callback: CallbackQuery):
     await safe_answer(callback)
 
 
+@router.callback_query(F.data.startswith("broadcast_seg_"))
+@admin_only
+async def broadcast_segment_selected(callback: CallbackQuery):
+    """انتخاب نوع محتوای برودکست پس از انتخاب گروه هدف"""
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get('lang', 'fa')
+    segment = callback.data.replace("broadcast_seg_", "", 1)
+    if segment not in _BROADCAST_SEGMENTS:
+        segment = "all"
+
+    cnt = len(_broadcast_recipient_ids(segment))
+    if cnt == 0:
+        await safe_answer(
+            callback,
+            "⚠️ در حال حاضر کاربری در این گروه وجود ندارد." if lang == "fa" else "⚠️ No users match this segment right now.",
+            alert=True,
+        )
+        return
+
+    user_states[admin_id] = {
+        'selected_segment': segment,
+        'timestamp': now_tehran_iso(),
+    }
+
+    seg_label = _get_segment_label(segment, lang)
+    base_text = t('b_broadcast_message_b_select_be5f0d2a0f', lang)
+    header = (
+        f"🎯 <b>گروه هدف:</b> {html.escape(seg_label)} (<code>{cnt:,}</code> نفر)\n\n"
+        if lang == "fa"
+        else f"🎯 <b>Target Segment:</b> {html.escape(seg_label)} (<code>{cnt:,}</code> users)\n\n"
+    )
+    text = header + base_text
+
+    buttons = [
+        [InlineKeyboardButton(text=t('text_f2e36ab0e8', lang), callback_data="broadcast_type_text")],
+        [InlineKeyboardButton(text=t('photo_b8d47e3a2a', lang), callback_data="broadcast_type_photo")],
+        [InlineKeyboardButton(text=t('file_86a40c11c8', lang), callback_data="broadcast_type_file")],
+        [InlineKeyboardButton(text=t('audio_f6dac719fd', lang), callback_data="broadcast_type_audio")],
+        [InlineKeyboardButton(
+            text="🔙 تغییر گروه هدف" if lang == "fa" else "🔙 Change Segment",
+            callback_data="admin_broadcast",
+            style="danger",
+        )],
+    ]
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode=ParseMode.HTML,
+    )
+    await safe_answer(callback)
+
+
 @router.callback_query(F.data.startswith("broadcast_type_"))
 @admin_only
 async def broadcast_type_selected(callback: CallbackQuery):
     """انتخاب نوع پیام همگانی"""
+    admin_id = callback.from_user.id
     broadcast_type = callback.data.replace("broadcast_type_", "")
-    lang = get_user(callback.from_user.id).get('lang', 'fa')
-    user_states[callback.from_user.id] = {
+    lang = get_user(admin_id).get('lang', 'fa')
+    prev_segment = (user_states.get(admin_id, {}) or {}).get('selected_segment', 'all')
+    user_states[admin_id] = {
         'awaiting_broadcast': True,
         'broadcast_type': broadcast_type,
+        'broadcast_segment': prev_segment,
         'timestamp': now_tehran_iso()
     }
     
@@ -882,11 +966,13 @@ async def admin_broadcast_send(message: Message):
         await message.reply(t('unknown_message_type_8e34c38996', lang))
         return
         
-    recipient_count = len(_broadcast_recipient_ids())
+    segment = state.get('broadcast_segment', 'all')
+    recipient_count = len(_broadcast_recipient_ids(segment))
     audio_subtype_value = locals().get('audio_subtype', None)
 
     broadcast_data = {
         'type': broadcast_type,
+        'segment': segment,
         'media': media_content,
         'caption': caption,
         'parse_mode': parse_mode,
@@ -1094,7 +1180,13 @@ async def preview_broadcast(callback: CallbackQuery):
         'audio': '🎵 موزیک' if subtype != 'voice' else '🎤 ویس'
     }.get(broadcast_type, broadcast_type)
     
+    seg_label = _get_segment_label(broadcast_data.get('segment', 'all'), lang)
     preview_header = t('b_broadcast_preview_b_target_836ad052b6', lang, fa_parts=lambda: (f'{users_count}', f'{type_display}'), en_parts=lambda: (f'{users_count}', f'{type_display}'))
+    preview_header += (
+        f"\n🎯 <b>گروه هدف:</b> {html.escape(seg_label)}"
+        if lang == "fa"
+        else f"\n🎯 <b>Segment:</b> {html.escape(seg_label)}"
+    )
     
     bot_inst = callback.bot or get_bot()
     try:
@@ -1249,7 +1341,8 @@ async def confirm_broadcast(callback: CallbackQuery):
     sent_count = 0
     failed_count = 0
     failed_users = []
-    users_list = _broadcast_recipient_ids()
+    segment = broadcast_data.get('segment', 'all')
+    users_list = _broadcast_recipient_ids(segment)
     total_users = len(users_list)
     
     broadcast_type = broadcast_data.get('type', 'text')

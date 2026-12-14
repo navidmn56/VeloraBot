@@ -316,6 +316,12 @@ async def refresh_optional_channel_membership(user_id: int, force: bool = False)
             users[uid]['optional_channel_joined'] = is_joined
             users[uid]['updated_at'] = now_tehran_iso()
             schedule_file_save('users', delay=1.0)
+        if is_joined:
+            try:
+                from services.conversion_engine import try_grant_optional_channel_reward
+                await try_grant_optional_channel_reward(bot_inst, user_id, is_joined=True, notify_user=True)
+            except Exception as rew_err:
+                logger.debug(f"Optional channel reward check warning for {user_id}: {rew_err}")
         return is_joined
     except Exception as e:
         logger.debug(f"Optional channel silent check failed for user {user_id} ({chat_ref}): {e}")
@@ -1323,3 +1329,80 @@ async def show_verification_page(message: Message, user_id: int, lang: str = "fa
     
     keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
     await message.answer(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+
+
+@router.callback_query(F.data == "claim_optional_channel_reward")
+async def claim_optional_channel_reward(callback: CallbackQuery):
+    """بررسی آنی عضویت در کانال اختیاری و اعطای پاداش یک‌بارمصرف به کاربر."""
+    user_id = callback.from_user.id
+    user = get_user(user_id)
+    lang = user.get('lang', 'fa')
+
+    settings = configs_pool.get('force_join_settings', {}) or {}
+    opt = settings.get('optional_channel', {}) or {}
+    if not (opt.get('enabled') and opt.get('url')):
+        await safe_answer(
+            callback,
+            "ℹ️ در حال حاضر کانال فعالی برای این بخش ثبت نشده است." if lang == "fa" else "ℹ️ No optional channel is currently active.",
+            alert=True,
+        )
+        return
+
+    if user.get('optional_channel_reward_granted'):
+        await safe_answer(
+            callback,
+            "✅ هدیه عضویت در کانال قبلاً برای شما فعال شده است!" if lang == "fa" else "✅ You have already claimed your channel join gift!",
+            alert=True,
+        )
+        return
+
+    is_joined = await refresh_optional_channel_membership(user_id, force=True)
+    if is_joined:
+        from services.conversion_engine import (
+            get_conversion_settings,
+            try_grant_optional_channel_reward,
+        )
+        reward_cfg = get_conversion_settings().get('optional_channel_reward', {}) or {}
+        if not reward_cfg.get('enabled'):
+            await safe_answer(
+                callback,
+                "✅ عضویت شما تایید شد! ممنون از همراهی‌تون." if lang == "fa" else "✅ Membership verified! Thanks for joining.",
+                alert=True,
+            )
+            return
+        if not get_user(user_id).get('optional_channel_reward_granted'):
+            await try_grant_optional_channel_reward(
+                callback.bot or _bot,
+                user_id,
+                is_joined=True,
+                notify_user=True,
+            )
+        if get_user(user_id).get('optional_channel_reward_granted'):
+            await safe_answer(
+                callback,
+                "🎉 عضویت شما تایید شد و هدیه‌تون ارسال گردید!" if lang == "fa" else "🎉 Membership verified! Your gift has been unlocked!",
+                alert=True,
+            )
+        else:
+            await safe_answer(
+                callback,
+                "✅ عضویت شما تایید شد!" if lang == "fa" else "✅ Membership verified!",
+                alert=True,
+            )
+        try:
+            import main
+            if hasattr(main, "get_main_keyboard"):
+                is_admin = (user_id == getattr(main, "ADMIN_ID_INT", 0))
+                await callback.message.edit_reply_markup(
+                    reply_markup=main.get_main_keyboard(is_admin, lang, user_id)
+                )
+        except Exception:
+            pass
+    else:
+        await safe_answer(
+            callback,
+            "⚠️ هنوز عضویت شما در کانال شناسایی نشد. لطفاً ابتدا روی دکمه عضویت بزنید، عضو کانال شوید و سپس دوباره امتحان کنید."
+            if lang == "fa"
+            else "⚠️ You haven't joined the channel yet. Please join using the channel button first, then tap again.",
+            alert=True,
+        )

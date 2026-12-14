@@ -77,7 +77,9 @@ from user_manager import (
     consume_coupon,
     debug_coupon_state,
     record_purchase,
+    resolve_category_package_discount,
 )
+from utils.payment_guard import payment_guard, PaymentInProgressError
 from routers.force_join import check_membership
 from routers.shop import (
     check_shop_status_and_notify,
@@ -1124,6 +1126,71 @@ async def extend_service_start(callback: CallbackQuery):
     await buy_service(callback)
 
 
+@router.callback_query(F.data.startswith("quick_extend_same_"))
+async def quick_extend_same(callback: CallbackQuery):
+    """تمدید ۱-کلیک همان بسته قبلی از پیام هشدار یا بازگشت"""
+    user_id = callback.from_user.id
+    lang = get_user(user_id).get('lang', 'fa')
+    parts = callback.data.split("_")
+    try:
+        order_id = int(parts[3])
+        category_id = int(parts[4])
+        package_id = int(parts[5])
+    except (ValueError, IndexError):
+        await safe_answer(callback, t('i18n_process_error', lang), alert=True)
+        return
+
+    if user_id in BLACKLIST:
+        await notify_blacklisted_user(user_id)
+        await callback.answer(t('access_blocked_96a5fa848b', lang), show_alert=True)
+        return
+    if not await check_membership(user_id):
+        await callback.answer(t('please_verify_your_membershi_28b48b1f0b', lang), show_alert=True)
+        return
+    if not await check_shop_status_and_notify(user_id, callback, short_alert=True):
+        return
+
+    can_purchase, msg = can_user_purchase(user_id)
+    if not can_purchase:
+        await callback.answer(msg if lang == "fa" else t('i18n_pending_admin_approval', lang), show_alert=True)
+        return
+
+    order = orders.get(str(order_id))
+    if not order or order.get('user_id') != user_id:
+        await callback.answer(t('order_not_found_075d800b08', lang), show_alert=True)
+        return
+    if order.get('status') not in ['approved', 'inactive']:
+        await callback.answer(t('this_service_cannot_be_exten_b6a29e23a8', lang), show_alert=True)
+        return
+    if _is_test_order_record(order):
+        await callback.answer(t('cannot_extend_trial_service_a01c6c06a4', lang), show_alert=True)
+        return
+
+    panel_ok, resolved_email = await _prepare_extend_order_in_panel(order_id, order)
+    if not panel_ok:
+        await callback.answer(t('this_service_cannot_be_exten_9962a37f5b', lang), show_alert=True)
+        return
+
+    old_state = user_states.get(user_id, {})
+    new_state = {
+        'extend_order_id': order_id,
+        'current_volume': order.get('volume', 0),
+        'current_days': order.get('days', 0),
+        'email': resolved_email,
+        'is_extend': True,
+        'timestamp': now_tehran_iso(),
+    }
+    if old_state.get('coupon_applied') and old_state.get('coupon_code'):
+        new_state['coupon_code'] = old_state['coupon_code']
+        new_state['coupon_discount'] = old_state.get('coupon_discount', 0)
+        new_state['coupon_applied'] = True
+    user_states[user_id] = new_state
+
+    from routers.shop import buy_specific_package
+    pkg_cb = callback.model_copy(update={'data': f"buy_package_{category_id}_{package_id}"})
+    await buy_specific_package(pkg_cb)
+
+
 # ==============================================================================
 # Service Purchase & Checkout Handlers
 # ==============================================================================
@@ -1203,28 +1270,24 @@ async def buy_service(callback: CallbackQuery):
     logger.info(f"🔍 [buy_service] coupon: code={coupon_code}, applied={coupon_applied}, discount={coupon_discount}")
     logger.info(f"🔍 [buy_service] renewal: is_extend={is_extend}, extend_order_id={extend_order_id}")
     logger.info(f"🔍 [buy_service] volume/days: {vol}GB / {days}days")
-    discount_percent = 0
-    final_price = original_price
-    
-    if coupon_applied and coupon_code:
-        is_valid, reason = is_coupon_valid_for_user(coupon_code, user_id)
-        if is_valid:
-            discount_percent = coupon_discount
-            if discount_percent > 0:
-                final_price = original_price - (original_price * discount_percent // 100)
-                logger.info(f"🏷️ [buy_service] Discount {discount_percent}% applied: {original_price:,} → {final_price:,}")
-        else:
-            logger.warning(f"⚠️ [buy_service] Invalid coupon: {reason}")
-            if user_id in user_states:
-                user_states[user_id].pop('coupon_code', None)
-                user_states[user_id].pop('coupon_discount', None)
-                user_states[user_id].pop('coupon_applied', None)
-            coupon_applied = False
-    if coupon_applied and coupon_code and discount_percent > 0:
+    disc_info = resolve_category_package_discount(user_id, None, full_state)
+    discount_percent = int(disc_info.get('discount_percent') or 0)
+    discount_source = disc_info.get('discount_source', 'none')
+    final_price = (
+        max(0, original_price - (original_price * discount_percent // 100))
+        if discount_percent > 0
+        else original_price
+    )
+    if disc_info.get('coupon_valid') and disc_info.get('coupon_code'):
+        coupon_code = disc_info['coupon_code']
+        coupon_applied = True
+        coupon_discount = disc_info.get('coupon_effective_discount', discount_percent)
         user_states[user_id]['coupon_code'] = coupon_code
         user_states[user_id]['coupon_applied'] = True
-        user_states[user_id]['coupon_discount'] = discount_percent
+        user_states[user_id]['coupon_discount'] = coupon_discount
         logger.info(f"🏷️ [buy_service] Coupon {coupon_code} in user_states for user {user_id} preserved")
+    else:
+        coupon_applied = False
     
     balance = user.get('balance', 0)
     ready_enabled = READY_PACKAGES.get('enabled', True)
@@ -1354,6 +1417,7 @@ async def buy_service(callback: CallbackQuery):
         'price': final_price,
         'original_price': original_price,
         'discount_percent': discount_percent,
+        'discount_source': discount_source,
         'is_ready_package': False,
         'current_page': 'purchase',
         'payment_ready': True,
@@ -1363,7 +1427,7 @@ async def buy_service(callback: CallbackQuery):
     if coupon_applied and coupon_code and discount_percent > 0:
         user_states[user_id]['coupon_code'] = coupon_code
         user_states[user_id]['coupon_applied'] = True
-        user_states[user_id]['coupon_discount'] = discount_percent
+        user_states[user_id]['coupon_discount'] = coupon_discount
         logger.info(f"🏷️ [buy_service] Coupon {coupon_code} in user_states for user {user_id} preserved")
     if is_extend and extend_order_id:
         user_states[user_id]['is_extend'] = True
@@ -1375,8 +1439,37 @@ async def buy_service(callback: CallbackQuery):
     if discount_percent > 0 and final_price != original_price:
         discount_text = t('b_discounted_price_b_toman_o_17c3cb6633', lang, fa_parts=lambda: (f"{premium_emoji('gift', '🏷️')}", f'{final_price:,}', f'{discount_percent}'), en_parts=lambda: (f"{premium_emoji('gift', '🏷️')}", f'{final_price:,}', f'{discount_percent}'))
     text = t('purchase_service_volume_gb_d_d95d0909aa', lang, fa_parts=lambda: (f"{premium_emoji('rocket', '🛒')}", f"{premium_emoji('config', '📦')}", f'{vol}', f"{premium_emoji('time', '⏱')}", f'{days}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}'), en_parts=lambda: (f"{premium_emoji('rocket', '🛒')}", f"{premium_emoji('config', '📦')}", f'{vol}', f"{premium_emoji('time', '⏱')}", f'{days}', f"{premium_emoji('money', '💰')}", f'{original_price:,}', f'{discount_text}', f"{premium_emoji('wallet', '💰')}", f'{balance:,}'))
-    
+    if disc_info.get('banner_mode') == 'auto_offer' and disc_info.get('auto_offer'):
+        try:
+            from services.conversion_engine import format_auto_offer_banner
+            offer_banner = format_auto_offer_banner(disc_info.get('auto_offer'), lang=lang)
+            if offer_banner:
+                text += f"\n{offer_banner}"
+        except Exception:
+            pass
+
+    from services.conversion_engine import compute_shortage_topup_plan
+    shortage_plan = compute_shortage_topup_plan(balance, final_price, configs_pool.get('price_settings', {}))
     keyboard = get_purchase_keyboard(vol, days, lang)
+    if shortage_plan:
+        chg_amt = shortage_plan['charge_amount']
+        shortage_btn_txt = (
+            f"⚡ پرداخت مابقی ({chg_amt:,} تومان) و تحویل خودکار"
+            if lang == "fa"
+            else f"⚡ Pay Remaining ({chg_amt:,} T) & Auto-Activate"
+        )
+        if shortage_plan['surplus'] > 0:
+            if lang == "fa":
+                text += f"\nℹ️ <i>به‌دلیل حداقل واریز، پرداخت کسری <b>{chg_amt:,} تومان</b> است (+{shortage_plan['surplus']:,} تومان مازاد در کیف پول می‌ماند).</i>"
+            else:
+                text += f"\nℹ️ <i>Due to minimum transfer, remaining payment is <b>{chg_amt:,} T</b> (+{shortage_plan['surplus']:,} T saved in wallet).</i>"
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(
+                text=shortage_btn_txt,
+                callback_data="pay_shortage_card",
+                style="success",
+            )]] + list(keyboard.inline_keyboard)
+        )
     
     await safe_edit_or_send_text(
         callback,
@@ -1464,408 +1557,478 @@ async def pay_card(callback: CallbackQuery):
         return
     user = get_user(user_id)
     lang = user.get('lang', 'fa')
-    
-    current_user_state = user_states.get(user_id, {})
-    if not is_valid_checkout_state(current_user_state):
-        logger.warning(f"⚠️ [pay_card] Payment rejected; purchase state is invalid or stale (user {user_id})")
-        await reject_expired_checkout(callback, lang)
-        return
 
-    save_coupon_to_user_db(user_id)
-    
-    is_extend = current_user_state.get('is_extend', False)
-    extend_order_id = current_user_state.get('extend_order_id')
-    current_volume = current_user_state.get('current_volume', 0)
-    current_days = current_user_state.get('current_days', 0)
-    
-    full_state = current_user_state
-    
-    logger.info(f"🔍 [pay_card] complete STATE: {current_user_state}")
-    logger.info(f"🔍 [pay_card] is_extend={is_extend}, extend_order_id={extend_order_id}")
-    
-    logger.info(f"🔍 [pay_card] previous state: {full_state}")
-    logger.info(f"🔍 [pay_card] renewal: is_extend={is_extend}, extend_order_id={extend_order_id}")
-    logger.info(f"🔍 [pay_card] current_volume={current_volume}GB, current_days={current_days}days")
-    coupon_code = full_state.get('coupon_code')
-    coupon_discount = full_state.get('coupon_discount')
-    coupon_applied = full_state.get('coupon_applied', False)
-    
-    logger.info(f"🔍 [pay_card] extracted coupon: code={coupon_code}, applied={coupon_applied}, discount={coupon_discount}")
-    is_ready_package = full_state.get('is_ready_package', False)
-    if is_ready_package:
-        vol = full_state.get('volume', 1)
-        days = full_state.get('days', 30)
-        final_price = full_state.get('price', 0)
-        original_price = full_state.get('original_price', 0)
-        discount_percent = full_state.get('discount_percent', 0)
-        discount_source = full_state.get(
-            'discount_source',
-            'coupon' if (coupon_applied and coupon_code and discount_percent > 0) else 'none'
-        )
-        inbound_ids = full_state.get('inbound_ids', [])
-        if not isinstance(inbound_ids, list):
-            inbound_ids = [inbound_ids] if inbound_ids else []
-        category_id = full_state.get('category_id')
-        package_id = full_state.get('package_id')
+    order_id = 0
+    order = None
+    final_price = 0
+    new_state: Optional[dict] = None
+    handled_free = False
 
-        category_name = full_state.get('category_name', '') or ''
-        category_name_en = full_state.get('category_name_en', '') or ''
-
-        if (not category_name or not category_name_en) and category_id:
-            for cat in READY_PACKAGES.get('categories', []):
-                if cat.get('id') == category_id:
-                    if not category_name:
-                        category_name = cat.get('name') or ''
-                    if not category_name_en:
-                        category_name_en = cat.get('name_en') or cat.get('name') or ''
-                    break
-
-        if not category_name:
-            category_name = "بسته آماده"
-        if not category_name_en:
-            category_name_en = "Ready Package"
-
-        category_display = category_name if lang == 'fa' else category_name_en
-        ip_limit = full_state.get('ip_limit', 0)
-        order_type = "ready_package"
-        
-        volume_display = (t('unlimited_b72dd6e126', lang)) if vol == 0 else f"{vol} GB"
-        logger.info(f"📦 [pay_card] Ready-made package: {category_name} - Volume: {volume_display} - price: {final_price:,}tomans")
-    else:
-        vol = user.get('volume', 1)
-        days = user.get('days', 30)
-        original_price = calculate_price(vol, days)
-        final_price = original_price
-        discount_percent = 0
-        discount_source = 'none'
-        order_type = "purchase"
-        inbound_ids = []
-        category_name = None
-        category_id = None
-        package_id = None
-        ip_limit = 0
-        if coupon_applied and coupon_code:
-            is_valid, _reason = is_coupon_valid_for_user(coupon_code, user_id)
-            if is_valid:
-                coupon = COUPONS.get(coupon_code)
-                discount_percent = (coupon.get('discount', 0) if coupon else coupon_discount) or 0
-                if discount_percent > 0:
-                    final_price = max(0, original_price - (original_price * discount_percent // 100))
-                    discount_source = 'coupon'
-                    logger.info(f"🏷️ [pay_card] Discount {discount_percent}% applied: {original_price:,} → {final_price:,}")
-        
-        volume_display = (t('unlimited_b72dd6e126', lang)) if vol == 0 else f"{vol} GB"
-        logger.info(f"🛒 [pay_card] Custom purchase: {vol}GB/{days}days - price: {final_price:,}tomans")
-    if final_price == 0:
-        logger.info(f"💰 [pay_card] Free payment for user {user_id}")
-        await callback.message.edit_text(t('i18n_activating_free_service', lang))
-        if is_extend and extend_order_id:
-            logger.info(f"🔄 [pay_card] Starting free renewal for order #{extend_order_id}")
-            parent_order = orders.get(str(extend_order_id))
-            if not parent_order:
-                logger.error(f"❌ [pay_card] Original order #{extend_order_id} not found")
-                await callback.message.edit_text(
-                    t('error_original_order_not_fou_26c4727bb4', lang),
-                    reply_markup=get_back_only_keyboard(lang)
-                )
+    try:
+        async with payment_guard.lock_user(user_id):
+            current_user_state = user_states.get(user_id, {})
+            if not is_valid_checkout_state(current_user_state):
+                logger.warning(f"⚠️ [pay_card] Payment rejected; purchase state is invalid or stale (user {user_id})")
+                await reject_expired_checkout(callback, lang)
                 return
 
-            _state = user_states.get(user_id, {})
-            _cat_id = _state.get('category_id') or full_state.get('category_id')
-            _cat_name = _state.get('category_name') or full_state.get('category_name')
-            _cat_name_en = _state.get('category_name_en') or full_state.get('category_name_en')
-            _pkg_id = _state.get('package_id') or full_state.get('package_id')
+            # Invalidate payment_ready immediately to eliminate double-click duplicates
+            current_user_state.pop('payment_ready', None)
+            save_coupon_to_user_db(user_id)
 
-            if not isinstance(inbound_ids, list):
-                inbound_ids = [inbound_ids] if inbound_ids else []
+            is_extend = current_user_state.get('is_extend', False)
+            extend_order_id = current_user_state.get('extend_order_id')
+            current_volume = current_user_state.get('current_volume', 0)
+            current_days = current_user_state.get('current_days', 0)
 
-            success = await extend_service(
-                extend_order_id, user_id, vol, days,
-                new_inbounds=inbound_ids,
-                new_ip_limit=ip_limit,
-                new_category_id=_cat_id,
-                new_category_name=_cat_name,
-                new_category_name_en=_cat_name_en,
-                new_package_id=_pkg_id,
-            )
-            if success:
-                order_id = create_order(user_id, vol, days, 0, "extend", ip_limit=ip_limit)
-                update_order(order_id, 
+            full_state = current_user_state
+
+            logger.info(f"🔍 [pay_card] complete STATE: {current_user_state}")
+            logger.info(f"🔍 [pay_card] is_extend={is_extend}, extend_order_id={extend_order_id}")
+
+            coupon_code = full_state.get('coupon_code')
+            coupon_discount = full_state.get('coupon_discount')
+            coupon_applied = full_state.get('coupon_applied', False)
+
+            logger.info(f"🔍 [pay_card] extracted coupon: code={coupon_code}, applied={coupon_applied}, discount={coupon_discount}")
+            is_ready_package = full_state.get('is_ready_package', False)
+            if is_ready_package:
+                vol = full_state.get('volume', 1)
+                days = full_state.get('days', 30)
+                final_price = full_state.get('price', 0)
+                original_price = full_state.get('original_price', 0)
+                discount_percent = full_state.get('discount_percent', 0)
+                discount_source = full_state.get(
+                    'discount_source',
+                    'coupon' if (coupon_applied and coupon_code and discount_percent > 0) else 'none'
+                )
+                inbound_ids = full_state.get('inbound_ids', [])
+                if not isinstance(inbound_ids, list):
+                    inbound_ids = [inbound_ids] if inbound_ids else []
+                category_id = full_state.get('category_id')
+                package_id = full_state.get('package_id')
+
+                category_name = full_state.get('category_name', '') or ''
+                category_name_en = full_state.get('category_name_en', '') or ''
+
+                if (not category_name or not category_name_en) and category_id:
+                    for cat in READY_PACKAGES.get('categories', []):
+                        if cat.get('id') == category_id:
+                            if not category_name:
+                                category_name = cat.get('name') or ''
+                            if not category_name_en:
+                                category_name_en = cat.get('name_en') or cat.get('name') or ''
+                            break
+
+                if not category_name:
+                    category_name = "بسته آماده"
+                if not category_name_en:
+                    category_name_en = "Ready Package"
+
+                category_display = category_name if lang == 'fa' else category_name_en
+                ip_limit = full_state.get('ip_limit', 0)
+                order_type = "ready_package"
+
+                volume_display = (t('unlimited_b72dd6e126', lang)) if vol == 0 else f"{vol} GB"
+                logger.info(f"📦 [pay_card] Ready-made package: {category_name} - Volume: {volume_display} - price: {final_price:,}tomans")
+            else:
+                vol = user.get('volume', 1)
+                days = user.get('days', 30)
+                original_price = calculate_price(vol, days)
+                disc_info = resolve_category_package_discount(user_id, None, full_state)
+                discount_percent = int(disc_info.get('discount_percent') or 0)
+                discount_source = disc_info.get('discount_source', 'none')
+                final_price = (
+                    max(0, original_price - (original_price * discount_percent // 100))
+                    if discount_percent > 0
+                    else original_price
+                )
+                if disc_info.get('coupon_valid') and disc_info.get('coupon_code'):
+                    coupon_code = disc_info['coupon_code']
+                    coupon_applied = True
+                    coupon_discount = disc_info.get('coupon_effective_discount', discount_percent)
+                else:
+                    coupon_applied = False
+                order_type = "purchase"
+                inbound_ids = []
+                category_name = None
+                category_id = None
+                package_id = None
+                ip_limit = 0
+                if discount_percent > 0:
+                    logger.info(f"🏷️ [pay_card] Discount {discount_percent}% ({discount_source}) applied: {original_price:,} → {final_price:,}")
+
+                volume_display = (t('unlimited_b72dd6e126', lang)) if vol == 0 else f"{vol} GB"
+                logger.info(f"🛒 [pay_card] Custom purchase: {vol}GB/{days}days - price: {final_price:,}tomans")
+
+            if final_price == 0:
+                handled_free = True
+                logger.info(f"💰 [pay_card] Free payment for user {user_id}")
+                await callback.message.edit_text(t('i18n_activating_free_service', lang))
+                if is_extend and extend_order_id:
+                    logger.info(f"🔄 [pay_card] Starting free renewal for order #{extend_order_id}")
+                    parent_order = orders.get(str(extend_order_id))
+                    if not parent_order:
+                        logger.error(f"❌ [pay_card] Original order #{extend_order_id} not found")
+                        await callback.message.edit_text(
+                            t('error_original_order_not_fou_26c4727bb4', lang),
+                            reply_markup=get_back_only_keyboard(lang)
+                        )
+                        return
+
+                    _state = user_states.get(user_id, {})
+                    _cat_id = _state.get('category_id') or full_state.get('category_id')
+                    _cat_name = _state.get('category_name') or full_state.get('category_name')
+                    _cat_name_en = _state.get('category_name_en') or full_state.get('category_name_en')
+                    _pkg_id = _state.get('package_id') or full_state.get('package_id')
+
+                    if not isinstance(inbound_ids, list):
+                        inbound_ids = [inbound_ids] if inbound_ids else []
+
+                    success = await extend_service(
+                        extend_order_id, user_id, vol, days,
+                        new_inbounds=inbound_ids,
+                        new_ip_limit=ip_limit,
+                        new_category_id=_cat_id,
+                        new_category_name=_cat_name,
+                        new_category_name_en=_cat_name_en,
+                        new_package_id=_pkg_id,
+                    )
+                    if success:
+                        order_id = create_order(user_id, vol, days, 0, "extend", ip_limit=ip_limit)
+                        update_order(order_id,
+                                    status='approved',
+                                    approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
+                                    payment_method='free_coupon_extend',
+                                    payment_label='🎁 رایگان (تخفیف دسته)' if discount_source == 'category' else '🎁 رایگان (تمدید)',
+                                    original_price=original_price,
+                                    discount_percent=discount_percent,
+                                    discount_source=discount_source,
+                                    parent_order_id=extend_order_id,
+                                    is_extend=True)
+                        if is_ready_package:
+                            from services.wg_panel_service import (
+                                find_category_by_id as _find_cat_ext,
+                                get_category_panel_type as _get_cat_panel_ext,
+                                get_category_wg_config_file as _get_cat_wg_ext,
+                            )
+                            _ext_cat_obj = _find_cat_ext(category_id)
+                            _ext_panel = full_state.get('panel_type') or (_get_cat_panel_ext(_ext_cat_obj) if _ext_cat_obj else 'xui')
+                            _ext_wg_cfg = full_state.get('wg_config_file') or (_get_cat_wg_ext(_ext_cat_obj) if _ext_panel == 'wg_panel' else None)
+                            update_order(order_id,
+                                        category_id=category_id,
+                                        category_name=category_name,
+                                        category_name_en=category_name_en,
+                                        package_id=package_id,
+                                        inbound_id=None if _ext_panel == 'wg_panel' else inbound_ids,
+                                        panel_type=_ext_panel,
+                                        wg_config_file=_ext_wg_cfg)
+
+                        if discount_source == 'coupon':
+                            consume_coupon(user_id)
+                        try:
+                            from services.conversion_engine import finalize_conversion_on_order_approved
+                            await finalize_conversion_on_order_approved(callback.bot or bot, user_id, order_id, paid_price=0)
+                        except Exception as _conv_err:
+                            logger.warning(f"Conversion hook warning (pay_card free extend): {_conv_err}")
+                        if user_id in user_states:
+                            user_states[user_id].pop('is_extend', None)
+                            user_states[user_id].pop('extend_order_id', None)
+                            user_states[user_id].pop('current_volume', None)
+                            user_states[user_id].pop('current_days', None)
+                        updated_parent = orders.get(str(extend_order_id))
+                        new_volume = updated_parent.get('volume', 0) if updated_parent else current_volume + vol
+                        new_days = updated_parent.get('days', 0) if updated_parent else current_days + days
+                        await send_admin_notification('extend', {
+                            'user_id': user_id,
+                            'volume': vol,
+                            'days': days,
+                            'price': 0,
+                            'discount_percent': discount_percent,
+                            'balance_before': user.get('balance', 0),
+                            'balance_after': user.get('balance', 0),
+                            'order_id': order_id,
+                            'payment_type': 'free_extend',
+                            'payment_label': '🎁 رایگان (تمدید)',
+                            'payment_emoji': '🎁',
+                            'is_extend': True,
+                            'parent_order_id': extend_order_id,
+                            'old_volume': current_volume,
+                            'old_days': current_days,
+                            'new_volume': new_volume,
+                            'new_days': new_days,
+                            'category_name': category_name
+                        })
+                        try:
+                            await callback.message.delete()
+                        except Exception:
+                            pass
+
+                        RLM = "\u200F"
+                        if lang == "fa":
+                            if vol == 0:
+                                vol_line = t('b_traffic_b_unlimited_e5a9561386', lang, fa_parts=lambda: (f'{RLM}',))
+                            else:
+                                vol_line = t('b_added_volume_b_gb_7f1d65c8dd', lang, fa_parts=lambda: (f'{RLM}', f'{vol}'))
+
+                            text = (
+                                t('b_service_extended_successfu_80e47c2bbe', lang, fa_parts=lambda: (f'{RLM}', f'{RLM}', f'{RLM}', f'{extend_order_id}', f'{vol_line}', f'{RLM}', f'{days}', f'{RLM}'))
+                            )
+                        else:
+                            vol_line = t('b_traffic_b_unlimited_e5a9561386', lang) if vol == 0 else t('b_added_volume_b_gb_7f1d65c8dd', lang, en_parts=lambda: (f'{vol}',))
+                            text = (
+                                t('b_service_extended_successfu_80e47c2bbe', lang, en_parts=lambda: (f'{extend_order_id}', f'{vol_line}', f'{days}'))
+                            )
+
+                        await callback.message.answer(
+                            text,
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=get_extension_success_keyboard(extend_order_id, lang)
+                        )
+                        logger.info(f"✅ [pay_card] Free renewal for user {user_id} - order #{order_id}")
+                        await callback.answer(t('service_extended_36fc3cd187', lang))
+                        return
+                    else:
+                        await callback.message.edit_text(
+                            t('error_extending_service_plea_855d6546d7', lang),
+                            reply_markup=get_back_only_keyboard(lang)
+                        )
+                        return
+
+                order_id = create_order(user_id, vol, days, 0, order_type, ip_limit=ip_limit)
+                update_order(order_id,
                             status='approved',
                             approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
-                            payment_method='free_coupon_extend',
-                            payment_label='🎁 رایگان (تخفیف دسته)' if discount_source == 'category' else '🎁 رایگان (تمدید)',
+                            payment_method='free_coupon',
+                            payment_label='🎁 رایگان (تخفیف دسته)' if discount_source == 'category' else '🎁 رایگان (کوپن)',
                             original_price=original_price,
                             discount_percent=discount_percent,
-                            discount_source=discount_source,
-                            parent_order_id=extend_order_id,
-                            is_extend=True)
+                            discount_source=discount_source)
+
+                from services.wg_panel_service import (
+                    find_category_by_id,
+                    get_category_panel_type,
+                    get_category_wg_config_file,
+                    wg_create_order_peer,
+                )
+                _cat_obj = find_category_by_id(category_id) if is_ready_package else None
+                _panel_type = full_state.get('panel_type') or (get_category_panel_type(_cat_obj) if _cat_obj else 'xui')
+                _wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_cat_obj) if _panel_type == 'wg_panel' else None)
+
                 if is_ready_package:
-                    from services.wg_panel_service import (
-                        find_category_by_id as _find_cat_ext,
-                        get_category_panel_type as _get_cat_panel_ext,
-                        get_category_wg_config_file as _get_cat_wg_ext,
-                    )
-                    _ext_cat_obj = _find_cat_ext(category_id)
-                    _ext_panel = full_state.get('panel_type') or (_get_cat_panel_ext(_ext_cat_obj) if _ext_cat_obj else 'xui')
-                    _ext_wg_cfg = full_state.get('wg_config_file') or (_get_cat_wg_ext(_ext_cat_obj) if _ext_panel == 'wg_panel' else None)
-                    update_order(order_id, 
+                    update_order(order_id,
                                 category_id=category_id,
                                 category_name=category_name,
                                 category_name_en=category_name_en,
                                 package_id=package_id,
-                                inbound_id=None if _ext_panel == 'wg_panel' else inbound_ids,
-                                panel_type=_ext_panel,
-                                wg_config_file=_ext_wg_cfg)
-                
-                if discount_source == 'coupon':
-                    consume_coupon(user_id)
-                if user_id in user_states:
-                    user_states[user_id].pop('is_extend', None)
-                    user_states[user_id].pop('extend_order_id', None)
-                    user_states[user_id].pop('current_volume', None)
-                    user_states[user_id].pop('current_days', None)
-                updated_parent = orders.get(str(extend_order_id))
-                new_volume = updated_parent.get('volume', 0) if updated_parent else current_volume + vol
-                new_days = updated_parent.get('days', 0) if updated_parent else current_days + days
-                await send_admin_notification('extend', {
-                    'user_id': user_id,
-                    'volume': vol,
-                    'days': days,
-                    'price': 0,
-                    'discount_percent': discount_percent,
-                    'balance_before': user.get('balance', 0),
-                    'balance_after': user.get('balance', 0),
-                    'order_id': order_id,
-                    'payment_type': 'free_extend',
-                    'payment_label': '🎁 رایگان (تمدید)',
-                    'payment_emoji': '🎁',
-                    'is_extend': True,
-                    'parent_order_id': extend_order_id,
-                    'old_volume': current_volume,
-                    'old_days': current_days,
-                    'new_volume': new_volume,
-                    'new_days': new_days,
-                    'category_name': category_name
-                })
-                try:
-                    await callback.message.delete()
-                except Exception:
-                    pass
-                
-                RLM = "\u200F"
-                if lang == "fa":
-                    if vol == 0:
-                        vol_line = t('b_traffic_b_unlimited_e5a9561386', lang, fa_parts=lambda: (f'{RLM}',))
-                    else:
-                        vol_line = t('b_added_volume_b_gb_7f1d65c8dd', lang, fa_parts=lambda: (f'{RLM}', f'{vol}'))
-                    
-                    text = (
-                        t('b_service_extended_successfu_80e47c2bbe', lang, fa_parts=lambda: (f'{RLM}', f'{RLM}', f'{RLM}', f'{extend_order_id}', f'{vol_line}', f'{RLM}', f'{days}', f'{RLM}'))
+                                inbound_id=None if _panel_type == 'wg_panel' else inbound_ids,
+                                panel_type=_panel_type,
+                                wg_config_file=_wg_cfg)
+
+                timestamp = int(datetime.now().timestamp())
+                email = f"user{user_id}_{timestamp}"
+                user_name = user.get('name', f'کاربر_{user_id}')
+
+                if _panel_type == 'wg_panel':
+                    ok_wg, conf_text, _ = await wg_create_order_peer(
+                        order_id, user_id, vol, days, category_id=category_id, config_file=_wg_cfg
                     )
+                    sub_link = conf_text if ok_wg else None
                 else:
-                    vol_line = t('b_traffic_b_unlimited_e5a9561386', lang) if vol == 0 else t('b_added_volume_b_gb_7f1d65c8dd', lang, en_parts=lambda: (f'{vol}',))
-                    text = (
-                        t('b_service_extended_successfu_80e47c2bbe', lang, en_parts=lambda: (f'{extend_order_id}', f'{vol_line}', f'{days}'))
+                    if is_ready_package and inbound_ids:
+                        inbound_to_use = inbound_ids
+                    else:
+                        inbound_to_use = get_user_inbound(user_id)
+
+                    sub_link = await xui_create_client_with_inbound(email, vol, days, user_name, user_id, inbound_to_use, ip_limit=ip_limit)
+
+                if sub_link:
+                    if _panel_type != 'wg_panel':
+                        update_order(order_id, config_link=sub_link, sub_link=sub_link, email=email)
+                    record_purchase(user_id, 0)
+                    update_order(order_id, purchase_recorded=True)
+                    if discount_source == 'coupon':
+                        consume_coupon(user_id)
+                    try:
+                        from services.conversion_engine import finalize_conversion_on_order_approved
+                        await finalize_conversion_on_order_approved(callback.bot or bot, user_id, order_id, paid_price=0)
+                    except Exception as _conv_err:
+                        logger.warning(f"Conversion hook warning (pay_card free new): {_conv_err}")
+
+                    await send_config_with_qr_option(user_id, order_id, vol, days, 0, sub_link, lang)
+
+                    if is_ready_package:
+                        category_display_final = f"{category_display} - "
+                    else:
+                        category_display_final = ""
+                    volume_display_text = format_package_volume(vol, lang)
+
+                    text = t('b_free_service_activated_suc_6742be6139', lang, fa_parts=lambda: (f'{category_display_final}', f'{volume_display_text}', f'{days}'), en_parts=lambda: (f'{category_display_final}', f'{volume_display_text}', f'{days}'))
+
+                    await callback.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_back_only_keyboard(lang))
+                    logger.info(f"✅ [pay_card] Free service activated for user {user_id} activated - order #{order_id}")
+                    await callback.answer(t('free_service_activated_f728c97970', lang))
+                    return
+                else:
+                    update_order(order_id, status='cancelled', delivery_status='panel_failed')
+                    await callback.message.edit_text(
+                        t('error_creating_service_pleas_7adc93c4dd', lang),
+                        reply_markup=get_back_only_keyboard(lang)
                     )
-                
-                await callback.message.answer(
-                    text, 
-                    parse_mode=ParseMode.HTML, 
-                    reply_markup=get_extension_success_keyboard(extend_order_id, lang)
+                    return
+
+            logger.info(f"💰 [pay_card] user {user_id} starting card payment - price: {final_price:,}tomans")
+
+            if log_system:
+                await log_system.log_user_action(
+                    user_id,
+                    "Started card payment",
+                    f"Price: {final_price:,} Toman | Volume: {vol}GB | Duration: {days} days"
                 )
-                logger.info(f"✅ [pay_card] Free renewal for user {user_id} - order #{order_id}")
-                await callback.answer(t('service_extended_36fc3cd187', lang))
-                return
-            else:
-                await callback.message.edit_text(
-                    t('error_extending_service_plea_855d6546d7', lang),
-                    reply_markup=get_back_only_keyboard(lang)
-                )
-                return
-        order_id = create_order(user_id, vol, days, 0, order_type, ip_limit=ip_limit)
-        update_order(order_id, 
-                    status='approved',
-                    approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
-                    payment_method='free_coupon',
-                    payment_label='🎁 رایگان (تخفیف دسته)' if discount_source == 'category' else '🎁 رایگان (کوپن)',
-                    original_price=original_price,
-                    discount_percent=discount_percent,
-                    discount_source=discount_source)
-        
-        from services.wg_panel_service import (
-            find_category_by_id,
-            get_category_panel_type,
-            get_category_wg_config_file,
-            wg_create_order_peer,
-        )
-        _cat_obj = find_category_by_id(category_id) if is_ready_package else None
-        _panel_type = full_state.get('panel_type') or (get_category_panel_type(_cat_obj) if _cat_obj else 'xui')
-        _wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_cat_obj) if _panel_type == 'wg_panel' else None)
+            order_id = create_order(user_id, vol, days, final_price, order_type, ip_limit=ip_limit)
 
-        if is_ready_package:
-            update_order(order_id, 
-                        category_id=category_id,
-                        category_name=category_name,
-                        category_name_en=category_name_en,
-                        package_id=package_id,
-                        inbound_id=None if _panel_type == 'wg_panel' else inbound_ids,
-                        panel_type=_panel_type,
-                        wg_config_file=_wg_cfg)
-        
-        timestamp = int(datetime.now().timestamp())
-        email = f"user{user_id}_{timestamp}"
-        user_name = user.get('name', f'کاربر_{user_id}')
-        
-        if _panel_type == 'wg_panel':
-            ok_wg, conf_text, _ = await wg_create_order_peer(
-                order_id, user_id, vol, days, category_id=category_id, config_file=_wg_cfg
-            )
-            sub_link = conf_text if ok_wg else None
-        else:
-            if is_ready_package and inbound_ids:
-                inbound_to_use = inbound_ids
-            else:
-                inbound_to_use = get_user_inbound(user_id)
-            
-            sub_link = await xui_create_client_with_inbound(email, vol, days, user_name, user_id, inbound_to_use, ip_limit=ip_limit)
-        
-        if sub_link:
-            if _panel_type != 'wg_panel':
-                update_order(order_id, config_link=sub_link, sub_link=sub_link, email=email)
-            record_purchase(user_id, 0)
-            if discount_source == 'coupon':
-                consume_coupon(user_id)
-            
-            await send_config_with_qr_option(user_id, order_id, vol, days, 0, sub_link, lang)
-            
-            if is_ready_package:
-                category_display_final = f"{category_display} - "
-            else:
-                category_display_final = ""
-            volume_display_text = format_package_volume(vol, lang)
-                        
-            text = t('b_free_service_activated_suc_6742be6139', lang, fa_parts=lambda: (f'{category_display_final}', f'{volume_display_text}', f'{days}'), en_parts=lambda: (f'{category_display_final}', f'{volume_display_text}', f'{days}'))
-            
-            await callback.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_back_only_keyboard(lang))
-            logger.info(f"✅ [pay_card] Free service activated for user {user_id} activated - order #{order_id}")
-            await callback.answer(t('free_service_activated_f728c97970', lang))
-            return
-        else:
-            await callback.message.edit_text(
-                t('error_creating_service_pleas_7adc93c4dd', lang),
-                reply_markup=get_back_only_keyboard(lang)
-            )
-            return
-    logger.info(f"💰 [pay_card] user {user_id} starting card payment - price: {final_price:,}tomans")
-    
-    if log_system:
-        await log_system.log_user_action(
-            user_id, 
-            "Started card payment",
-            f"Price: {final_price:,} Toman | Volume: {vol}GB | Duration: {days} days"
-        )
-    order_id = create_order(user_id, vol, days, final_price, order_type, ip_limit=ip_limit)
+            base_order_price = final_price
+            payable_amount = final_price
+            discount_offset = 0
 
-    base_order_price = final_price
-    payable_amount = final_price
-    discount_offset = 0
+            if sms_payment_manager.is_enabled():
+                try:
+                    window_min = sms_payment_manager.get_window_minutes()
+                    payable_amount, discount_offset = sms_payment_manager.db.reserve_unique_payable_amount(
+                        order_id=order_id,
+                        order_type=order_type if not is_extend else "extend",
+                        user_id=user_id,
+                        base_price=base_order_price,
+                        window_minutes=window_min
+                    )
+                    final_price = payable_amount
+                except Exception as e:
+                    logger.error(f"❌ Error reserving custom card amount: {e}")
+                    update_order(order_id, status='cancelled')
+                    err_msg = (
+                        t('unable_to_reserve_a_unique_p_a66aedad8b', lang)
+                    )
+                    await callback.answer(err_msg, show_alert=True)
+                    return
 
-    if sms_payment_manager.is_enabled():
-        try:
-            window_min = sms_payment_manager.get_window_minutes()
-            payable_amount, discount_offset = sms_payment_manager.db.reserve_unique_payable_amount(
-                order_id=order_id,
-                order_type=order_type if not is_extend else "extend",
-                user_id=user_id,
-                base_price=base_order_price,
-                window_minutes=window_min
-            )
             final_price = payable_amount
-        except Exception as e:
-            logger.error(f"❌ Error reserving custom card amount: {e}")
-            update_order(order_id, status='cancelled')
-            err_msg = (
-                t('unable_to_reserve_a_unique_p_a66aedad8b', lang)
-            )
-            await callback.answer(err_msg, show_alert=True)
-            return
 
-    final_price = payable_amount
+            if is_ready_package:
+                from services.wg_panel_service import (
+                    find_category_by_id,
+                    get_category_panel_type,
+                    get_category_wg_config_file,
+                )
+                _card_cat = find_category_by_id(category_id)
+                _card_panel = full_state.get('panel_type') or (get_category_panel_type(_card_cat) if _card_cat else 'xui')
+                _card_wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_card_cat) if _card_panel == 'wg_panel' else None)
+                update_order(order_id,
+                            category_id=category_id,
+                            category_name=category_name,
+                            category_name_en=category_name_en,
+                            package_id=package_id,
+                            inbound_id=None if _card_panel == 'wg_panel' else inbound_ids,
+                            panel_type=_card_panel,
+                            wg_config_file=_card_wg_cfg,
+                            original_price=original_price,
+                            discount_percent=discount_percent,
+                            discount_source=discount_source,
+                            base_price=base_order_price,
+                            payable_amount=payable_amount,
+                            discount_offset=discount_offset,
+                            price=payable_amount,
+                            amount=payable_amount,
+                            status='awaiting_payment',
+                            payment_method='card',
+                            payment_label='💳 کارت به کارت')
+            else:
+                update_order(order_id,
+                            original_price=original_price,
+                            discount_percent=discount_percent,
+                            discount_source=discount_source,
+                            base_price=base_order_price,
+                            payable_amount=payable_amount,
+                            discount_offset=discount_offset,
+                            price=payable_amount,
+                            amount=payable_amount,
+                            status='awaiting_payment',
+                            payment_method='card',
+                            payment_label='💳 کارت به کارت')
+            if is_extend and extend_order_id:
+                parent_order = orders.get(str(extend_order_id))
+                if parent_order:
+                    extend_kwargs = {
+                        'parent_order_id': extend_order_id,
+                        'is_extend': True,
+                    }
+                    if not is_ready_package and not inbound_ids:
+                        parent_inbounds = normalize_inbound_ids(parent_order.get('inbound_id'))
+                        if parent_inbounds:
+                            extend_kwargs['inbound_id'] = parent_inbounds
+                    update_order(order_id, **extend_kwargs)
+                    logger.info(f"🔄 [pay_card] Order #{order_id} for renewal of order #{extend_order_id} created")
+                else:
+                    logger.warning(f"⚠️ [pay_card] Original order #{extend_order_id} not found; renewal canceled")
+                    is_extend = False
+                    extend_order_id = None
 
-    if is_ready_package:
-        from services.wg_panel_service import (
-            find_category_by_id,
-            get_category_panel_type,
-            get_category_wg_config_file,
-        )
-        _card_cat = find_category_by_id(category_id)
-        _card_panel = full_state.get('panel_type') or (get_category_panel_type(_card_cat) if _card_cat else 'xui')
-        _card_wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_card_cat) if _card_panel == 'wg_panel' else None)
-        update_order(order_id,
-                    category_id=category_id,
-                    category_name=category_name,
-                    category_name_en=category_name_en,
-                    package_id=package_id,
-                    inbound_id=None if _card_panel == 'wg_panel' else inbound_ids,
-                    panel_type=_card_panel,
-                    wg_config_file=_card_wg_cfg,
-                    original_price=original_price,
-                    discount_percent=discount_percent,
-                    discount_source=discount_source,
-                    base_price=base_order_price,
-                    payable_amount=payable_amount,
-                    discount_offset=discount_offset,
-                    price=payable_amount,
-                    amount=payable_amount,
-                    status='awaiting_payment',
-                    payment_method='card',
-                    payment_label='💳 کارت به کارت')
-    else:
-        update_order(order_id,
-                    original_price=original_price,
-                    discount_percent=discount_percent,
-                    discount_source=discount_source,
-                    base_price=base_order_price,
-                    payable_amount=payable_amount,
-                    discount_offset=discount_offset,
-                    price=payable_amount,
-                    amount=payable_amount,
-                    status='awaiting_payment',
-                    payment_method='card',
-                    payment_label='💳 کارت به کارت')
-    if is_extend and extend_order_id:
-        parent_order = orders.get(str(extend_order_id))
-        if parent_order:
-            extend_kwargs = {
-                'parent_order_id': extend_order_id,
-                'is_extend': True,
+            logger.info(f"📝 [pay_card] order #{order_id} created - type: {order_type} - Volume: {vol}GB")
+            logger.info("💳 [pay_card] payment method: card-to-card")
+
+            order = orders.get(str(order_id))
+            new_state = {
+                'awaiting_receipt': True,
+                'current_order_id': order_id,
+                'timestamp': now_tehran_iso(),
+                'payment_type': order_type,
+                'final_price': final_price,
+                'original_price': original_price,
+                'discount_percent': discount_percent,
+                'payment_method': 'card',
+                'payment_label': '💳 کارت به کارت'
             }
-            if not is_ready_package and not inbound_ids:
-                parent_inbounds = normalize_inbound_ids(parent_order.get('inbound_id'))
-                if parent_inbounds:
-                    extend_kwargs['inbound_id'] = parent_inbounds
-            update_order(order_id, **extend_kwargs)
-            logger.info(f"🔄 [pay_card] Order #{order_id} for renewal of order #{extend_order_id} created")
-        else:
-            logger.warning(f"⚠️ [pay_card] Original order #{extend_order_id} not found; renewal canceled")
-            is_extend = False
-            extend_order_id = None
-    
-    logger.info(f"📝 [pay_card] order #{order_id} created - type: {order_type} - Volume: {vol}GB")
-    logger.info("💳 [pay_card] payment method: card-to-card")
+            if coupon_applied and coupon_code:
+                new_state['coupon_code'] = coupon_code
+                new_state['coupon_applied'] = True
+                new_state['coupon_discount'] = coupon_discount if coupon_discount else 0
+                logger.info(f"🏷️ [pay_card] Coupon {coupon_code} transferred to the new state")
+            if is_ready_package:
+                new_state['is_ready_package'] = True
+                new_state['category_id'] = category_id
+                new_state['package_id'] = package_id
+                new_state['inbound_id'] = inbound_ids
+                new_state['category_name'] = category_name
+            if is_extend and extend_order_id:
+                new_state['is_extend'] = True
+                new_state['extend_order_id'] = extend_order_id
+                new_state['current_volume'] = current_volume
+                new_state['current_days'] = current_days
+                logger.info(f"🔄 [pay_card] Renewal information transferred to the new state: order_id={extend_order_id}")
+            elif full_state.get('is_extend', False) and full_state.get('extend_order_id'):
+                new_state['is_extend'] = full_state.get('is_extend')
+                new_state['extend_order_id'] = full_state.get('extend_order_id')
+                new_state['current_volume'] = full_state.get('current_volume', 0)
+                new_state['current_days'] = full_state.get('current_days', 0)
+                logger.info(f"🔄 [pay_card] Renewal information transferred from full_state to new_state: order_id={full_state.get('extend_order_id')}")
+            user_states[user_id] = new_state
+    except PaymentInProgressError:
+        wait_msg = (
+            "⏳ درخواست پرداخت شما در حال پردازش است، لطفاً شکیبا باشید."
+            if lang == "fa"
+            else "⏳ Your payment is already being processed, please wait."
+        )
+        await safe_answer(callback, wait_msg, alert=True)
+        return
+
+    if handled_free or not order:
+        return
+
     try:
         await send_sticker(user_id, 'payment', '💳')
     except Exception as e:
         logger.warning(f"Error sending sticker: {e}")
         await callback.message.answer(premium_emoji('card', '💳'))
-    
-    card_num = ' '.join([BANK_CARD_NUMBER[i:i+4] for i in range(0, 16, 4)])
-    price_display = t('toman_287614cf02', lang, fa_parts=lambda: (f'{final_price:,}',), en_parts=lambda: (f'{final_price:,}',))
-    if discount_percent > 0 and final_price != original_price:
-        price_display = t('s_s_toman_off_6e5cab5ced', lang, fa_parts=lambda: (f'{original_price:,}', f'{final_price:,}', f'{discount_percent}'), en_parts=lambda: (f'{original_price:,}', f'{final_price:,}', f'{discount_percent}'))
-    
-    order = orders.get(str(order_id))
+
     text = build_receipt_text(order, lang, mode="card")
     card_num_copy = BANK_CARD_NUMBER.replace(' ', '').replace('-', '')
 
@@ -1899,42 +2062,6 @@ async def pay_card(callback: CallbackQuery):
         await callback.message.delete()
     except Exception:
         pass
-    new_state = {
-        'awaiting_receipt': True, 
-        'current_order_id': order_id, 
-        'timestamp': now_tehran_iso(),
-        'payment_type': order_type,
-        'final_price': final_price,
-        'original_price': original_price,
-        'discount_percent': discount_percent,
-        'payment_method': 'card',
-        'payment_label': '💳 کارت به کارت'
-    }
-    if coupon_applied and coupon_code:
-        new_state['coupon_code'] = coupon_code
-        new_state['coupon_applied'] = True
-        new_state['coupon_discount'] = coupon_discount if coupon_discount else 0
-        logger.info(f"🏷️ [pay_card] Coupon {coupon_code} transferred to the new state")
-    if is_ready_package:
-        new_state['is_ready_package'] = True
-        new_state['category_id'] = category_id
-        new_state['package_id'] = package_id
-        new_state['inbound_id'] = inbound_ids
-        new_state['category_name'] = category_name
-    if is_extend and extend_order_id:
-        new_state['is_extend'] = True
-        new_state['extend_order_id'] = extend_order_id
-        new_state['current_volume'] = current_volume
-        new_state['current_days'] = current_days
-        logger.info(f"🔄 [pay_card] Renewal information transferred to the new state: order_id={extend_order_id}")
-    else:
-        if full_state.get('is_extend', False) and full_state.get('extend_order_id'):
-            new_state['is_extend'] = full_state.get('is_extend')
-            new_state['extend_order_id'] = full_state.get('extend_order_id')
-            new_state['current_volume'] = full_state.get('current_volume', 0)
-            new_state['current_days'] = full_state.get('current_days', 0)
-            logger.info(f"🔄 [pay_card] Renewal information transferred from full_state to new_state: order_id={full_state.get('extend_order_id')}")
-    user_states[user_id] = new_state
     
     logger.info(f"✅ [pay_card] user status {user_id} set to awaiting_receipt for order #{order_id}")
     logger.info(f"🔍 [pay_card] new_state: {new_state}")
@@ -1947,8 +2074,12 @@ async def pay_card(callback: CallbackQuery):
 async def send_receipt_reminder(callback: CallbackQuery):
     """آماده دریافت فیش - با استایل یکپارچه"""
     user_id = callback.from_user.id
-    order_id = int(callback.data.split("_")[2])
     lang = get_user(user_id).get('lang', 'fa')
+    try:
+        order_id = int(callback.data.split("_")[2])
+    except (ValueError, IndexError):
+        await callback.answer(t('invalid_order_77d8e07d6d', lang), show_alert=True)
+        return
     
     full_state = user_states.get(user_id, {})
     coupon_code = full_state.get('coupon_code')
@@ -1956,7 +2087,7 @@ async def send_receipt_reminder(callback: CallbackQuery):
     coupon_applied = full_state.get('coupon_applied', False)
     
     order = orders.get(str(order_id))
-    if not order or order.get('status') != 'awaiting_payment':
+    if not order or (order.get('user_id') != user_id and user_id != ADMIN_ID_INT) or order.get('status') != 'awaiting_payment':
         await callback.answer(t('invalid_order_77d8e07d6d', lang), show_alert=True)
         return
     
@@ -1979,15 +2110,21 @@ async def send_receipt_reminder(callback: CallbackQuery):
     text = build_receipt_text(order, lang, mode="reminder")
     
     cancel_btn = t('cancel_4197bafba5', lang)
+    kb_rows = []
+    if sms_payment_manager.is_enabled():
+        kb_rows.append([InlineKeyboardButton(
+            text="✅ پرداخت کردم بررسی کن" if lang == "fa" else "✅ I Paid, Verify Now",
+            callback_data=f"verify_sms_pay_{order_id}",
+            style="success",
+        )])
+    kb_rows.append([InlineKeyboardButton(text=cancel_btn, callback_data=f"cancel_order_{order_id}", style="danger")])
     
     current_bot = bot or get_bot() or callback.bot
     await current_bot.send_message(
         user_id,
         text,
         parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=cancel_btn, callback_data=f"cancel_order_{order_id}", style="danger")]
-        ])
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows)
     )
     
     await safe_answer(callback)

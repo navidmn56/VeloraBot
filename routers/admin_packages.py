@@ -2835,7 +2835,16 @@ async def admin_package_edit(callback: CallbackQuery):
     else:
         ip_display = f"{ip_limit} دستگاه"
     
+    badge_val = str(package.get('badge') or '').strip()
+    badge_names = {
+        'popular': '🔥 پرفروش‌ترین' if lang == "fa" else '🔥 Best Seller',
+        'best_value': '💎 به‌صرفه‌ترین' if lang == "fa" else '💎 Best Value',
+        'recommended': '⭐ پیشنهادی' if lang == "fa" else '⭐ Recommended',
+    }
+    badge_display = badge_names.get(badge_val, badge_val) if badge_val else ('—' if lang == "fa" else 'None')
+
     text = t('b_edit_package_b_category_cu_dc8be9802c', lang, fa_parts=lambda: (f'{package_id}', f"{category.get('name')}", f'{volume_display}', f"{package.get('days', 0)}", f"{package.get('price', 0):,}", f'{ip_display}', f"{('🟢 فعال' if package.get('is_active', True) else '🔴 غیرفعال')}"), en_parts=lambda: (f'{package_id}', f"{category.get('name')}", f'{volume_display}', f"{package.get('days', 0)}", f"{package.get('price', 0):,}", f'{ip_display}', f"{('🟢 Active' if package.get('is_active', True) else '🔴 Inactive')}"))
+    text += (f"\n🏷️ <b>برچسب فروش:</b> {html.escape(badge_display)}" if lang == "fa" else f"\n🏷️ <b>Sales Badge:</b> {html.escape(badge_display)}")
     
     buttons = [
         [InlineKeyboardButton(
@@ -2849,6 +2858,10 @@ async def admin_package_edit(callback: CallbackQuery):
         [InlineKeyboardButton(
             text=t('edit_price_6485ea7434', lang),
             callback_data=f"package_edit_price_{category_id}_{package_id}"
+        )],
+        [InlineKeyboardButton(
+            text="🏷️ برچسب فروش بسته" if lang == "fa" else "🏷️ Package Sales Badge",
+            callback_data=f"package_edit_badge_{category_id}_{package_id}"
         )],
     ]
     if not is_wg_cat:
@@ -2879,6 +2892,83 @@ async def admin_package_edit(callback: CallbackQuery):
     )
     
     await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("package_edit_badge_"))
+@admin_only
+async def package_edit_badge_menu(callback: CallbackQuery):
+    """منوی انتخاب برچسب فروش بسته"""
+    parts = callback.data.split("_")
+    try:
+        category_id = int(parts[3])
+        package_id = int(parts[4])
+    except (ValueError, IndexError):
+        await callback.answer("❌", show_alert=True)
+        return
+
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    text = (
+        "🏷️ <b>برچسب فروش بسته را انتخاب کنید:</b>\n\n"
+        "این برچسب کنار بسته در فروشگاه نمایش داده می‌شود تا انتخاب مشتری سریع‌تر شود."
+        if lang == "fa"
+        else "🏷️ <b>Select Package Sales Badge:</b>\n\nDisplayed beside the package in the shop to boost buyer confidence."
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🔥 پرفروش‌ترین" if lang == "fa" else "🔥 Best Seller", callback_data=f"package_set_badge_{category_id}_{package_id}_popular", style="primary"),
+            InlineKeyboardButton(text="💎 به‌صرفه‌ترین" if lang == "fa" else "💎 Best Value", callback_data=f"package_set_badge_{category_id}_{package_id}_best_value", style="primary"),
+        ],
+        [
+            InlineKeyboardButton(text="⭐ پیشنهادی" if lang == "fa" else "⭐ Recommended", callback_data=f"package_set_badge_{category_id}_{package_id}_recommended", style="success"),
+            InlineKeyboardButton(text="🚫 بدون برچسب" if lang == "fa" else "🚫 No Badge", callback_data=f"package_set_badge_{category_id}_{package_id}_none", style="danger"),
+        ],
+        [
+            InlineKeyboardButton(text=t('back_to_package_edit_269bab40fb', lang), callback_data=f"admin_package_edit_{category_id}_{package_id}"),
+        ],
+    ])
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("package_set_badge_"))
+@admin_only
+async def package_set_badge(callback: CallbackQuery):
+    """ذخیره برچسب فروش بسته"""
+    parts = callback.data.split("_", 5)
+    try:
+        category_id = int(parts[3])
+        package_id = int(parts[4])
+        badge_key = parts[5]
+    except (ValueError, IndexError):
+        await callback.answer("❌", show_alert=True)
+        return
+
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    updated = False
+    for cat in READY_PACKAGES.get('categories', []):
+        if cat.get('id') == category_id:
+            for pkg in cat.get('packages', []):
+                if pkg.get('id') == package_id:
+                    if badge_key == "none":
+                        pkg.pop('badge', None)
+                    else:
+                        pkg['badge'] = badge_key
+                    READY_PACKAGES['last_updated'] = now_tehran_iso()
+                    configs_pool['ready_packages'] = READY_PACKAGES
+                    schedule_save(1.0)
+                    updated = True
+                    break
+            break
+
+    if not updated:
+        await callback.answer(t('package_not_found_1847864740', lang), show_alert=True)
+        return
+
+    await safe_answer(callback, "✅ برچسب ذخیره شد" if lang == "fa" else "✅ Badge saved")
+    edit_cb = callback.model_copy(update={'data': f"admin_package_edit_{category_id}_{package_id}"})
+    await admin_package_edit(edit_cb)
+
+
 @router.callback_query(F.data.startswith("package_edit_volume_"))
 @admin_only
 async def package_edit_volume(callback: CallbackQuery):

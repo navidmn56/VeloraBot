@@ -1724,6 +1724,15 @@ class SMSPaymentManager:
         if not self._main or not hasattr(self._main, "bot"):
             return
         admin_id = self._main.ADMIN_ID_INT
+        order = self._main.orders.get(str(reservation["order_id"]))
+        extra_note = ""
+        if isinstance(order, dict) and order.get("is_shortage_topup"):
+            if order.get("auto_purchase_completed"):
+                auto_oid = order.get("auto_purchase_order_id")
+                extra_note = f"\n⚡ <b>خرید خودکار کسری:</b> سرویس <code>#{auto_oid}</code> فعال شد."
+            else:
+                outcome = html.escape(str(order.get("auto_purchase_outcome") or "wallet_kept"))
+                extra_note = f"\nℹ️ <b>خرید خودکار کسری:</b> انجام نشد (<code>{outcome}</code>) — مبلغ در کیف پول ماند."
         text = f"""✅ <b>تایید خودکار پرداخت پیامکی</b>
 ━━━━━━━━━━━━━━━━━━━━━━
 🏦 <b>بانک:</b> بلوبانک
@@ -1731,7 +1740,7 @@ class SMSPaymentManager:
 🆔 <b>سفارش:</b> #{reservation['order_id']}
 👤 <b>کاربر:</b> <code>{reservation['user_id']}</code>
 ⏰ <b>زمان:</b> <code>{parsed['bank_time_str']}</code>
-📦 <b>وضعیت تحویل:</b> تحویل موفق سرویس."""
+📦 <b>وضعیت تحویل:</b> تحویل موفق سرویس.{extra_note}"""
         try:
             await self._main.bot.send_message(admin_id, text, parse_mode=ParseMode.HTML)
         except Exception as e:
@@ -2533,12 +2542,26 @@ def register_sms_payment_handlers(dp, main_module):
             fulfillment = result.get("fulfillment", "")
             otype = result.get("order_type", order.get("type", "purchase"))
             if fulfillment == "fulfilled":
+                refreshed = main_module.orders.get(str(order_id)) or order
                 if otype == "balance_charge":
-                    ok_msg = (
-                        "✅ پرداخت شما تأیید شد و موجودی حساب شما شارژ گردید!"
-                        if lang == "fa"
-                        else "✅ Your payment was verified and your wallet balance has been credited!"
-                    )
+                    if refreshed.get("auto_purchase_completed"):
+                        ok_msg = (
+                            "✅ پرداخت کسری تأیید و سرویس شما به‌صورت خودکار فعال شد!"
+                            if lang == "fa"
+                            else "✅ Shortage payment verified and your service is now active!"
+                        )
+                    elif refreshed.get("is_shortage_topup"):
+                        ok_msg = (
+                            "✅ مبلغ کسری به کیف پول شما اضافه شد! جزئیات را در پیام ربات ببینید."
+                            if lang == "fa"
+                            else "✅ Shortage top-up credited to your wallet! See bot message for details."
+                        )
+                    else:
+                        ok_msg = (
+                            "✅ پرداخت شما تأیید شد و موجودی حساب شما شارژ گردید!"
+                            if lang == "fa"
+                            else "✅ Your payment was verified and your wallet balance has been credited!"
+                        )
                 else:
                     ok_msg = (
                         "✅ پرداخت شما با موفقیت تأیید و سرویس شما فعال شد!"
