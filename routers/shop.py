@@ -697,7 +697,14 @@ async def show_ready_categories(callback: CallbackQuery):
 
         buttons.append([InlineKeyboardButton(**btn_kwargs)])
 
-    if not is_extend and active_categories:
+    show_desc_preview = False
+    try:
+        from services.conversion_engine import get_conversion_settings
+        show_desc_preview = bool(get_conversion_settings().get("category_descriptions_preview", False))
+    except Exception:
+        show_desc_preview = False
+
+    if not is_extend and active_categories and show_desc_preview:
         cat_summary_lines = []
         for cat, _ in active_categories:
             c_name = cat.get('name') if lang == "fa" else (cat.get('name_en') or cat.get('name'))

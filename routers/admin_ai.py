@@ -180,31 +180,21 @@ async def cmd_memory(message: Message):
             except Exception:
                 await message.reply("❌ آیدی نامعتبر")
                 
-@router.callback_query(F.data == "admin_ai_settings")
-@admin_only
-async def admin_ai_settings(callback: CallbackQuery):
-    """تنظیمات هوش مصنوعی برای ادمین با نمایش خطاهای دقیق از configs_pool"""
-    
-    lang = get_user(callback.from_user.id).get('lang', 'fa')
+async def render_admin_ai_settings(target, admin_id: int) -> None:
+    """نمایش پنل یکپارچه تنظیمات هوش مصنوعی (برای CallbackQuery و Message)."""
+    lang = get_user(admin_id).get('lang', 'fa')
     ai_settings = configs_pool.get('ai_settings', {})
     ai_button_status = ai_settings.get('button_enabled', True)
-    
-    # ============================================
-    # دریافت خطاهای ذخیره شده از configs_pool
-    # ============================================
+
     ai_errors = configs_pool.get('ai_errors', {})
     gemini_error_message = ai_errors.get('gemini_error', '')
     last_check = ai_errors.get('last_check', '')
-    
-    # ============================================
-    # بررسی وضعیت واقعی سرویس‌ها
-    # ============================================
+
     gemini_status = t('i18n_status_inactive', lang)
     gemini_display_error = ""
     model_name = t('i18n_no_service_active', lang)
     daily_limit = 0
 
-    # --- بررسی Gemini ---
     if GEMINI_ENABLED:
         if gemini_client:
             gemini_status = t('i18n_status_active', lang)
@@ -213,19 +203,15 @@ async def admin_ai_settings(callback: CallbackQuery):
             gemini_display_error = ""
         else:
             gemini_status = t('i18n_status_error', lang)
-            # استفاده از خطای ذخیره شده
             if gemini_error_message:
                 gemini_display_error = gemini_error_message
+            elif GEMINI_API_KEY == "AIzaSyDxxxxxxxxxxxxxxxxxx" or not GEMINI_API_KEY:
+                gemini_display_error = t('i18n_error_api_key_not_set', lang)
+            elif len(GEMINI_API_KEY) < 30:
+                gemini_display_error = t('i18n_error_api_key_invalid', lang)
             else:
-                # خطاهای احتمالی (fallback)
-                if GEMINI_API_KEY == "AIzaSyDxxxxxxxxxxxxxxxxxx" or not GEMINI_API_KEY:
-                    gemini_display_error = t('i18n_error_api_key_not_set', lang)
-                elif len(GEMINI_API_KEY) < 30:
-                    gemini_display_error = t('i18n_error_api_key_invalid', lang)
-                else:
-                    gemini_display_error = t('i18n_error_google_api_unreachable', lang)
+                gemini_display_error = t('i18n_error_google_api_unreachable', lang)
 
-    # --- تعیین وضعیت کلی ---
     if gemini_client:
         overall_status = t('i18n_status_active', lang)
         active_model = html.escape(str(getattr(gemini_client, 'model', None) or model_name or GEMINI_MODEL))
@@ -236,17 +222,11 @@ async def admin_ai_settings(callback: CallbackQuery):
         if gemini_error_message:
             overall_status = t('i18n_status_needs_review', lang)
 
-    # --- آمار استفاده روزانه ---
     today = now_tehran().date().isoformat()
     daily_usage = sum(u['count'] for u in user_ai_requests.values() if u.get('date') == today)
     button_status = t('i18n_status_active', lang) if ai_button_status else t('i18n_status_inactive', lang)
 
-    # ============================================
-    # ساخت متن با خطاهای دقیق
-    # ============================================
     gemini_error_display = f"\n  <code>{gemini_display_error}</code>" if gemini_display_error else ""
-
-    # راه‌حل پیشنهادی بر اساس خطاها
     solution_text = ""
     if gemini_error_message and "Location" in gemini_error_message:
         solution_text = t('to_fix_location_error_setup_bfa24fc2a7', lang)
@@ -255,15 +235,29 @@ async def admin_ai_settings(callback: CallbackQuery):
     elif gemini_error_message:
         solution_text = t('check_your_api_key_at_https_18120e4a72', lang)
 
+    try:
+        from services.conversion_engine import get_conversion_settings
+        ai_sales_on = bool(get_conversion_settings().get("ai_consultative_sales", True))
+    except Exception:
+        ai_sales_on = True
+
+    sales_line = (
+        f"\n💼 <b>مشاوره فروش هوشمند در پاسخ AI:</b> {'🟢 فعال' if ai_sales_on else '🔴 خاموش'}"
+        if lang == "fa"
+        else f"\n💼 <b>Consultative Sales Tone:</b> {'🟢 ON' if ai_sales_on else '🔴 OFF'}"
+    )
+
     text = t('b_ai_settings_b_service_stat_0901d54e00', lang, fa_parts=lambda: (f'{overall_status}', f'{service_name}', f'{daily_limit}', f'{button_status}', f'{gemini_status}', f'{gemini_error_display}', f'{daily_usage}', f"{(t('last_check_26ae94e71d', lang, fa_parts=lambda: (f'{last_check[:16]}',)) if last_check else '')}", f'{solution_text}'), en_parts=lambda: (f'{overall_status}', f'{service_name}', f'{daily_limit}', f'{button_status}', f'{gemini_status}', f'{gemini_error_display}', f'{daily_usage}', f"{(t('last_check_26ae94e71d', lang, en_parts=lambda: (f'{last_check[:16]}',)) if last_check else '')}", f'{solution_text}'))
-    
-    # ============================================
-    # دکمه‌ها
-    # ============================================
+    text += sales_line
+
     buttons = [
         [InlineKeyboardButton(
             text=t('i18n_ai_toggle_button', lang, fa_parts=lambda: ('غیرفعال کردن' if ai_button_status else 'فعال کردن',), en_parts=lambda: (t('i18n_ai_disable_action' if ai_button_status else 'i18n_ai_enable_action', lang),)),
             callback_data="admin_toggle_ai_button"
+        )],
+        [InlineKeyboardButton(
+            text=("🟢 مشاور فروش هوشمند AI" if ai_sales_on else "🔴 مشاور فروش هوشمند AI") if lang == "fa" else ("🟢 AI Sales Tone" if ai_sales_on else "🔴 AI Sales Tone"),
+            callback_data="gt:ux_ai"
         )],
         [InlineKeyboardButton(
             text=t('i18n_ai_retest_connection', lang),
@@ -278,13 +272,23 @@ async def admin_ai_settings(callback: CallbackQuery):
             callback_data="admin_panel"
         )]
     ]
-    
-    try:
-        await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode=ParseMode.HTML)
-    except Exception as e:
-        if "message is not modified" not in str(e):
-            await callback.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode=ParseMode.HTML)
-    
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+
+    if isinstance(target, CallbackQuery):
+        try:
+            await target.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            if "message is not modified" not in str(e):
+                await target.message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    elif isinstance(target, Message):
+        await target.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+@router.callback_query(F.data == "admin_ai_settings")
+@admin_only
+async def admin_ai_settings(callback: CallbackQuery):
+    """تنظیمات هوش مصنوعی برای ادمین با نمایش خطاهای دقیق از configs_pool"""
+    await render_admin_ai_settings(callback, callback.from_user.id)
     await safe_answer(callback)
         
 @router.callback_query(F.data == "admin_toggle_ai_button")

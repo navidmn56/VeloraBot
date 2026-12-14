@@ -1577,11 +1577,45 @@ def _build_thinking_config(model_name: str) -> Optional[dict]:
     return None
 
 
-def _sanitize_ai_text_for_html(text: str) -> str:
+_ASCII_ARABIC_TO_PERSIAN_DIGITS = str.maketrans("0123456789٠١٢٣٤٥٦٧٨٩", "۰۱۲۳۴۵۶۷۸۹۰۱۲۳۴۵۶۷۸۹")
+_PERSIAN_ARABIC_TO_ASCII_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_AI_PROTECTED_TOKEN_RE = re.compile(
+    r"(?:https?://[^\s<>]+|t\.me/[^\s<>]+|(?<![A-Za-z0-9_])/[A-Za-z][A-Za-z0-9_]*|@[A-Za-z0-9_]+|[A-Za-z0-9_٠-٩]+(?:[-.:/][A-Za-z0-9_٠-٩]+)*)"
+)
+
+
+def _normalize_ai_display_digits(text: str, lang: str = "fa") -> str:
+    """Normalize mixed Persian/Arabic/English digits in plain text while preserving URLs, commands, and tech tokens."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    if lang == "en":
+        return raw.translate(_PERSIAN_ARABIC_TO_ASCII_DIGITS)
+
+    def _repl(match: re.Match) -> str:
+        tok = match.group(0)
+        if "_" in tok or any(("a" <= ch <= "z") or ("A" <= ch <= "Z") for ch in tok):
+            return tok
+        return tok.translate(_ASCII_ARABIC_TO_PERSIAN_DIGITS)
+
+    return _AI_PROTECTED_TOKEN_RE.sub(_repl, raw)
+
+
+def _extract_gemini_candidate_text(candidate: dict) -> str:
+    """Concatenate non-thought text parts without injecting synthetic newlines inside words."""
+    parts = (candidate or {}).get("content", {}).get("parts", [])
+    return "".join(
+        part.get("text", "")
+        for part in parts
+        if isinstance(part, dict) and part.get("text") and not part.get("thought")
+    ).strip()
+
+
+def _sanitize_ai_text_for_html(text: str, lang: str = "fa") -> str:
     cleaned = _HTML_TAG_STRIP_RE.sub("", str(text or ""))
     cleaned = cleaned.replace("**", "").replace("*", "").replace("`", "")
     lines = [line.strip() for line in cleaned.split("\n") if line.strip()]
-    cleaned = "\n".join(lines)
+    cleaned = _normalize_ai_display_digits("\n".join(lines), lang=lang)
     return html.escape(cleaned, quote=False)
 
 
@@ -1854,12 +1888,7 @@ async def get_ai_response(
                         )
                         return _ai_error_text("incomplete", effective_lang)
 
-                    parts = candidates[0].get('content', {}).get('parts', [])
-                    reply = "\n".join(
-                        part.get('text', '')
-                        for part in parts
-                        if isinstance(part, dict) and part.get('text') and not part.get('thought')
-                    ).strip()
+                    reply = _extract_gemini_candidate_text(candidates[0])
 
                     if reply:
                         if response_mime_type != "application/json":
@@ -2052,7 +2081,7 @@ async def cmd_ai(message: Message):
 
             increment_ai_usage(user_id)
             star = premium_emoji('star', '🤖')
-            safe_ans = _sanitize_ai_text_for_html(answer)
+            safe_ans = _sanitize_ai_text_for_html(answer, lang=lang)
             base_len = len(t(
                 'b_ai_response_b_remaining_qu_ea19e7d7c0',
                 lang,
@@ -2415,7 +2444,7 @@ async def process_ai_chat_message(message: Message):
                 )
 
             formatted_answer = _fit_telegram_html_message(
-                _sanitize_ai_text_for_html(answer),
+                _sanitize_ai_text_for_html(answer, lang=lang),
                 prefix,
                 suffix,
                 limit=4000,
@@ -2549,7 +2578,7 @@ async def auto_ai_response(message: Message):
                 )
 
             formatted_answer = _fit_telegram_html_message(
-                _sanitize_ai_text_for_html(answer),
+                _sanitize_ai_text_for_html(answer, lang=lang),
                 prefix,
                 suffix,
                 limit=4000,

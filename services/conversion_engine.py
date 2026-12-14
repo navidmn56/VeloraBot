@@ -61,6 +61,7 @@ DEFAULT_CONVERSION_SETTINGS: Dict[str, Any] = {
     "auto_popular_min_orders": 3,
     "price_anchoring_hint": True,
     "checkout_inline_coupon": True,
+    "category_descriptions_preview": False,
     "shortage_autopay_enabled": True,
     "trial_config_upgrade_cta": True,
     "quick_renew_button": True,
@@ -280,6 +281,215 @@ def compute_shortage_topup_plan(
         "min_charge": min_charge,
         "capped_by_min_charge": charge_amount > shortage,
     }
+
+
+def get_invoice_deadline_minutes() -> int:
+    """Return the active awaiting_payment invoice deadline window in minutes."""
+    deadline_minutes = 30
+    try:
+        sms_cfg = configs_pool.get("sms_payment_settings", {}) or {}
+        if sms_cfg.get("enabled"):
+            deadline_minutes = int(sms_cfg.get("window_minutes") or 30)
+        else:
+            try:
+                import main
+                sms_mgr = getattr(main, "sms_payment_manager", None)
+            except Exception:
+                sms_mgr = None
+            if sms_mgr and sms_mgr.is_enabled():
+                deadline_minutes = int(sms_mgr.get_window_minutes() or 30)
+            elif "default_payment_timeout" in configs_pool:
+                deadline_minutes = int(configs_pool.get("default_payment_timeout") or 30)
+    except Exception:
+        deadline_minutes = 30
+    return max(5, min(1440, deadline_minutes))
+
+
+def _cancel_sms_reservation_safe(order_id: int) -> None:
+    """Best-effort cancellation of any SMS unique-amount reservation for order_id."""
+    try:
+        import main
+        sms_mgr = getattr(main, "sms_payment_manager", None)
+        if sms_mgr and getattr(sms_mgr, "db", None):
+            sms_mgr.db.cancel_reservation(int(order_id))
+    except Exception as e:
+        logger.debug(f"Could not cancel SMS reservation for order #{order_id}: {e}")
+
+
+def is_invoice_expired(order: Any, now: Optional[datetime] = None) -> bool:
+    """Return True if an awaiting_payment order has passed its payment deadline."""
+    if not isinstance(order, dict) or order.get("status") != "awaiting_payment":
+        return False
+    ref_now = now or now_tehran()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=TEHRAN_TZ)
+
+    exp_dt = parse_tehran_datetime(order.get("expires_at"))
+    if exp_dt is None:
+        created_dt = _parse_order_dt(order, prefer_approved=False)
+        if created_dt is None:
+            return False
+        try:
+            dl_min = int(order.get("deadline_minutes") or get_invoice_deadline_minutes())
+        except (TypeError, ValueError):
+            dl_min = get_invoice_deadline_minutes()
+        dl_min = max(5, min(1440, dl_min))
+        exp_dt = created_dt + timedelta(minutes=dl_min)
+    return ref_now >= exp_dt
+
+
+def expire_stale_open_invoices(user_id: Optional[int] = None) -> List[int]:
+    """Silently cancel awaiting_payment invoices past their deadline (zero user spam)."""
+    now = now_tehran()
+    expired_ids: List[int] = []
+    for oid_str, order in list(orders.items()):
+        if not isinstance(order, dict) or order.get("status") != "awaiting_payment":
+            continue
+        if _is_test_order_obj(order):
+            continue
+        o_uid = order.get("user_id")
+        if user_id is not None and o_uid != user_id:
+            continue
+        if not is_invoice_expired(order, now=now):
+            continue
+        try:
+            oid_int = int(order.get("order_id") or oid_str)
+        except (TypeError, ValueError):
+            continue
+        update_order(
+            oid_int,
+            status="cancelled",
+            cancelled_reason="timeout_expired",
+            expired_at=now.isoformat(),
+        )
+        _cancel_sms_reservation_safe(oid_int)
+        expired_ids.append(oid_int)
+    if expired_ids:
+        logger.info(f"⌛ [invoice_lifecycle] Silently expired stale awaiting_payment invoices: {expired_ids}")
+    return expired_ids
+
+
+def enforce_max_open_invoices(user_id: int, max_open: int = 2) -> List[int]:
+    """Ensure user has fewer than max_open awaiting_payment invoices before opening a new one."""
+    expire_stale_open_invoices(user_id)
+    now = now_tehran()
+    limit = max(1, int(max_open))
+
+    open_orders: List[Tuple[datetime, int, dict]] = []
+    for oid_str, order in list(orders.items()):
+        if not isinstance(order, dict) or order.get("status") != "awaiting_payment":
+            continue
+        if order.get("user_id") != user_id or _is_test_order_obj(order):
+            continue
+        try:
+            oid_int = int(order.get("order_id") or oid_str)
+        except (TypeError, ValueError):
+            continue
+        dt = _parse_order_dt(order, prefer_approved=False) or datetime.min.replace(tzinfo=TEHRAN_TZ)
+        open_orders.append((dt, oid_int, order))
+
+    open_orders.sort(key=lambda item: (item[0], item[1]))
+    closed_ids: List[int] = []
+    while len(open_orders) >= limit:
+        _, oid_int, _ = open_orders.pop(0)
+        update_order(
+            oid_int,
+            status="cancelled",
+            cancelled_reason="max_open_invoices",
+            cancelled_at=now.isoformat(),
+        )
+        _cancel_sms_reservation_safe(oid_int)
+        closed_ids.append(oid_int)
+
+    if closed_ids:
+        logger.info(
+            f"⚠️ [invoice_lifecycle] Closed oldest open invoice(s) {closed_ids} for user {user_id} (max_open={limit})"
+        )
+    return closed_ids
+
+
+def format_closed_invoices_alert(
+    closed_ids: List[int],
+    lang: str = "fa",
+    max_open: int = 2,
+) -> str:
+    """Format yellow-warning notice shown when opening a 3rd invoice closes oldest open one(s)."""
+    if not closed_ids:
+        return ""
+    if len(closed_ids) == 1:
+        oid = closed_ids[0]
+        if lang == "fa":
+            return f"⚠️ رسید #{oid} به دلیل محدودیت حداکثری {max_open} رسید باز برای کاربر بسته شد."
+        return f"⚠️ Invoice #{oid} was closed due to the maximum limit of {max_open} open invoices per user."
+    if lang == "fa":
+        ids_fa = "، ".join(f"#{oid}" for oid in closed_ids)
+        return f"⚠️ رسیدهای {ids_fa} به دلیل محدودیت حداکثری {max_open} رسید باز برای کاربر بسته شدند."
+    ids_en = ", ".join(f"#{oid}" for oid in closed_ids)
+    return f"⚠️ Invoices {ids_en} were closed due to the maximum limit of {max_open} open invoices per user."
+
+
+def format_expired_invoice_notice(
+    order_id: int,
+    reason: str = "timeout_expired",
+    lang: str = "fa",
+    html_bold: bool = False,
+) -> str:
+    """Format yellow-warning notice for expired or max-open-closed invoices (matches SMS popup style)."""
+    if reason == "max_open_invoices":
+        if lang == "fa":
+            head = f"⚠️ رسید #{order_id} به دلیل محدودیت حداکثری ۲ رسید باز بسته شده!"
+            tail = "لطفاً رسید جدید ثبت کنید و فیش واریزیتون رو بفرستید."
+        else:
+            head = f"⚠️ Invoice #{order_id} was closed due to the 2-open-invoice limit!"
+            tail = "Please create a new invoice and submit your payment receipt."
+    else:
+        if lang == "fa":
+            head = f"⚠️ رسید #{order_id} منقضی شده!"
+            tail = "لطفاً رسید جدید ثبت کنید و فیش واریزیتون رو بفرستید."
+        else:
+            head = f"⚠️ Invoice #{order_id} has expired!"
+            tail = "Please create a new invoice and submit your payment receipt."
+
+    if html_bold:
+        return f"<b>{html.escape(head)}</b>\n\n{html.escape(tail)}"
+    return f"{head} {tail}"
+
+
+def find_recent_expired_invoice(user_id: int, within_hours: int = 48) -> Optional[dict]:
+    """Return newest recently-expired/closed invoice for user if no newer active/approved order superseded it."""
+    now = now_tehran()
+    cutoff = now - timedelta(hours=max(1, int(within_hours)))
+    best_expired: Optional[Tuple[datetime, int, dict]] = None
+    newest_active_dt: Optional[datetime] = None
+
+    for oid_str, order in orders.items():
+        if not isinstance(order, dict) or order.get("user_id") != user_id or _is_test_order_obj(order):
+            continue
+        status = order.get("status")
+        dt = (
+            parse_tehran_datetime(order.get("expired_at"))
+            or parse_tehran_datetime(order.get("cancelled_at"))
+            or _parse_order_dt(order, prefer_approved=False)
+        )
+        if status in ("awaiting_payment", "pending", "pending_balance_charge", "approved"):
+            c_dt = _parse_order_dt(order, prefer_approved=False)
+            if c_dt and (newest_active_dt is None or c_dt > newest_active_dt):
+                newest_active_dt = c_dt
+        elif status == "cancelled" and order.get("cancelled_reason") in ("timeout_expired", "max_open_invoices"):
+            if dt and dt >= cutoff:
+                try:
+                    oid_int = int(order.get("order_id") or oid_str)
+                except (TypeError, ValueError):
+                    oid_int = 0
+                cand_dt = _parse_order_dt(order, prefer_approved=False) or dt
+                if best_expired is None or (cand_dt, oid_int) > (best_expired[0], best_expired[1]):
+                    best_expired = (cand_dt, oid_int, order)
+
+    if best_expired is None:
+        return None
+    if newest_active_dt and newest_active_dt > best_expired[0]:
+        return None
+    return best_expired[2]
 
 
 def load_conversion_state() -> Dict[str, Any]:
@@ -1263,13 +1473,121 @@ def _pick_starter_package() -> Optional[Tuple[dict, dict]]:
 # ==============================================================================
 
 
-async def _process_trial_conversions(bot: Bot, settings: dict, state: dict) -> bool:
-    """Phase 2: Check trial usage after delay & follow up expired trials."""
+async def _process_trial_conversions(
+    bot: Bot,
+    settings: dict,
+    state: dict,
+    sent_users: Optional[set] = None,
+) -> bool:
+    """Phase 2: Check trial usage after delay & follow up expired trials (1 nudge/user)."""
     changed = False
     now = now_tehran()
     if is_in_quiet_hours(now):
         return False
 
+    # 1. Expired/exhausted trials FIRST (so an already-expired trial won't receive active check-in)
+    exp_cfg = settings.get("trial_expired_followup", {}) or {}
+    if exp_cfg.get("enabled", True):
+        delay_h = max(1, int(exp_cfg.get("delay_hours") or 6))
+        offer_enabled = bool(exp_cfg.get("offer_enabled", False))
+        offer_pct = int(exp_cfg.get("offer_discount_percent") or 10)
+        offer_hrs = int(exp_cfg.get("offer_valid_hours") or 12)
+        starter = _pick_starter_package()
+
+        exp_by_uid: Dict[int, List[Tuple[datetime, int, str, dict]]] = {}
+        for oid_str, exp_iso in list(state.get("trial_expired_at", {}).items()):
+            if oid_str in state["trial_expired_followup_sent"]:
+                continue
+            order = orders.get(oid_str)
+            if not isinstance(order, dict):
+                state["trial_expired_followup_sent"][oid_str] = now.isoformat()
+                changed = True
+                continue
+            uid = order.get("user_id")
+            if not uid or not _is_user_eligible_for_nudge(uid):
+                continue
+            if _user_has_paid_purchase(uid):
+                state["trial_expired_followup_sent"][oid_str] = now.isoformat()
+                state["trial_checkin_sent"].setdefault(oid_str, "superseded_by_purchase")
+                changed = True
+                continue
+
+            exp_dt = parse_tehran_datetime(exp_iso)
+            if exp_dt is None:
+                continue
+            elapsed_h = (now - exp_dt).total_seconds() / 3600.0
+            if elapsed_h < delay_h or elapsed_h > 96:
+                continue
+
+            # Never let checkin fire later for an already-expired trial
+            if oid_str not in state["trial_checkin_sent"]:
+                state["trial_checkin_sent"][oid_str] = "superseded_by_expiry"
+                changed = True
+            try:
+                oid_int = int(order.get("order_id") or oid_str)
+            except (TypeError, ValueError):
+                oid_int = 0
+            exp_by_uid.setdefault(uid, []).append((exp_dt, oid_int, oid_str, order))
+
+        for uid, cands in exp_by_uid.items():
+            if sent_users is not None and uid in sent_users:
+                continue
+            cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            _, _, best_oid_str, _ = cands[0]
+            for _, _, old_oid_str, _ in cands[1:]:
+                state["trial_expired_followup_sent"][old_oid_str] = "superseded"
+                changed = True
+
+            lang = _get_user_lang(uid)
+            offer_line = ""
+            if offer_enabled and offer_pct > 0:
+                offer = grant_personal_flash_offer(uid, offer_pct, offer_hrs, reason="trial_convert")
+                if offer:
+                    actual_pct = int(offer.get("discount_percent") or offer_pct)
+                    rem_txt = _format_remaining_short(offer.get("expires_at"), lang=lang) or (f"{offer_hrs} ساعت" if lang == "fa" else f"{offer_hrs}h")
+                    if lang == "fa":
+                        offer_line = f"\n🎁 <b>{actual_pct}٪ تخفیف اختصاصی</b> برای اولین خریدت فعال شد (معتبر تا {rem_txt})."
+                    else:
+                        offer_line = f"\n🎁 <b>{actual_pct}% personal discount</b> unlocked for your first plan (valid {rem_txt})."
+
+            rows = [
+                [InlineKeyboardButton(
+                    text="🛒 مشاهده بسته‌ها و خرید فوری" if lang == "fa" else "🛒 View Plans & Buy Now",
+                    callback_data="buy_service",
+                    style="success",
+                )]
+            ]
+            if starter:
+                s_cat, s_pkg = starter
+                s_price = int(s_pkg.get("price") or 0)
+                s_vol = s_pkg.get("volume") or 0
+                vol_lbl = ("نامحدود" if s_vol == 0 else f"{s_vol} گیگ") if lang == "fa" else ("Unlimited" if s_vol == 0 else f"{s_vol} GB")
+                rows.append([
+                    InlineKeyboardButton(
+                        text=(f"⚡ شروع سریع: {vol_lbl} ({s_price:,} ت)" if lang == "fa" else f"⚡ Quick Start: {vol_lbl} ({s_price:,} T)"),
+                        callback_data=f"buy_package_{s_cat['id']}_{s_pkg['id']}",
+                        style="primary",
+                    )
+                ])
+
+            if lang == "fa":
+                text = (
+                    f"⏳ <b>تست رایگان شما به پایان رسید!</b>\n\n"
+                    f"اگر دنبال اینترنت پرسرعت و پایدار برای استفاده روزانه هستی، می‌تونی همین الان اشتراک اصلی رو تو کمتر از ۱ دقیقه فعال کنی.{offer_line}"
+                )
+            else:
+                text = (
+                    f"⏳ <b>Your free trial has ended!</b>\n\n"
+                    f"Ready for fast, uninterrupted internet? Activate your full plan in under a minute.{offer_line}"
+                )
+
+            sent_ok = await _safe_send_nudge(bot, uid, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            state["trial_expired_followup_sent"][best_oid_str] = now.isoformat()
+            changed = True
+            if sent_ok and sent_users is not None:
+                sent_users.add(uid)
+
+    # 2. Active trial usage check-in (1 newest active trial per user)
     checkin_cfg = settings.get("trial_checkin", {}) or {}
     if checkin_cfg.get("enabled", True):
         delay_min = max(15, int(checkin_cfg.get("delay_minutes") or 150))
@@ -1287,6 +1605,7 @@ async def _process_trial_conversions(bot: Bot, settings: dict, state: dict) -> b
             is_wg_panel_order,
         )
 
+        active_by_uid: Dict[int, List[Tuple[datetime, int, str, dict]]] = {}
         for oid_str, order in list(orders.items()):
             if not isinstance(order, dict) or not _is_test_order_obj(order):
                 continue
@@ -1302,6 +1621,10 @@ async def _process_trial_conversions(bot: Bot, settings: dict, state: dict) -> b
                 state["trial_checkin_sent"][oid_str] = now.isoformat()
                 changed = True
                 continue
+            if oid_str in state.get("trial_expired_at", {}):
+                state["trial_checkin_sent"][oid_str] = "superseded_by_expiry"
+                changed = True
+                continue
 
             created_dt = _parse_order_dt(order, prefer_approved=True)
             if created_dt is None:
@@ -1309,6 +1632,21 @@ async def _process_trial_conversions(bot: Bot, settings: dict, state: dict) -> b
             elapsed_min = (now - created_dt).total_seconds() / 60.0
             if elapsed_min < delay_min or elapsed_min > 72 * 60:
                 continue
+
+            try:
+                oid_int = int(order.get("order_id") or oid_str)
+            except (TypeError, ValueError):
+                oid_int = 0
+            active_by_uid.setdefault(uid, []).append((created_dt, oid_int, oid_str, order))
+
+        for uid, cands in active_by_uid.items():
+            if sent_users is not None and uid in sent_users:
+                continue
+            cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            _, oid_int, oid_str, order = cands[0]
+            for _, _, old_oid_str, _ in cands[1:]:
+                state["trial_checkin_sent"][old_oid_str] = "superseded"
+                changed = True
 
             is_wg_trial = is_wg_panel_order(order)
             email = order.get("email") or ""
@@ -1335,7 +1673,6 @@ async def _process_trial_conversions(bot: Bot, settings: dict, state: dict) -> b
                     logger.debug(f"[trial_checkin] traffic check failed for #{oid_str}: {e}")
 
             lang = _get_user_lang(uid)
-            oid_int = int(order.get("order_id") or oid_str)
 
             if used_mb is not None and used_mb < min_used_mb:
                 if is_wg_trial:
@@ -1454,94 +1791,22 @@ async def _process_trial_conversions(bot: Bot, settings: dict, state: dict) -> b
                         ]
                     )
 
-            await _safe_send_nudge(bot, uid, text, reply_markup=kb)
+            sent_ok = await _safe_send_nudge(bot, uid, text, reply_markup=kb)
             state["trial_checkin_sent"][oid_str] = now.isoformat()
             changed = True
-
-    # Follow up expired/exhausted trials
-    exp_cfg = settings.get("trial_expired_followup", {}) or {}
-    if exp_cfg.get("enabled", True):
-        delay_h = max(1, int(exp_cfg.get("delay_hours") or 6))
-        offer_enabled = bool(exp_cfg.get("offer_enabled", False))
-        offer_pct = int(exp_cfg.get("offer_discount_percent") or 10)
-        offer_hrs = int(exp_cfg.get("offer_valid_hours") or 12)
-        starter = _pick_starter_package()
-
-        for oid_str, exp_iso in list(state.get("trial_expired_at", {}).items()):
-            if oid_str in state["trial_expired_followup_sent"]:
-                continue
-            order = orders.get(oid_str)
-            if not isinstance(order, dict):
-                state["trial_expired_followup_sent"][oid_str] = now.isoformat()
-                changed = True
-                continue
-            uid = order.get("user_id")
-            if not uid or not _is_user_eligible_for_nudge(uid):
-                continue
-            if _user_has_paid_purchase(uid):
-                state["trial_expired_followup_sent"][oid_str] = now.isoformat()
-                changed = True
-                continue
-
-            exp_dt = parse_tehran_datetime(exp_iso)
-            if exp_dt is None:
-                continue
-            elapsed_h = (now - exp_dt).total_seconds() / 3600.0
-            if elapsed_h < delay_h or elapsed_h > 96:
-                continue
-
-            lang = _get_user_lang(uid)
-            offer_line = ""
-            if offer_enabled and offer_pct > 0:
-                offer = grant_personal_flash_offer(uid, offer_pct, offer_hrs, reason="trial_convert")
-                if offer:
-                    actual_pct = int(offer.get("discount_percent") or offer_pct)
-                    rem_txt = _format_remaining_short(offer.get("expires_at"), lang=lang) or (f"{offer_hrs} ساعت" if lang == "fa" else f"{offer_hrs}h")
-                    if lang == "fa":
-                        offer_line = f"\n🎁 <b>{actual_pct}٪ تخفیف اختصاصی</b> برای اولین خریدت فعال شد (معتبر تا {rem_txt})."
-                    else:
-                        offer_line = f"\n🎁 <b>{actual_pct}% personal discount</b> unlocked for your first plan (valid {rem_txt})."
-
-            rows = [
-                [InlineKeyboardButton(
-                    text="🛒 مشاهده بسته‌ها و خرید فوری" if lang == "fa" else "🛒 View Plans & Buy Now",
-                    callback_data="buy_service",
-                    style="success",
-                )]
-            ]
-            if starter:
-                s_cat, s_pkg = starter
-                s_price = int(s_pkg.get("price") or 0)
-                s_vol = s_pkg.get("volume") or 0
-                vol_lbl = ("نامحدود" if s_vol == 0 else f"{s_vol} گیگ") if lang == "fa" else ("Unlimited" if s_vol == 0 else f"{s_vol} GB")
-                rows.append([
-                    InlineKeyboardButton(
-                        text=(f"⚡ شروع سریع: {vol_lbl} ({s_price:,} ت)" if lang == "fa" else f"⚡ Quick Start: {vol_lbl} ({s_price:,} T)"),
-                        callback_data=f"buy_package_{s_cat['id']}_{s_pkg['id']}",
-                        style="primary",
-                    )
-                ])
-
-            if lang == "fa":
-                text = (
-                    f"⏳ <b>تست رایگان شما به پایان رسید!</b>\n\n"
-                    f"اگر دنبال اینترنت پرسرعت و پایدار برای استفاده روزانه هستی، می‌تونی همین الان اشتراک اصلی رو تو کمتر از ۱ دقیقه فعال کنی.{offer_line}"
-                )
-            else:
-                text = (
-                    f"⏳ <b>Your free trial has ended!</b>\n\n"
-                    f"Ready for fast, uninterrupted internet? Activate your full plan in under a minute.{offer_line}"
-                )
-
-            await _safe_send_nudge(bot, uid, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-            state["trial_expired_followup_sent"][oid_str] = now.isoformat()
-            changed = True
+            if sent_ok and sent_users is not None:
+                sent_users.add(uid)
 
     return changed
 
 
-async def _process_abandoned_orders(bot: Bot, settings: dict, state: dict) -> bool:
-    """Phase 3: Recover awaiting_payment orders (R1 ~15min exempt from quiet hours, R2 ~6h)."""
+async def _process_abandoned_orders(
+    bot: Bot,
+    settings: dict,
+    state: dict,
+    sent_users: Optional[set] = None,
+) -> bool:
+    """Phase 3: Recover abandoned/timed-out orders (max 1 reminder per user per cycle)."""
     changed = False
     now = now_tehran()
     cfg = settings.get("abandoned_cart", {}) or {}
@@ -1565,8 +1830,15 @@ async def _process_abandoned_orders(bot: Bot, settings: dict, state: dict) -> bo
     except Exception:
         pass
 
+    r1_by_uid: Dict[int, List[Tuple[datetime, int, str, dict, float]]] = {}
+    r2_by_uid: Dict[int, List[Tuple[datetime, int, str, dict]]] = {}
+
     for oid_str, order in list(orders.items()):
-        if not isinstance(order, dict) or order.get("status") != "awaiting_payment":
+        if not isinstance(order, dict) or _is_test_order_obj(order):
+            continue
+        status = order.get("status")
+        is_timed_out = status == "cancelled" and order.get("cancelled_reason") == "timeout_expired"
+        if status != "awaiting_payment" and not is_timed_out:
             continue
         o_type = str(order.get("type", "")).lower()
         if o_type == "test":
@@ -1593,128 +1865,168 @@ async def _process_abandoned_orders(bot: Bot, settings: dict, state: dict) -> bo
         if elapsed_h > 48:
             continue
 
+        try:
+            oid_int = int(order.get("order_id") or oid_str)
+        except (TypeError, ValueError):
+            oid_int = 0
+
+        if status == "awaiting_payment" and not is_invoice_expired(order, now=now):
+            if oid_str not in state["abandoned_r1_sent"] and elapsed_min >= r1_min:
+                r1_by_uid.setdefault(uid, []).append((created_dt, oid_int, oid_str, order, elapsed_min))
+                continue
+
+        if oid_str not in state["abandoned_r2_sent"] and elapsed_h >= r2_hours and not is_in_quiet_hours(now):
+            r2_by_uid.setdefault(uid, []).append((created_dt, oid_int, oid_str, order))
+
+    # Reminder 1 (shortly after invoice creation — exempt from quiet hours, 1 per user)
+    for uid, cands in r1_by_uid.items():
+        cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        _, oid_int, oid_str, order, elapsed_min = cands[0]
+        for _, _, old_oid_str, _, _ in cands[1:]:
+            state["abandoned_r1_sent"][old_oid_str] = "superseded"
+            changed = True
+        if sent_users is not None and uid in sent_users:
+            continue
+
         lang = _get_user_lang(uid)
-        oid_int = int(order.get("order_id") or oid_str)
         price = int(order.get("payable_amount") or order.get("price") or order.get("amount") or 0)
-
-        # Reminder 1 (shortly after invoice creation — active user, exempt from quiet hours)
         is_shortage_topup = bool(order.get("is_shortage_topup"))
-        if oid_str not in state["abandoned_r1_sent"] and elapsed_min >= r1_min:
-            rem_sms_min = max(0, int(sms_window_min - elapsed_min))
-            if lang == "fa":
-                sms_note = (
-                    f"\n⏳ <i>مهلت رزرو مبلغ منحصربه‌فرد شما حدود {rem_sms_min} دقیقه دیگر باقی مانده است.</i>"
-                    if (sms_enabled and rem_sms_min > 0)
-                    else ""
-                )
-                shortage_note = (
-                    "\n⚡ <i>این سفارش برای پرداخت کسری موجودی و فعال‌سازی خودکار بسته است.</i>"
-                    if is_shortage_topup
-                    else ""
-                )
-                text = (
-                    f"🛒 <b>سفارش #{oid_int} هنوز منتظر تکمیل پرداخت است!</b>\n\n"
-                    f"💳 مبلغ قابل پرداخت: <b>{price:,} تومان</b>{sms_note}{shortage_note}\n"
-                    f"اگر واریز را انجام داده‌اید کافیست رسید را بفرستید یا دکمه بررسی را بزنید:"
-                )
-                rows = [[
-                    InlineKeyboardButton(text="📸 ارسال رسید / ادامه پرداخت", callback_data=f"send_receipt_{oid_int}", style="success")
-                ]]
-                if sms_enabled:
-                    rows.append([InlineKeyboardButton(text="✅ پرداخت کردم بررسی کن", callback_data=f"verify_sms_pay_{oid_int}", style="primary")])
-                rows.append([
-                    InlineKeyboardButton(text="🔄 تغییر بسته", callback_data="buy_service"),
-                    InlineKeyboardButton(text="💬 سوالی دارم", callback_data="ai_chat"),
-                ])
-            else:
-                sms_note = (
-                    f"\n⏳ <i>Your unique payment reservation expires in ~{rem_sms_min} min.</i>"
-                    if (sms_enabled and rem_sms_min > 0)
-                    else ""
-                )
-                shortage_note = (
-                    "\n⚡ <i>This invoice tops up your balance shortage and activates your plan automatically.</i>"
-                    if is_shortage_topup
-                    else ""
-                )
-                text = (
-                    f"🛒 <b>Order #{oid_int} is still waiting for payment!</b>\n\n"
-                    f"💳 Amount due: <b>{price:,} Toman</b>{sms_note}{shortage_note}\n"
-                    f"If you already transferred, send your receipt or tap verify below:"
-                )
-                rows = [[
-                    InlineKeyboardButton(text="📸 Send Receipt / Continue", callback_data=f"send_receipt_{oid_int}", style="success")
-                ]]
-                if sms_enabled:
-                    rows.append([InlineKeyboardButton(text="✅ I Paid, Verify Now", callback_data=f"verify_sms_pay_{oid_int}", style="primary")])
-                rows.append([
-                    InlineKeyboardButton(text="🔄 Change Package", callback_data="buy_service"),
-                    InlineKeyboardButton(text="💬 Ask Support", callback_data="ai_chat"),
-                ])
+        rem_sms_min = max(0, int(sms_window_min - elapsed_min))
 
-            await _safe_send_nudge(bot, uid, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-            state["abandoned_r1_sent"][oid_str] = now.isoformat()
+        if lang == "fa":
+            sms_note = (
+                f"\n⏳ <i>مهلت رزرو مبلغ منحصربه‌فرد شما حدود {rem_sms_min} دقیقه دیگر باقی مانده است.</i>"
+                if (sms_enabled and rem_sms_min > 0)
+                else ""
+            )
+            shortage_note = (
+                "\n⚡ <i>این سفارش برای پرداخت کسری موجودی و فعال‌سازی خودکار بسته است.</i>"
+                if is_shortage_topup
+                else ""
+            )
+            text = (
+                f"🛒 <b>سفارش #{oid_int} هنوز منتظر تکمیل پرداخت است!</b>\n\n"
+                f"💳 مبلغ قابل پرداخت: <b>{price:,} تومان</b>{sms_note}{shortage_note}\n"
+                f"اگر واریز را انجام داده‌اید کافیست رسید را بفرستید یا دکمه بررسی را بزنید:"
+            )
+            rows = [[
+                InlineKeyboardButton(text="📸 ارسال رسید / ادامه پرداخت", callback_data=f"send_receipt_{oid_int}", style="success")
+            ]]
+            if sms_enabled:
+                rows.append([InlineKeyboardButton(text="✅ پرداخت کردم بررسی کن", callback_data=f"verify_sms_pay_{oid_int}", style="primary")])
+            rows.append([
+                InlineKeyboardButton(text="🔄 تغییر بسته", callback_data="buy_service"),
+                InlineKeyboardButton(text="💬 سوالی دارم", callback_data="ai_chat"),
+            ])
+        else:
+            sms_note = (
+                f"\n⏳ <i>Your unique payment reservation expires in ~{rem_sms_min} min.</i>"
+                if (sms_enabled and rem_sms_min > 0)
+                else ""
+            )
+            shortage_note = (
+                "\n⚡ <i>This invoice tops up your balance shortage and activates your plan automatically.</i>"
+                if is_shortage_topup
+                else ""
+            )
+            text = (
+                f"🛒 <b>Order #{oid_int} is still waiting for payment!</b>\n\n"
+                f"💳 Amount due: <b>{price:,} Toman</b>{sms_note}{shortage_note}\n"
+                f"If you already transferred, send your receipt or tap verify below:"
+            )
+            rows = [[
+                InlineKeyboardButton(text="📸 Send Receipt / Continue", callback_data=f"send_receipt_{oid_int}", style="success")
+            ]]
+            if sms_enabled:
+                rows.append([InlineKeyboardButton(text="✅ I Paid, Verify Now", callback_data=f"verify_sms_pay_{oid_int}", style="primary")])
+            rows.append([
+                InlineKeyboardButton(text="🔄 Change Package", callback_data="buy_service"),
+                InlineKeyboardButton(text="💬 Ask Support", callback_data="ai_chat"),
+            ])
+
+        sent_ok = await _safe_send_nudge(bot, uid, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        state["abandoned_r1_sent"][oid_str] = now.isoformat()
+        changed = True
+        if sent_ok and sent_users is not None:
+            sent_users.add(uid)
+
+    # Reminder 2 (respects quiet hours, 1 per user)
+    for uid, cands in r2_by_uid.items():
+        if sent_users is not None and uid in sent_users:
+            continue
+        cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        _, oid_int, oid_str, order = cands[0]
+        for _, _, old_oid_str, _ in cands[1:]:
+            state["abandoned_r2_sent"][old_oid_str] = "superseded"
             changed = True
 
-        # Reminder 2 (respects quiet hours)
-        elif oid_str not in state["abandoned_r2_sent"] and elapsed_h >= r2_hours and not is_in_quiet_hours(now):
-            offer_line = ""
-            if rescue_enabled and rescue_pct > 0 and not _user_has_paid_purchase(uid):
-                offer = grant_personal_flash_offer(uid, rescue_pct, rescue_hrs, reason="cart_rescue")
-                if offer:
-                    actual_pct = int(offer.get("discount_percent") or rescue_pct)
-                    rem_txt = _format_remaining_short(offer.get("expires_at"), lang=lang) or (f"{rescue_hrs} ساعت" if lang == "fa" else f"{rescue_hrs} hours")
-                    if lang == "fa":
-                        offer_line = f"\n\n🎁 <b>هدیه تکمیل خرید:</b> <b>{actual_pct}٪ تخفیف ویژه</b> به مدت {rem_txt} روی حسابت فعال شد!"
-                    else:
-                        offer_line = f"\n\n🎁 <b>Checkout Bonus:</b> <b>{actual_pct}% OFF</b> activated on your account for {rem_txt}!"
+        lang = _get_user_lang(uid)
+        offer_line = ""
+        if rescue_enabled and rescue_pct > 0 and not _user_has_paid_purchase(uid):
+            offer = grant_personal_flash_offer(uid, rescue_pct, rescue_hrs, reason="cart_rescue")
+            if offer:
+                actual_pct = int(offer.get("discount_percent") or rescue_pct)
+                rem_txt = _format_remaining_short(offer.get("expires_at"), lang=lang) or (f"{rescue_hrs} ساعت" if lang == "fa" else f"{rescue_hrs} hours")
+                if lang == "fa":
+                    offer_line = f"\n\n🎁 <b>هدیه تکمیل خرید:</b> <b>{actual_pct}٪ تخفیف ویژه</b> به مدت {rem_txt} روی حسابت فعال شد!"
+                else:
+                    offer_line = f"\n\n🎁 <b>Checkout Bonus:</b> <b>{actual_pct}% OFF</b> activated on your account for {rem_txt}!"
 
-            intent_obj = order.get("auto_purchase_intent") if isinstance(order.get("auto_purchase_intent"), dict) else {}
-            cat_id = order.get("category_id") or intent_obj.get("category_id")
-            pkg_id = order.get("package_id") or intent_obj.get("package_id")
-            parent_oid = order.get("parent_order_id") or intent_obj.get("extend_order_id")
-            if parent_oid and cat_id and pkg_id:
-                cta_cb = f"quick_extend_same_{parent_oid}_{cat_id}_{pkg_id}"
-            elif parent_oid:
-                cta_cb = f"extend_service_{parent_oid}"
-            elif cat_id and pkg_id:
-                cta_cb = f"buy_package_{cat_id}_{pkg_id}"
-            else:
-                cta_cb = f"send_receipt_{oid_int}"
+        intent_obj = order.get("auto_purchase_intent") if isinstance(order.get("auto_purchase_intent"), dict) else {}
+        cat_id = order.get("category_id") or intent_obj.get("category_id")
+        pkg_id = order.get("package_id") or intent_obj.get("package_id")
+        parent_oid = order.get("parent_order_id") or intent_obj.get("extend_order_id")
+        if parent_oid and cat_id and pkg_id:
+            cta_cb = f"quick_extend_same_{parent_oid}_{cat_id}_{pkg_id}"
+        elif parent_oid:
+            cta_cb = f"extend_service_{parent_oid}"
+        elif cat_id and pkg_id:
+            cta_cb = f"buy_package_{cat_id}_{pkg_id}"
+        elif order.get("status") == "awaiting_payment":
+            cta_cb = f"send_receipt_{oid_int}"
+        else:
+            cta_cb = "buy_service"
 
-            if lang == "fa":
-                text = (
-                    f"👋 <b>هنوز به سرویس نیاز داری؟</b>\n\n"
-                    f"سفارش #{oid_int} نیمه‌کاره مانده بود. هر زمان آماده بودی می‌تونی با یک کلیک ادامه بدی و فوری کانفیگت رو تحویل بگیری.{offer_line}"
-                )
-                rows = [
-                    [InlineKeyboardButton(text="⚡ ادامه و تکمیل خرید", callback_data=cta_cb, style="success")],
-                    [
-                        InlineKeyboardButton(text="✨ پیشنهاد بسته ارزان‌تر", callback_data="ai_purchase_advisor_start", style="primary"),
-                        InlineKeyboardButton(text="❌ لغو سفارش", callback_data=f"cancel_order_{oid_int}", style="danger"),
-                    ],
-                ]
-            else:
-                text = (
-                    f"👋 <b>Still looking to get connected?</b>\n\n"
-                    f"Your order #{oid_int} wasn't completed yet. Tap below to resume and get instant delivery.{offer_line}"
-                )
-                rows = [
-                    [InlineKeyboardButton(text="⚡ Resume Checkout", callback_data=cta_cb, style="success")],
-                    [
-                        InlineKeyboardButton(text="✨ Smart Advisor", callback_data="ai_purchase_advisor_start", style="primary"),
-                        InlineKeyboardButton(text="❌ Cancel Order", callback_data=f"cancel_order_{oid_int}", style="danger"),
-                    ],
-                ]
+        if lang == "fa":
+            text = (
+                f"👋 <b>هنوز به سرویس نیاز داری؟</b>\n\n"
+                f"سفارش #{oid_int} نیمه‌کاره مانده بود. هر زمان آماده بودی می‌تونی با یک کلیک ادامه بدی و فوری کانفیگت رو تحویل بگیری.{offer_line}"
+            )
+            rows = [
+                [InlineKeyboardButton(text="⚡ ادامه و تکمیل خرید", callback_data=cta_cb, style="success")],
+                [
+                    InlineKeyboardButton(text="✨ پیشنهاد بسته ارزان‌تر", callback_data="ai_purchase_advisor_start", style="primary"),
+                    InlineKeyboardButton(text="❌ لغو سفارش", callback_data=f"cancel_order_{oid_int}", style="danger"),
+                ],
+            ]
+        else:
+            text = (
+                f"👋 <b>Still looking to get connected?</b>\n\n"
+                f"Your order #{oid_int} wasn't completed yet. Tap below to resume and get instant delivery.{offer_line}"
+            )
+            rows = [
+                [InlineKeyboardButton(text="⚡ Resume Checkout", callback_data=cta_cb, style="success")],
+                [
+                    InlineKeyboardButton(text="✨ Smart Advisor", callback_data="ai_purchase_advisor_start", style="primary"),
+                    InlineKeyboardButton(text="❌ Cancel Order", callback_data=f"cancel_order_{oid_int}", style="danger"),
+                ],
+            ]
 
-            await _safe_send_nudge(bot, uid, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-            state["abandoned_r2_sent"][oid_str] = now.isoformat()
-            changed = True
+        sent_ok = await _safe_send_nudge(bot, uid, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        state["abandoned_r2_sent"][oid_str] = now.isoformat()
+        changed = True
+        if sent_ok and sent_users is not None:
+            sent_users.add(uid)
 
     return changed
 
 
-async def _process_viewed_package_nudges(bot: Bot, settings: dict, state: dict) -> bool:
+async def _process_viewed_package_nudges(
+    bot: Bot,
+    settings: dict,
+    state: dict,
+    sent_users: Optional[set] = None,
+) -> bool:
     """Phase 3: Gentle nudge for users who inspected a package without issuing an invoice."""
     changed = False
     now = now_tehran()
@@ -1741,6 +2053,8 @@ async def _process_viewed_package_nudges(bot: Bot, settings: dict, state: dict) 
         except (TypeError, ValueError):
             continue
 
+        if sent_users is not None and uid in sent_users:
+            continue
         if not _is_user_eligible_for_nudge(uid):
             continue
 
@@ -1802,17 +2116,24 @@ async def _process_viewed_package_nudges(bot: Bot, settings: dict, state: dict) 
             if can_take_test:
                 rows.append([InlineKeyboardButton(text="🎁 Try Free Trial First", callback_data="get_test_service", style="primary")])
 
-        await _safe_send_nudge(bot, uid, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        sent_ok = await _safe_send_nudge(bot, uid, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         state["viewed_nudge_sent"][uid_str] = now.isoformat()
         user.pop("last_viewed_package", None)
         schedule_file_save("users", delay=2.0)
         changed = True
+        if sent_ok and sent_users is not None:
+            sent_users.add(uid)
 
     return changed
 
 
-async def _process_winback_campaigns(bot: Bot, settings: dict, state: dict) -> bool:
-    """Phase 3: Win-back reminders 3 & 7 days after paid service expiry."""
+async def _process_winback_campaigns(
+    bot: Bot,
+    settings: dict,
+    state: dict,
+    sent_users: Optional[set] = None,
+) -> bool:
+    """Phase 3: Win-back reminders after paid service expiry (1 newest expired service/user)."""
     changed = False
     now = now_tehran()
     if is_in_quiet_hours(now):
@@ -1828,6 +2149,8 @@ async def _process_winback_campaigns(bot: Bot, settings: dict, state: dict) -> b
     offer_enabled = bool(cfg.get("offer_enabled", False))
     offer_pct = int(cfg.get("offer_discount_percent") or 10)
     offer_hrs = int(cfg.get("offer_valid_hours") or 24)
+
+    winback_by_uid: Dict[int, List[Tuple[datetime, int, str, dict, int, str]]] = {}
 
     for oid_str, exp_iso in list(state.get("service_expired_at", {}).items()):
         order = orders.get(oid_str)
@@ -1848,8 +2171,10 @@ async def _process_winback_campaigns(bot: Bot, settings: dict, state: dict) -> b
         if elapsed_days > max(milestones) + 14:
             continue
 
-        oid_int = int(order.get("order_id") or oid_str)
-        lang = _get_user_lang(uid)
+        try:
+            oid_int = int(order.get("order_id") or oid_str)
+        except (TypeError, ValueError):
+            oid_int = 0
 
         for day in milestones:
             mark_key = f"{oid_str}_{day}"
@@ -1857,64 +2182,78 @@ async def _process_winback_campaigns(bot: Bot, settings: dict, state: dict) -> b
                 continue
             if elapsed_days < day:
                 continue
-
-            offer_line = ""
-            if offer_enabled and offer_pct > 0:
-                offer = grant_personal_flash_offer(uid, offer_pct, offer_hrs, reason="winback")
-                if offer:
-                    actual_pct = int(offer.get("discount_percent") or offer_pct)
-                    rem_txt = _format_remaining_short(offer.get("expires_at"), lang=lang) or (f"{offer_hrs} ساعت" if lang == "fa" else f"{offer_hrs} hours")
-                    if lang == "fa":
-                        offer_line = f"\n\n🎁 <b>هدیه بازگشت شما:</b> <b>{actual_pct}٪ تخفیف ویژه</b> به مدت {rem_txt} برای تمدید یا خرید جدید فعال شد!"
-                    else:
-                        offer_line = f"\n\n🎁 <b>Welcome-Back Gift:</b> <b>{actual_pct}% OFF</b> active for {rem_txt}!"
-
-            winback_cb = f"extend_service_{oid_int}"
-            if settings.get("quick_renew_button", True):
-                w_cat_id = order.get("category_id")
-                w_pkg_id = order.get("package_id")
-                if w_cat_id is not None and w_pkg_id is not None:
-                    is_pkg_active = any(
-                        c.get("id") == w_cat_id and c.get("is_active", True)
-                        and any(p.get("id") == w_pkg_id and p.get("is_active", True) for p in c.get("packages", []))
-                        for c in READY_PACKAGES.get("categories", [])
-                    )
-                    if is_pkg_active:
-                        winback_cb = f"quick_extend_same_{oid_int}_{w_cat_id}_{w_pkg_id}"
-
-            if lang == "fa":
-                text = (
-                    f"🔄 <b>دلمون برات تنگ شده بود!</b>\n\n"
-                    f"سرویس #{oid_int} مدتیه که منقضی شده. خبر خوب اینکه با تمدید همین سرویس، <b>لینک اشتراکت بدون تغییر می‌مونه</b> و داخل برنامه نیاز به هیچ تنظیم جدیدی نداری.{offer_line}"
-                )
-                kb = InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [InlineKeyboardButton(text="⚡ تمدید فوری همین سرویس", callback_data=winback_cb, style="success")],
-                        [InlineKeyboardButton(text="🛒 خرید اشتراک جدید", callback_data="buy_service", style="primary")],
-                    ]
-                )
-            else:
-                text = (
-                    f"🔄 <b>We miss having you connected!</b>\n\n"
-                    f"Your service #{oid_int} expired recently. Renewing keeps your <b>exact same subscription link</b>—zero reconfiguration needed in your app.{offer_line}"
-                )
-                kb = InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [InlineKeyboardButton(text="⚡ Renew Same Service", callback_data=winback_cb, style="success")],
-                        [InlineKeyboardButton(text="🛒 Buy New Plan", callback_data="buy_service", style="primary")],
-                    ]
-                )
-
-            await _safe_send_nudge(bot, uid, text, reply_markup=kb)
-            state["winback_sent"][mark_key] = now.isoformat()
-            changed = True
+            winback_by_uid.setdefault(uid, []).append((exp_dt, oid_int, oid_str, order, day, mark_key))
             break
+
+    for uid, cands in winback_by_uid.items():
+        if sent_users is not None and uid in sent_users:
+            continue
+        cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        _, oid_int, _, order, _, best_mark_key = cands[0]
+        for _, _, _, _, _, old_mark_key in cands[1:]:
+            state["winback_sent"][old_mark_key] = "superseded"
+            changed = True
+
+        lang = _get_user_lang(uid)
+        offer_line = ""
+        if offer_enabled and offer_pct > 0:
+            offer = grant_personal_flash_offer(uid, offer_pct, offer_hrs, reason="winback")
+            if offer:
+                actual_pct = int(offer.get("discount_percent") or offer_pct)
+                rem_txt = _format_remaining_short(offer.get("expires_at"), lang=lang) or (f"{offer_hrs} ساعت" if lang == "fa" else f"{offer_hrs} hours")
+                if lang == "fa":
+                    offer_line = f"\n\n🎁 <b>هدیه بازگشت شما:</b> <b>{actual_pct}٪ تخفیف ویژه</b> به مدت {rem_txt} برای تمدید یا خرید جدید فعال شد!"
+                else:
+                    offer_line = f"\n\n🎁 <b>Welcome-Back Gift:</b> <b>{actual_pct}% OFF</b> active for {rem_txt}!"
+
+        winback_cb = f"extend_service_{oid_int}"
+        if settings.get("quick_renew_button", True):
+            w_cat_id = order.get("category_id")
+            w_pkg_id = order.get("package_id")
+            if w_cat_id is not None and w_pkg_id is not None:
+                is_pkg_active = any(
+                    c.get("id") == w_cat_id and c.get("is_active", True)
+                    and any(p.get("id") == w_pkg_id and p.get("is_active", True) for p in c.get("packages", []))
+                    for c in READY_PACKAGES.get("categories", [])
+                )
+                if is_pkg_active:
+                    winback_cb = f"quick_extend_same_{oid_int}_{w_cat_id}_{w_pkg_id}"
+
+        if lang == "fa":
+            text = (
+                f"🔄 <b>دلمون برات تنگ شده بود!</b>\n\n"
+                f"سرویس #{oid_int} مدتیه که منقضی شده. خبر خوب اینکه با تمدید همین سرویس، <b>لینک اشتراکت بدون تغییر می‌مونه</b> و داخل برنامه نیاز به هیچ تنظیم جدیدی نداری.{offer_line}"
+            )
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="⚡ تمدید فوری همین سرویس", callback_data=winback_cb, style="success")],
+                    [InlineKeyboardButton(text="🛒 خرید اشتراک جدید", callback_data="buy_service", style="primary")],
+                ]
+            )
+        else:
+            text = (
+                f"🔄 <b>We miss having you connected!</b>\n\n"
+                f"Your service #{oid_int} expired recently. Renewing keeps your <b>exact same subscription link</b>—zero reconfiguration needed in your app.{offer_line}"
+            )
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="⚡ Renew Same Service", callback_data=winback_cb, style="success")],
+                    [InlineKeyboardButton(text="🛒 Buy New Plan", callback_data="buy_service", style="primary")],
+                ]
+            )
+
+        sent_ok = await _safe_send_nudge(bot, uid, text, reply_markup=kb)
+        state["winback_sent"][best_mark_key] = now.isoformat()
+        changed = True
+        if sent_ok and sent_users is not None:
+            sent_users.add(uid)
 
     return changed
 
 
 async def run_conversion_engine_cycle(bot: Optional[Bot]) -> Dict[str, Any]:
     """Run one periodic sweep of all automated conversion & recovery processors."""
+    expire_stale_open_invoices()
     if bot is None:
         return {"skipped": "no_bot"}
     settings = get_conversion_settings()
@@ -1925,15 +2264,16 @@ async def run_conversion_engine_cycle(bot: Optional[Bot]) -> Dict[str, Any]:
 
     state = load_conversion_state()
     changed = False
+    sent_users: set = set()
 
     for name, fn in (
-        ("trial", _process_trial_conversions),
         ("abandoned", _process_abandoned_orders),
-        ("viewed", _process_viewed_package_nudges),
+        ("trial", _process_trial_conversions),
         ("winback", _process_winback_campaigns),
+        ("viewed", _process_viewed_package_nudges),
     ):
         try:
-            if await fn(bot, settings, state):
+            if await fn(bot, settings, state, sent_users=sent_users):
                 changed = True
         except asyncio.CancelledError:
             raise

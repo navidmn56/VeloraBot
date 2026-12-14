@@ -7,7 +7,7 @@ balance_system.py
 
 from strings import t
 import html as html_module
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List, Tuple
 
 from database import TEHRAN_TZ, now_tehran, now_tehran_iso
@@ -399,6 +399,10 @@ def create_balance_order(
                 logger_inst.error(f"Error reserving unique top-up amount: {e}")
             raise RuntimeError(f"Could not reserve unique amount: {e}") from e
 
+    from services.conversion_engine import get_invoice_deadline_minutes
+    dl_min = get_invoice_deadline_minutes()
+    expires_at_iso = (now + timedelta(minutes=dl_min)).isoformat()
+
     order_payload = {
         'order_id': order_id,
         'user_id': user_id,
@@ -417,6 +421,8 @@ def create_balance_order(
         'email': None,
         'payment_method': 'card',
         'rejected_reason': '',
+        'deadline_minutes': dl_min,
+        'expires_at': expires_at_iso,
         'created_at': now_tehran_iso(),
         'updated_at': now_tehran_iso()
     }
@@ -674,6 +680,12 @@ async def quick_amount_selected(callback: CallbackQuery):
     coupon_applied = user_state.get('coupon_applied', False)
 
     # ─── ساخت سفارش ───
+    from services.conversion_engine import (
+        enforce_max_open_invoices,
+        format_closed_invoices_alert,
+    )
+    closed_ids = enforce_max_open_invoices(user_id, max_open=2)
+
     try:
         order_id = create_balance_order(user_id, amount)
     except Exception as e:
@@ -718,7 +730,10 @@ async def quick_amount_selected(callback: CallbackQuery):
         _main.user_states[user_id]['coupon_applied'] = True
         _main.user_states[user_id]['coupon_discount'] = coupon_discount or 0
 
-    await safe_answer(callback, t('order_created_56134af734', lang))
+    if closed_ids:
+        await safe_answer(callback, format_closed_invoices_alert(closed_ids, lang, max_open=2), alert=True)
+    else:
+        await safe_answer(callback, t('order_created_56134af734', lang))
 
 
 async def pay_shortage_card(callback: CallbackQuery):
@@ -861,21 +876,11 @@ async def pay_shortage_card(callback: CallbackQuery):
                 shortage = plan['shortage']
                 charge_amount = plan['charge_amount']
 
-                # Cancel any previous open shortage orders for this user to avoid stale collisions
-                for old_oid_str, old_o in list(_main.orders.items()):
-                    if (
-                        isinstance(old_o, dict)
-                        and old_o.get('user_id') == user_id
-                        and old_o.get('type') == 'balance_charge'
-                        and old_o.get('is_shortage_topup')
-                        and old_o.get('status') == 'awaiting_payment'
-                    ):
-                        try:
-                            old_oid_int = int(old_o.get('order_id') or old_oid_str)
-                            _main.update_order(old_oid_int, status='cancelled')
-                            _cancel_balance_sms_reservation_safe(old_oid_int)
-                        except Exception:
-                            pass
+                from services.conversion_engine import (
+                    enforce_max_open_invoices,
+                    format_closed_invoices_alert,
+                )
+                closed_ids = enforce_max_open_invoices(user_id, max_open=2)
 
                 eff_coupon_code = disc_info.get('coupon_code') or current_state.get('coupon_code')
                 intent = {
@@ -1008,7 +1013,10 @@ async def pay_shortage_card(callback: CallbackQuery):
         new_state.update(preserved_coupon)
     _main.user_states[user_id] = new_state
 
-    await safe_answer(callback, t('order_created_56134af734', lang))
+    if closed_ids:
+        await safe_answer(callback, format_closed_invoices_alert(closed_ids, lang, max_open=2), alert=True)
+    else:
+        await safe_answer(callback, t('order_created_56134af734', lang))
 
 
 async def custom_amount_input(callback: CallbackQuery):
@@ -1171,6 +1179,12 @@ async def process_balance_amount(message: Message):
                     'coupon_applied': True
                 }
 
+            from services.conversion_engine import (
+                enforce_max_open_invoices,
+                format_closed_invoices_alert,
+            )
+            closed_ids = enforce_max_open_invoices(user_id, max_open=2)
+
             try:
                 order_id = create_balance_order(user_id, amount)
             except Exception as e:
@@ -1182,6 +1196,8 @@ async def process_balance_amount(message: Message):
 
             order = _main.orders.get(str(order_id))
             text = _build_balance_receipt_text(order, lang, mode="card")
+            if closed_ids:
+                text = f"<b>{html_module.escape(format_closed_invoices_alert(closed_ids, lang, max_open=2))}</b>\n\n" + text
             payable_num = order.get('payable_amount') or order.get('price') or amount
 
             # ✅ شماره کارت بدون فاصله برای کپی

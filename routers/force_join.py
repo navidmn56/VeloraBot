@@ -366,6 +366,41 @@ async def _render_optional_channel_menu(target, lang: str, is_edit: bool = True)
                 f"• After join / with Force-Join: <code>{html.escape(joined_preview)}</code>"
             )
 
+    if lang == "fa":
+        try:
+            from services.conversion_engine import get_conversion_settings
+            _rcfg = (get_conversion_settings().get("optional_channel_reward") or {})
+        except Exception:
+            _rcfg = {}
+        _r_on = bool(_rcfg.get("enabled"))
+        _r_type = str(_rcfg.get("reward_type") or "balance")
+        _r_type_lbl = "💰 اعتبار کیف پول" if _r_type == "balance" else "🏷 تخفیف خودکار"
+        _r_status = "🟢 فعال" if _r_on else "🔴 خاموش"
+        _r_amt = int(_rcfg.get("amount_toman") or 10000)
+        _r_pct = int(_rcfg.get("discount_percent") or 10)
+        _r_hrs = int(_rcfg.get("valid_hours") or 48)
+        text += (
+            f"\n\n🎁 <b>پاداش عضویت در کانال:</b> {_r_status} ({_r_type_lbl})\n"
+            f"• مبلغ اعتبار: <b>{_r_amt:,} تومان</b> | تخفیف: <b>{_r_pct}%</b> (اعتبار {_r_hrs} ساعت)"
+        )
+    else:
+        try:
+            from services.conversion_engine import get_conversion_settings
+            _rcfg = (get_conversion_settings().get("optional_channel_reward") or {})
+        except Exception:
+            _rcfg = {}
+        _r_on = bool(_rcfg.get("enabled"))
+        _r_type = str(_rcfg.get("reward_type") or "balance")
+        _r_type_lbl = "💰 Wallet Credit" if _r_type == "balance" else "🏷 Auto Discount"
+        _r_status = "🟢 ON" if _r_on else "🔴 OFF"
+        _r_amt = int(_rcfg.get("amount_toman") or 10000)
+        _r_pct = int(_rcfg.get("discount_percent") or 10)
+        _r_hrs = int(_rcfg.get("valid_hours") or 48)
+        text += (
+            f"\n\n🎁 <b>Channel Join Reward:</b> {_r_status} ({_r_type_lbl})\n"
+            f"• Wallet Credit: <b>{_r_amt:,} T</b> | Discount: <b>{_r_pct}%</b> ({_r_hrs}h)"
+        )
+
     color_row = [
         InlineKeyboardButton(
             text=f"{'✅ ' if cur_style == st else ''}{lbls[0 if lang == 'fa' else 1]}",
@@ -414,6 +449,31 @@ async def _render_optional_channel_menu(target, lang: str, is_edit: bool = True)
             callback_data="force_join_optional_remove",
             style="danger",
         )])
+    buttons.append([
+        InlineKeyboardButton(
+            text=("🟢 پاداش عضویت" if _r_on else "🔴 پاداش عضویت") if lang == "fa" else ("🟢 Join Gift" if _r_on else "🔴 Join Gift"),
+            callback_data="gt:oc_en",
+        ),
+        InlineKeyboardButton(
+            text=(f"🔁 نوع: {_r_type_lbl}" if lang == "fa" else f"🔁 Type: {_r_type_lbl}"),
+            callback_data="growth_cycle_channel_type",
+            style="primary",
+        ),
+    ])
+    buttons.append([
+        InlineKeyboardButton(
+            text=(f"✏️ مبلغ: {_r_amt:,} ت" if lang == "fa" else f"✏️ Credit: {_r_amt:,} T"),
+            callback_data="ge:oc_at",
+        ),
+        InlineKeyboardButton(
+            text=(f"✏️ تخفیف: {_r_pct}%" if lang == "fa" else f"✏️ Disc: {_r_pct}%"),
+            callback_data="ge:oc_dp",
+        ),
+        InlineKeyboardButton(
+            text=(f"✏️ اعتبار: {_r_hrs}س" if lang == "fa" else f"✏️ Valid: {_r_hrs}h"),
+            callback_data="ge:oc_vh",
+        ),
+    ])
     buttons.append([InlineKeyboardButton(
         text=t('back_14968ad63f', lang),
         callback_data="admin_force_join",
@@ -423,6 +483,15 @@ async def _render_optional_channel_menu(target, lang: str, is_edit: bool = True)
         await target.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
     else:
         await target.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+async def render_optional_channel_panel(target, admin_id: int) -> None:
+    """Render the unified Optional Channel + Reward menu from CallbackQuery or Message."""
+    lang = get_user(admin_id).get('lang', 'fa')
+    if isinstance(target, CallbackQuery):
+        await _render_optional_channel_menu(target.message, lang, is_edit=True)
+    elif isinstance(target, Message):
+        await _render_optional_channel_menu(target, lang, is_edit=False)
 
 
 @router.callback_query(F.data == "force_join_optional_menu")

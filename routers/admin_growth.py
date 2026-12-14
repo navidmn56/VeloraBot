@@ -109,16 +109,23 @@ GROWTH_TOGGLE_META: Dict[str, Dict[str, Any]] = {
     "ux_ap": {
         "section": "root",
         "key": "auto_popular_badge",
-        "back_menu": "storefront",
+        "back_menu": "admin_packages",
         "label_fa": "نشان پرفروش خودکار",
         "label_en": "Auto Popular 🔥",
     },
     "ux_pa": {
         "section": "root",
         "key": "price_anchoring_hint",
-        "back_menu": "storefront",
+        "back_menu": "admin_packages",
         "label_fa": "نکته به‌صرفه‌ترین",
         "label_en": "Best Value Hint",
+    },
+    "ux_cd": {
+        "section": "root",
+        "key": "category_descriptions_preview",
+        "back_menu": "admin_packages",
+        "label_fa": "خلاصه توضیحات دسته‌ها",
+        "label_en": "Category Desc Preview",
     },
     "ux_ic": {
         "section": "root",
@@ -137,21 +144,21 @@ GROWTH_TOGGLE_META: Dict[str, Dict[str, Any]] = {
     "ux_tu": {
         "section": "root",
         "key": "trial_config_upgrade_cta",
-        "back_menu": "storefront",
+        "back_menu": "admin_test",
         "label_fa": "دکمه خرید زیر تست",
         "label_en": "Trial Config CTA",
     },
     "ux_qr": {
         "section": "root",
         "key": "quick_renew_button",
-        "back_menu": "storefront",
+        "back_menu": "admin_alerts",
         "label_fa": "تمدید ۱-کلیک بسته",
         "label_en": "1-Tap Renew",
     },
     "ux_ai": {
         "section": "root",
         "key": "ai_consultative_sales",
-        "back_menu": "storefront",
+        "back_menu": "admin_ai",
         "label_fa": "مشاور فروش AI",
         "label_en": "AI Sales Tone",
     },
@@ -261,7 +268,7 @@ GROWTH_TOGGLE_META: Dict[str, Dict[str, Any]] = {
     "oc_en": {
         "section": "optional_channel_reward",
         "key": "enabled",
-        "back_menu": "channel",
+        "back_menu": "force_join_opt",
         "label_fa": "پاداش کانال اختیاری",
         "label_en": "Channel Reward",
     },
@@ -304,7 +311,7 @@ GROWTH_FIELD_META: Dict[str, Dict[str, Any]] = {
         "kind": "int",
         "min": 1,
         "max": 100,
-        "back_menu": "storefront",
+        "back_menu": "admin_packages",
         "title_fa": "حداقل خرید برای نشان خودکار پرفروش 🔥",
         "title_en": "Minimum Sales for Auto Popular 🔥 Badge",
         "help_fa": "پرفروش‌ترین بسته هر دسته وقتی حداقل این تعداد خرید موفق داشته باشد به‌صورت خودکار نشان 🔥 می‌گیرد.",
@@ -674,7 +681,7 @@ GROWTH_FIELD_META: Dict[str, Dict[str, Any]] = {
         "kind": "int",
         "min": 1000,
         "max": 500000,
-        "back_menu": "channel",
+        "back_menu": "force_join_opt",
         "title_fa": "مبلغ اعتبار هدیه عضویت کانال",
         "title_en": "Channel Reward Wallet Amount",
         "help_fa": "وقتی نوع هدیه روی «اعتبار کیف پول» باشد، این مبلغ یک‌بار به کاربر عضو‌شده تعلق می‌گیرد.",
@@ -688,7 +695,7 @@ GROWTH_FIELD_META: Dict[str, Dict[str, Any]] = {
         "kind": "int",
         "min": 1,
         "max": 80,
-        "back_menu": "channel",
+        "back_menu": "force_join_opt",
         "title_fa": "درصد تخفیف هدیه عضویت کانال",
         "title_en": "Channel Reward Discount %",
         "help_fa": "وقتی نوع هدیه روی «کد تخفیف خودکار» باشد، این درصد یک‌بار روی حساب کاربر فعال می‌شود.",
@@ -702,7 +709,7 @@ GROWTH_FIELD_META: Dict[str, Dict[str, Any]] = {
         "kind": "int",
         "min": 1,
         "max": 720,
-        "back_menu": "channel",
+        "back_menu": "force_join_opt",
         "title_fa": "مدت اعتبار تخفیف هدیه کانال",
         "title_en": "Channel Discount Validity",
         "help_fa": "در حالت تخفیف، هدیه عضویت کانال تا چند ساعت اعتبار داشته باشد.",
@@ -742,7 +749,7 @@ GROWTH_FIELD_META: Dict[str, Dict[str, Any]] = {
 }
 
 _UX_TOGGLE_IDS = (
-    "ux_sp", "ux_mp", "ux_ap", "ux_pa", "ux_ic",
+    "ux_sp", "ux_mp", "ux_ap", "ux_pa", "ux_cd", "ux_ic",
     "ux_sa", "ux_tu", "ux_qr", "ux_ai", "ux_dl",
 )
 _FINANCIAL_TOGGLE_IDS = (
@@ -826,34 +833,37 @@ async def _render_growth_hub(target, user_id: int, is_edit: bool = True) -> None
             f"• نرخ تبدیل ورودی‌های ۳۰ روز: <b>{stats30['overall_conversion_rate']:.1f}%</b> ({stats30['cohort_paid_users']} از {stats30['total_users']} نفر)\n"
             f"• تبدیل تست به خرید: <b>{stats30['trial_to_paid_rate']:.1f}%</b> | خریداران فعال بازه: <b>{stats30['paid_users']}</b>\n"
             f"• نجات سبد رهاشده: <b>{stats30['recovered_count']}</b> سفارش | میانگین سبد: <b>{stats30['aov']:,} ت</b>\n\n"
-            "🧩 <b>بخش‌های قابل مدیریت:</b>\n"
-            f"• 🛍 <b>تجربه خرید و UX:</b> اعتمادسازی، پرفروش 🔥، کوپن داخل فاکتور، کسری خودکار، تمدید ۱-کلیک\n"
-            f"• 🧪 <b>تبدیل تست:</b> {_on_off(tc.get('enabled') or te.get('enabled'), lang)} | "
-            f"🛒 <b>سبد و بازدید:</b> {_on_off(ac.get('enabled') or vn.get('enabled'), lang)}\n"
-            f"• 🔄 <b>بازگشت مشتری:</b> {_on_off(wb.get('enabled'), lang)} | "
+            "🧩 <b>یکپارچه با پنل‌های اصلی ربات (بدون تکرار):</b>\n"
+            f"• 🧪 <b>تست:</b> {_on_off(tc.get('enabled') or te.get('enabled'), lang)} | "
+            f"🛒 <b>سبد رهاشده:</b> {_on_off(ac.get('enabled') or vn.get('enabled'), lang)}\n"
+            f"• 🔄 <b>بازگشت (Win-Back):</b> {_on_off(wb.get('enabled'), lang)} | "
             f"📣 <b>پاداش کانال:</b> {_on_off(oc.get('enabled'), lang)}\n\n"
-            "💡 <i>هر دکمه زیر وارد تنظیمات کامل همان بخش (روشن/خاموش + ویرایش اعداد + توضیح فارسی) می‌شود:</i>"
+            "💡 <i>هر بخش یا در همین‌جا تنظیم می‌شود یا مستقیم به پنل تخصصی خودش می‌رود:</i>"
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="📊 داشبورد کامل قیف فروش", callback_data="growth_funnel_30", style="success")],
             [
-                InlineKeyboardButton(text="🛍 تجربه خرید و UX", callback_data="growth_menu_storefront", style="primary"),
+                InlineKeyboardButton(text="🛍 ویترین و تسویه", callback_data="growth_menu_storefront", style="primary"),
                 InlineKeyboardButton(text="🎁 مشوق‌های مالی", callback_data="growth_menu_incentives", style="primary"),
             ],
             [
-                InlineKeyboardButton(text="🧪 تبدیل تست", callback_data="growth_menu_trial", style="primary"),
-                InlineKeyboardButton(text="🛒 سبد و بازدید", callback_data="growth_menu_abandoned", style="primary"),
-            ],
-            [
-                InlineKeyboardButton(text="🔄 بازگشت مشتری", callback_data="growth_menu_winback", style="primary"),
-                InlineKeyboardButton(text="📣 پاداش کانال", callback_data="growth_menu_channel", style="primary"),
-            ],
-            [
-                InlineKeyboardButton(text="⚙️ موتور و سکوت شب", callback_data="growth_menu_general", style="primary"),
+                InlineKeyboardButton(text="🛒 سبد رهاشده و بازدید", callback_data="growth_menu_abandoned", style="primary"),
                 InlineKeyboardButton(text="🔗 لینک‌های کمپین", callback_data="growth_deeplink_builder", style="success"),
             ],
             [
+                InlineKeyboardButton(text="🧪 سرویس تست و تبدیل", callback_data="admin_test_service", style="primary"),
+                InlineKeyboardButton(text="🔔 هشدارها و Win-Back", callback_data="admin_alert_settings", style="primary"),
+            ],
+            [
+                InlineKeyboardButton(text="📦 بسته‌های آماده و 🔥", callback_data="admin_ready_packages", style="primary"),
+                InlineKeyboardButton(text="📣 کانال اختیاری و هدیه", callback_data="force_join_optional_menu", style="primary"),
+            ],
+            [
+                InlineKeyboardButton(text="🤖 تنظیمات AI", callback_data="admin_ai_settings", style="primary"),
                 InlineKeyboardButton(text="📢 برودکست هدفمند", callback_data="admin_broadcast", style="primary"),
+            ],
+            [
+                InlineKeyboardButton(text="⚙️ موتور و سکوت شب", callback_data="growth_menu_general", style="primary"),
                 InlineKeyboardButton(text="📘 راهنمای سریع", callback_data="growth_help_guide", style="primary"),
             ],
             [InlineKeyboardButton(text=t("back_14968ad63f", lang), callback_data="admin_panel", style="danger")],
@@ -870,33 +880,37 @@ async def _render_growth_hub(target, user_id: int, is_edit: bool = True) -> None
             f"• Cohort Conversion: <b>{stats30['overall_conversion_rate']:.1f}%</b> ({stats30['cohort_paid_users']}/{stats30['total_users']})\n"
             f"• Trial → Paid: <b>{stats30['trial_to_paid_rate']:.1f}%</b> | Paying in Window: <b>{stats30['paid_users']}</b>\n"
             f"• Recovered Carts: <b>{stats30['recovered_count']}</b> | AOV: <b>{stats30['aov']:,} T</b>\n\n"
-            "🧩 <b>Modules:</b>\n"
+            "🧩 <b>Unified with Native Admin Panels:</b>\n"
             f"• 🧪 <b>Trial Engine:</b> {_on_off(tc.get('enabled') or te.get('enabled'), lang)} | "
             f"🛒 <b>Cart &amp; Views:</b> {_on_off(ac.get('enabled') or vn.get('enabled'), lang)}\n"
             f"• 🔄 <b>Win-Back:</b> {_on_off(wb.get('enabled'), lang)} | "
             f"📣 <b>Channel Gift:</b> {_on_off(oc.get('enabled'), lang)}\n\n"
-            "💡 <i>Pick any category below to toggle features or edit thresholds with clear descriptions:</i>"
+            "💡 <i>Controls route cleanly to their owning panel with zero duplicate settings:</i>"
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="📊 Conversion Funnel Dashboard", callback_data="growth_funnel_30", style="success")],
             [
-                InlineKeyboardButton(text="🛍 Storefront UX", callback_data="growth_menu_storefront", style="primary"),
+                InlineKeyboardButton(text="🛍 Storefront & Checkout", callback_data="growth_menu_storefront", style="primary"),
                 InlineKeyboardButton(text="🎁 Financial Incentives", callback_data="growth_menu_incentives", style="primary"),
             ],
             [
-                InlineKeyboardButton(text="🧪 Trial Engine", callback_data="growth_menu_trial", style="primary"),
                 InlineKeyboardButton(text="🛒 Cart & Views", callback_data="growth_menu_abandoned", style="primary"),
-            ],
-            [
-                InlineKeyboardButton(text="🔄 Win-Back", callback_data="growth_menu_winback", style="primary"),
-                InlineKeyboardButton(text="📣 Channel Reward", callback_data="growth_menu_channel", style="primary"),
-            ],
-            [
-                InlineKeyboardButton(text="⚙️ Engine & Quiet Hours", callback_data="growth_menu_general", style="primary"),
                 InlineKeyboardButton(text="🔗 Deep-Link Builder", callback_data="growth_deeplink_builder", style="success"),
             ],
             [
+                InlineKeyboardButton(text="🧪 Test & Trial Flow", callback_data="admin_test_service", style="primary"),
+                InlineKeyboardButton(text="🔔 Alerts & Win-Back", callback_data="admin_alert_settings", style="primary"),
+            ],
+            [
+                InlineKeyboardButton(text="📦 Packages & Badges", callback_data="admin_ready_packages", style="primary"),
+                InlineKeyboardButton(text="📣 Channel Reward", callback_data="force_join_optional_menu", style="primary"),
+            ],
+            [
+                InlineKeyboardButton(text="🤖 AI Settings", callback_data="admin_ai_settings", style="primary"),
                 InlineKeyboardButton(text="📢 Segmented Broadcast", callback_data="admin_broadcast", style="primary"),
+            ],
+            [
+                InlineKeyboardButton(text="⚙️ Engine & Quiet Hours", callback_data="growth_menu_general", style="primary"),
                 InlineKeyboardButton(text="📘 Quick Guide", callback_data="growth_help_guide", style="primary"),
             ],
             [InlineKeyboardButton(text=t("back_14968ad63f", lang), callback_data="admin_panel", style="danger")],
@@ -1041,57 +1055,76 @@ async def growth_funnel_dashboard(callback: CallbackQuery):
 
 
 async def _render_growth_submenu(target, menu_key: str, user_id: int) -> None:
+    if menu_key in ("force_join_opt", "channel"):
+        from routers.force_join import render_optional_channel_panel
+        await render_optional_channel_panel(target, user_id)
+        return
+    if menu_key == "admin_ai":
+        from routers.admin_ai import render_admin_ai_settings
+        await render_admin_ai_settings(target, user_id)
+        return
+    if menu_key == "admin_alerts":
+        from routers.admin_packages import render_admin_alert_settings
+        await render_admin_alert_settings(target, user_id)
+        return
+    if menu_key == "admin_test":
+        from routers.admin_test import render_admin_test_service
+        await render_admin_test_service(target, user_id)
+        return
+    if menu_key == "admin_packages":
+        from routers.admin_packages import show_ready_packages_menu
+        if isinstance(target, CallbackQuery):
+            await show_ready_packages_menu(target)
+        elif isinstance(target, Message):
+            await show_ready_packages_menu(target)
+        return
+
     lang = get_user(user_id).get("lang", "fa")
     s = get_conversion_settings()
+    custom_back_row = None
 
     if menu_key == "storefront":
         if lang == "fa":
             text = (
-                "🛍 <b>تجربه خرید، اعتمادسازی و تمدید (UX بدون هزینه)</b>\n"
-                "<i>کاهش اصطکاک خرید برای کاربران بدون دادن تخفیف اضافه</i>\n"
+                "🛍 <b>ویترین ورود، تسویه و لینک‌های کمپین</b>\n"
+                "<i>کاهش اصطکاک خرید و افزایش اعتماد بدون هزینه اضافی</i>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"• <b>اعتمادسازی /start:</b> {_on_off(s.get('onboarding_social_proof', True), lang)} — نمایش مزایا و امتیاز از <b>{s.get('social_proof_min_reviews', 5)} نظر</b> به بالا\n"
+                f"• <b>اعتمادسازی /start:</b> {_on_off(s.get('onboarding_social_proof', True), lang)} — نمایش امتیاز از <b>{s.get('social_proof_min_reviews', 5)} نظر</b> به بالا\n"
                 f"• <b>اولویت منوی خرید اول:</b> {_on_off(s.get('first_buyer_menu_priority', True), lang)} — قرارگیری تست و مشاور AI در ردیف بالای منو\n"
-                f"• <b>نشان پرفروش خودکار 🔥:</b> {_on_off(s.get('auto_popular_badge', True), lang)} — حداقل <b>{s.get('auto_popular_min_orders', 3)} سفارش</b> در دسته\n"
-                f"• <b>نکته به‌صرفه‌ترین/گیگ:</b> {_on_off(s.get('price_anchoring_hint', True), lang)} — معرفی اقتصادی‌ترین بسته در لیست\n"
                 f"• <b>کوپن داخل فاکتور:</b> {_on_off(s.get('checkout_inline_coupon', True), lang)} — ورود سریع کوپن و بازگشت به همان بسته\n"
                 f"• <b>پرداخت فقط کسری موجودی:</b> {_on_off(s.get('shortage_autopay_enabled', True), lang)} — واریز مابقی و تحویل خودکار\n"
-                f"• <b>دکمه خرید زیر تست:</b> {_on_off(s.get('trial_config_upgrade_cta', True), lang)} — دکمه تبدیل سریع روی پیام کانفیگ تست\n"
-                f"• <b>تمدید ۱-کلیک همان بسته:</b> {_on_off(s.get('quick_renew_button', True), lang)} — دکمه تمدید مستقیم در هشدارها و Win-Back\n"
-                f"• <b>لحن مشاور فروش AI:</b> {_on_off(s.get('ai_consultative_sales', True), lang)} — راهنمایی خریدار مردد در چت هوش مصنوعی\n"
-                f"• <b>لینک‌های کمپین (?start=):</b> {_on_off(s.get('campaign_deeplinks_enabled', True), lang)} — ورود مستقیم به تست، بسته یا کوپن"
+                f"• <b>لینک‌های کمپین (?start=):</b> {_on_off(s.get('campaign_deeplinks_enabled', True), lang)} — ورود مستقیم به تست، بسته یا کوپن\n\n"
+                "💡 <i>تنظیمات 🔥 پرفروش، خلاصه دسته‌ها، AI و تست به پنل تخصصی خودشان منتقل شده‌اند.</i>"
             )
         else:
             text = (
-                "🛍 <b>Storefront UX &amp; Frictionless Buying (Zero-cost)</b>\n"
-                "<i>Improves buyer trust &amp; conversion without discounts</i>\n"
+                "🛍 <b>Storefront, Checkout &amp; Campaign Links</b>\n"
+                "<i>Boosts buyer trust &amp; checkout speed without discounts</i>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"• <b>Welcome Trust Block:</b> {_on_off(s.get('onboarding_social_proof', True), lang)} (from <b>{s.get('social_proof_min_reviews', 5)}</b> reviews)\n"
                 f"• <b>1st-Buyer Menu Priority:</b> {_on_off(s.get('first_buyer_menu_priority', True), lang)}\n"
-                f"• <b>Auto Popular 🔥 Badge:</b> {_on_off(s.get('auto_popular_badge', True), lang)} (min <b>{s.get('auto_popular_min_orders', 3)}</b> sales)\n"
-                f"• <b>Best Value/GB Hint:</b> {_on_off(s.get('price_anchoring_hint', True), lang)}\n"
                 f"• <b>Inline Checkout Coupon:</b> {_on_off(s.get('checkout_inline_coupon', True), lang)}\n"
                 f"• <b>Shortage Auto-Pay:</b> {_on_off(s.get('shortage_autopay_enabled', True), lang)}\n"
-                f"• <b>Trial Config Buy CTA:</b> {_on_off(s.get('trial_config_upgrade_cta', True), lang)}\n"
-                f"• <b>1-Tap Quick Renew:</b> {_on_off(s.get('quick_renew_button', True), lang)}\n"
-                f"• <b>AI Sales Guidance:</b> {_on_off(s.get('ai_consultative_sales', True), lang)}\n"
-                f"• <b>Campaign Deep Links:</b> {_on_off(s.get('campaign_deeplinks_enabled', True), lang)}"
+                f"• <b>Campaign Deep Links:</b> {_on_off(s.get('campaign_deeplinks_enabled', True), lang)}\n\n"
+                "💡 <i>Popular badges, AI tone &amp; trial CTA live in their native admin panels.</i>"
             )
         rows = [
             [_toggle_btn("ux_sp", s, lang), _toggle_btn("ux_mp", s, lang)],
-            [_toggle_btn("ux_ap", s, lang), _toggle_btn("ux_pa", s, lang)],
             [_toggle_btn("ux_ic", s, lang), _toggle_btn("ux_sa", s, lang)],
-            [_toggle_btn("ux_tu", s, lang), _toggle_btn("ux_qr", s, lang)],
-            [_toggle_btn("ux_ai", s, lang), _toggle_btn("ux_dl", s, lang)],
+            [_toggle_btn("ux_dl", s, lang)],
+            [_edit_btn("sp_mr", s, lang, "حداقل نظر امتیاز" if lang == "fa" else "Min Reviews")],
             [
-                _edit_btn("sp_mr", s, lang, "حداقل نظر امتیاز" if lang == "fa" else "Min Reviews"),
-                _edit_btn("ap_mo", s, lang, "حداقل فروش 🔥" if lang == "fa" else "Min Popular Sales"),
+                InlineKeyboardButton(
+                    text="📦 بسته‌های آماده و 🔥" if lang == "fa" else "📦 Ready Packages & 🔥",
+                    callback_data="admin_ready_packages",
+                    style="primary",
+                ),
+                InlineKeyboardButton(
+                    text="🤖 تنظیمات AI" if lang == "fa" else "🤖 AI Settings",
+                    callback_data="admin_ai_settings",
+                    style="primary",
+                ),
             ],
-            [InlineKeyboardButton(
-                text="📦 مدیریت نشان دستی بسته‌ها" if lang == "fa" else "📦 Manage Manual Package Badges",
-                callback_data="admin_ready_packages",
-                style="primary",
-            )],
         ]
 
     elif menu_key == "trial":
@@ -1136,14 +1169,19 @@ async def _render_growth_submenu(target, menu_key: str, user_id: int) -> None:
                 _edit_btn("te_dh", s, lang, "تاخیر انقضا (ساعت)" if lang == "fa" else "Expiry Delay"),
                 _edit_btn("te_op", s, lang, "% تخفیف انقضا" if lang == "fa" else "Expiry %"),
             ],
-            [
-                _edit_btn("te_oh", s, lang, "اعتبار انقضا (ساعت)" if lang == "fa" else "Expiry Hrs"),
-                InlineKeyboardButton(
-                    text="🧪 تنظیمات سرویس تست" if lang == "fa" else "🧪 Test Service Settings",
-                    callback_data="admin_test_service",
-                    style="primary",
-                ),
-            ],
+            [_edit_btn("te_oh", s, lang, "اعتبار انقضا (ساعت)" if lang == "fa" else "Expiry Hrs")],
+        ]
+        custom_back_row = [
+            InlineKeyboardButton(
+                text="🔙 سرویس تست" if lang == "fa" else "🔙 Test Service",
+                callback_data="admin_test_service",
+                style="primary",
+            ),
+            InlineKeyboardButton(
+                text="🚀 مرکز رشد" if lang == "fa" else "🚀 Growth Hub",
+                callback_data="admin_growth_hub",
+                style="danger",
+            ),
         ]
 
     elif menu_key == "abandoned":
@@ -1158,7 +1196,8 @@ async def _render_growth_submenu(target, menu_key: str, user_id: int) -> None:
                 f"   ⏱ یادآور اول: <b>{ac['first_reminder_minutes']} دقیقه</b> | یادآور دوم: <b>{ac['second_reminder_hours']} ساعت</b>\n"
                 f"   🎁 تخفیف نجات یادآور ۲: {_on_off(ac['rescue_offer_enabled'], lang)} — <b>{ac['rescue_discount_percent']}%</b> تا <b>{ac['rescue_valid_hours']} ساعت</b>\n\n"
                 f"2️⃣ <b>یادآور بازدید بسته بدون ساخت فاکتور:</b> {_on_off(vn['enabled'], lang)}\n"
-                f"   ⏱ تاخیر: <b>{vn['delay_minutes']} دقیقه</b> | حداقل فاصله تکرار: <b>{vn['cooldown_days']} روز</b>"
+                f"   ⏱ تاخیر: <b>{vn['delay_minutes']} دقیقه</b> | حداقل فاصله تکرار: <b>{vn['cooldown_days']} روز</b>\n\n"
+                "🛡 <b>محافظ ضداسپم و رسید:</b> سقف هم‌زمان <b>۲ رسید باز</b>، انقضای بی‌صدای پس از مهلت، و حداکثر ۱ پیام خودکار در هر چرخه برای هر کاربر."
             )
         else:
             text = (
@@ -1169,7 +1208,8 @@ async def _render_growth_submenu(target, menu_key: str, user_id: int) -> None:
                 f"   ⏱ R1: <b>{ac['first_reminder_minutes']}m</b> | R2: <b>{ac['second_reminder_hours']}h</b>\n"
                 f"   🎁 Rescue Offer (R2): {_on_off(ac['rescue_offer_enabled'], lang)} — <b>{ac['rescue_discount_percent']}%</b> ({ac['rescue_valid_hours']}h)\n\n"
                 f"2️⃣ <b>Viewed-Package Nudge (No Invoice):</b> {_on_off(vn['enabled'], lang)}\n"
-                f"   ⏱ Delay: <b>{vn['delay_minutes']}m</b> | Cooldown: <b>{vn['cooldown_days']}d</b>"
+                f"   ⏱ Delay: <b>{vn['delay_minutes']}m</b> | Cooldown: <b>{vn['cooldown_days']}d</b>\n\n"
+                "🛡 <b>Anti-Spam &amp; Invoice Guard:</b> Max <b>2 open invoices</b> per user, silent timeout expiry, and at most 1 follow-up per user per sweep."
             )
         rows = [
             [_toggle_btn("ac_en", s, lang), _toggle_btn("ac_ro", s, lang)],
@@ -1216,6 +1256,18 @@ async def _render_growth_submenu(target, menu_key: str, user_id: int) -> None:
                 _edit_btn("wb_op", s, lang, "% تخفیف بازگشت" if lang == "fa" else "Discount %"),
                 _edit_btn("wb_oh", s, lang, "اعتبار (ساعت)" if lang == "fa" else "Valid Hrs"),
             ],
+        ]
+        custom_back_row = [
+            InlineKeyboardButton(
+                text="🔔 تنظیمات هشدارها" if lang == "fa" else "🔔 Alert Settings",
+                callback_data="admin_alert_settings",
+                style="primary",
+            ),
+            InlineKeyboardButton(
+                text="🚀 مرکز رشد" if lang == "fa" else "🚀 Growth Hub",
+                callback_data="admin_growth_hub",
+                style="danger",
+            ),
         ]
 
     elif menu_key == "incentives":
@@ -1264,63 +1316,15 @@ async def _render_growth_submenu(target, menu_key: str, user_id: int) -> None:
             ],
             [_edit_btn("lc_mo", s, lang, "حداقل خرید کش‌بک" if lang == "fa" else "Cashback Min T")],
             [InlineKeyboardButton(
+                text="💰 تنظیمات قیمت و پاداش معرفی" if lang == "fa" else "💰 Price & Referral Settings",
+                callback_data="admin_price_settings",
+                style="primary",
+            )],
+            [InlineKeyboardButton(
                 text="🛑 خاموش کردن همه مشوق‌های مالی" if lang == "fa" else "🛑 Turn OFF All Financial Incentives",
                 callback_data="growth_confirm_disable_incentives",
                 style="danger",
             )],
-        ]
-
-    elif menu_key == "channel":
-        oc = s["optional_channel_reward"]
-        fj = configs_pool.get("force_join_settings", {}) or {}
-        opt_ch = fj.get("optional_channel", {}) or {}
-        opt_active = bool(opt_ch.get("enabled") and opt_ch.get("url"))
-        rtype = oc.get("reward_type", "balance")
-        if lang == "fa":
-            rtype_lbl = "💰 اعتبار کیف پول" if rtype == "balance" else "🏷 تخفیف خودکار"
-            ch_status = "🟢 تنظیم و فعال" if opt_active else "⚠️ هنوز در «عضویت اجباری ← کانال اختیاری» تنظیم نشده"
-            text = (
-                "📣 <b>پاداش عضویت در کانال اختیاری</b>\n"
-                "<i>تشویق به عضویت در کانال بدون بستن راه کاربر جدید</i>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"• <b>وضعیت کانال اختیاری:</b> <b>{ch_status}</b>\n"
-                f"• <b>پاداش عضویت:</b> {_on_off(oc['enabled'], lang)}\n"
-                f"• <b>نوع جایزه:</b> <b>{rtype_lbl}</b>\n"
-                f"• <b>مبلغ اعتبار هدیه:</b> <b>{oc['amount_toman']:,} تومان</b>\n"
-                f"• <b>درصد تخفیف هدیه:</b> <b>{oc['discount_percent']}%</b> (اعتبار <b>{oc['valid_hours']} ساعت</b>)"
-            )
-        else:
-            rtype_lbl = "💰 Wallet Credit" if rtype == "balance" else "🏷 Auto Discount"
-            ch_status = "🟢 Active" if opt_active else "⚠️ Not set in Force-Join → Optional Channel"
-            text = (
-                "📣 <b>Optional Channel Join Reward</b>\n"
-                "<i>Incentivizes joining your channel without blocking entry</i>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"• <b>Optional Channel:</b> <b>{ch_status}</b>\n"
-                f"• <b>Reward Status:</b> {_on_off(oc['enabled'], lang)}\n"
-                f"• <b>Reward Type:</b> <b>{rtype_lbl}</b>\n"
-                f"• <b>Wallet Credit:</b> <b>{oc['amount_toman']:,} Toman</b>\n"
-                f"• <b>Discount Gift:</b> <b>{oc['discount_percent']}%</b> ({oc['valid_hours']}h valid)"
-            )
-        rows = [
-            [_toggle_btn("oc_en", s, lang)],
-            [InlineKeyboardButton(
-                text=f"نوع جایزه: {rtype_lbl} (تغییر)" if lang == "fa" else f"Type: {rtype_lbl} (Switch)",
-                callback_data="growth_cycle_channel_type",
-                style="primary",
-            )],
-            [
-                _edit_btn("oc_at", s, lang, "مبلغ اعتبار" if lang == "fa" else "Amount T"),
-                _edit_btn("oc_dp", s, lang, "درصد تخفیف" if lang == "fa" else "Discount %"),
-            ],
-            [
-                _edit_btn("oc_vh", s, lang, "اعتبار (ساعت)" if lang == "fa" else "Valid Hrs"),
-                InlineKeyboardButton(
-                    text="📣 تنظیم کانال اختیاری" if lang == "fa" else "📣 Force-Join Settings",
-                    callback_data="admin_force_join",
-                    style="primary",
-                ),
-            ],
         ]
 
     else:  # general
@@ -1331,15 +1335,14 @@ async def _render_growth_submenu(target, menu_key: str, user_id: int) -> None:
                 "━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"• <b>کلید اصلی موتور تبدیل خودکار:</b> {_on_off(s.get('enabled'), lang)}\n"
                 f"• <b>ساعات سکوت شب ({s.get('quiet_start_hour', 23)} تا {s.get('quiet_end_hour', 9)} تهران):</b> {_on_off(s.get('quiet_hours_enabled'), lang)}\n\n"
-                "💡 <i>برای تنظیم ۱۰ قابلیت تجربه خرید، از بخش «🛍 تجربه خرید و UX» در منوی قبلی استفاده کنید.</i>"
+                "💡 <i>برای تنظیم بازه اجرای ورکرها، از «مدیریت تسک‌ها» استفاده کنید.</i>"
             )
         else:
             text = (
                 "⚙️ <b>Engine, Quiet Hours &amp; Admin Tools</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"• <b>Master Auto Engine:</b> {_on_off(s.get('enabled'), lang)}\n"
-                f"• <b>Quiet Hours ({s.get('quiet_start_hour', 23)}-{s.get('quiet_end_hour', 9)} Tehran):</b> {_on_off(s.get('quiet_hours_enabled'), lang)}\n\n"
-                "💡 <i>Manage the 10 zero-cost UX features under Storefront UX.</i>"
+                f"• <b>Quiet Hours ({s.get('quiet_start_hour', 23)}-{s.get('quiet_end_hour', 9)} Tehran):</b> {_on_off(s.get('quiet_hours_enabled'), lang)}"
             )
         rows = [
             [_toggle_btn("en_ms", s, lang), _toggle_btn("qh_en", s, lang)],
@@ -1347,6 +1350,11 @@ async def _render_growth_submenu(target, menu_key: str, user_id: int) -> None:
                 _edit_btn("qh_sh", s, lang, "شروع سکوت" if lang == "fa" else "Quiet Start"),
                 _edit_btn("qh_eh", s, lang, "پایان سکوت" if lang == "fa" else "Quiet End"),
             ],
+            [InlineKeyboardButton(
+                text="⏱ مدیریت و زمان‌بندی تسک‌ها" if lang == "fa" else "⏱ Task Manager",
+                callback_data="admin_task_manager",
+                style="primary",
+            )],
             [InlineKeyboardButton(
                 text="▶️ اجرای دستی چرخه بررسی الان" if lang == "fa" else "▶️ Run Conversion Cycle Now",
                 callback_data="growth_run_cycle_now",
@@ -1359,11 +1367,14 @@ async def _render_growth_submenu(target, menu_key: str, user_id: int) -> None:
             )],
         ]
 
-    rows.append([InlineKeyboardButton(
-        text="🔙 بازگشت به مرکز رشد" if lang == "fa" else "🔙 Back to Growth Hub",
-        callback_data="admin_growth_hub",
-        style="danger",
-    )])
+    if custom_back_row is not None:
+        rows.append(custom_back_row)
+    else:
+        rows.append([InlineKeyboardButton(
+            text="🔙 بازگشت به مرکز رشد" if lang == "fa" else "🔙 Back to Growth Hub",
+            callback_data="admin_growth_hub",
+            style="danger",
+        )])
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
     if isinstance(target, CallbackQuery):
         await safe_edit_or_send_text(target, text, reply_markup=kb, parse_mode=ParseMode.HTML)
@@ -1375,7 +1386,11 @@ async def _render_growth_submenu(target, menu_key: str, user_id: int) -> None:
 @admin_only
 async def growth_submenu_handler(callback: CallbackQuery):
     menu_key = callback.data.replace("growth_menu_", "", 1)
-    if menu_key not in ("storefront", "trial", "abandoned", "winback", "incentives", "channel", "general"):
+    allowed_menus = (
+        "storefront", "trial", "abandoned", "winback", "incentives", "channel", "general",
+        "force_join_opt", "admin_ai", "admin_alerts", "admin_test", "admin_packages",
+    )
+    if menu_key not in allowed_menus:
         menu_key = "general"
     await _render_growth_submenu(callback, menu_key, callback.from_user.id)
     await safe_answer(callback)
@@ -1434,7 +1449,7 @@ async def growth_cycle_channel_type(callback: CallbackQuery):
     update_conversion_settings("optional_channel_reward", reward_type=nxt)
     lang = get_user(callback.from_user.id).get("lang", "fa")
     await safe_answer(callback, "✅ تغییر یافت" if lang == "fa" else "✅ Switched")
-    await _render_growth_submenu(callback, "channel", callback.from_user.id)
+    await _render_growth_submenu(callback, "force_join_opt", callback.from_user.id)
 
 
 async def _open_field_edit_prompt(callback: CallbackQuery, fid: str) -> None:

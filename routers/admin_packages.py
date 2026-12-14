@@ -1518,6 +1518,20 @@ async def get_ready_packages_text(lang: str = "fa") -> tuple:
             text += t('no_categories_cb4bd993b7', lang)
             text += t('use_add_category_to_start_04513ee9d7', lang)
         
+        try:
+            from services.conversion_engine import get_conversion_settings
+            _cs = get_conversion_settings()
+        except Exception:
+            _cs = {}
+        _ap_on = bool(_cs.get("auto_popular_badge", True))
+        _pa_on = bool(_cs.get("price_anchoring_hint", True))
+        _cd_on = bool(_cs.get("category_descriptions_preview", False))
+        _ap_min = int(_cs.get("auto_popular_min_orders") or 3)
+        text += (
+            f"\n🛍 <b>نمایش فروشگاه:</b> 🔥 پرفروش ({'🟢' if _ap_on else '🔴'} از {_ap_min} خرید) | "
+            f"💎 نکته ارزان‌ترین ({'🟢' if _pa_on else '🔴'}) | "
+            f"📝 خلاصه دسته‌ها ({'🟢' if _cd_on else '🔴'})"
+        )
         text += "\n━━━━━━━━━━━━━━━━━━━━━━\n"
         text += t('select_an_option_194bca8aac', lang)
         
@@ -1546,6 +1560,26 @@ async def get_ready_packages_text(lang: str = "fa") -> tuple:
                 text=t('delete_category_400c1164ef', lang),
                 callback_data="admin_category_delete_select"
             )],
+            [
+                InlineKeyboardButton(
+                    text="🟢 پرفروش 🔥" if _ap_on else "🔴 پرفروش 🔥",
+                    callback_data="gt:ux_ap",
+                ),
+                InlineKeyboardButton(
+                    text="🟢 نکته به‌صرفه‌ترین" if _pa_on else "🔴 نکته به‌صرفه‌ترین",
+                    callback_data="gt:ux_pa",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🟢 خلاصه توضیحات دسته‌ها" if _cd_on else "🔴 خلاصه توضیحات دسته‌ها",
+                    callback_data="gt:ux_cd",
+                ),
+                InlineKeyboardButton(
+                    text=f"✏️ حداقل خرید 🔥: {_ap_min}",
+                    callback_data="ge:ap_mo",
+                ),
+            ],
             [InlineKeyboardButton(
                 text=t('back_0321ae0d40', lang),
                 callback_data="admin_panel"
@@ -1579,6 +1613,20 @@ async def get_ready_packages_text(lang: str = "fa") -> tuple:
             text += t('no_categories_cb4bd993b7', lang)
             text += t('use_add_category_to_start_04513ee9d7', lang)
         
+        try:
+            from services.conversion_engine import get_conversion_settings
+            _cs = get_conversion_settings()
+        except Exception:
+            _cs = {}
+        _ap_on = bool(_cs.get("auto_popular_badge", True))
+        _pa_on = bool(_cs.get("price_anchoring_hint", True))
+        _cd_on = bool(_cs.get("category_descriptions_preview", False))
+        _ap_min = int(_cs.get("auto_popular_min_orders") or 3)
+        text += (
+            f"\n🛍 <b>Storefront UX:</b> 🔥 Popular ({'🟢' if _ap_on else '🔴'} min {_ap_min}) | "
+            f"💎 Value Hint ({'🟢' if _pa_on else '🔴'}) | "
+            f"📝 Desc Preview ({'🟢' if _cd_on else '🔴'})"
+        )
         text += "\n━━━━━━━━━━━━━━━━━━━━━━\n"
         text += t('select_an_option_194bca8aac', lang)
         
@@ -1607,6 +1655,26 @@ async def get_ready_packages_text(lang: str = "fa") -> tuple:
                 text=t('delete_category_400c1164ef', lang),
                 callback_data="admin_category_delete_select"
             )],
+            [
+                InlineKeyboardButton(
+                    text="🟢 Auto Popular 🔥" if _ap_on else "🔴 Auto Popular 🔥",
+                    callback_data="gt:ux_ap",
+                ),
+                InlineKeyboardButton(
+                    text="🟢 Best Value Hint" if _pa_on else "🔴 Best Value Hint",
+                    callback_data="gt:ux_pa",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🟢 Desc Preview" if _cd_on else "🔴 Desc Preview",
+                    callback_data="gt:ux_cd",
+                ),
+                InlineKeyboardButton(
+                    text=f"✏️ Min Popular: {_ap_min}",
+                    callback_data="ge:ap_mo",
+                ),
+            ],
             [InlineKeyboardButton(
                 text=t('back_0321ae0d40', lang),
                 callback_data="admin_panel"
@@ -1619,7 +1687,7 @@ async def get_ready_packages_text(lang: str = "fa") -> tuple:
 async def show_ready_packages_menu(target):
     """نمایش منوی مدیریت بسته‌های آماده (هم برای CallbackQuery و هم برای Message)"""
     if isinstance(target, types.CallbackQuery):
-        if not getattr(target, "from_user", None) or target.from_user.id != ADMIN_ID_INT:
+        if not getattr(target, "from_user", None) or target.from_user.id != get_admin_id_int():
             return await target.answer("⛔", show_alert=True)
         callback = target
         lang = get_user(callback.from_user.id).get('lang', 'fa')
@@ -1646,7 +1714,7 @@ async def show_ready_packages_menu(target):
         await safe_answer(callback)
             
     elif isinstance(target, types.Message):
-        if not getattr(target, "from_user", None) or target.from_user.id != ADMIN_ID_INT:
+        if not getattr(target, "from_user", None) or target.from_user.id != get_admin_id_int():
             return
         message = target
         lang = get_user(message.from_user.id).get('lang', 'fa')
@@ -3367,19 +3435,14 @@ async def admin_category_packages(callback: CallbackQuery):
 # هندلرهای تنظیمات هشدار
 # ============================================
 
-@router.callback_query(F.data == "admin_alert_settings")
-@admin_only
-async def admin_alert_settings(callback: CallbackQuery):
-    """نمایش تنظیمات سیستم هشدار"""
-    
+async def render_admin_alert_settings(target, admin_id: int) -> None:
+    """نمایش یکپارچه تنظیمات سیستم هشدار + کنترل تمدید ۱-کلیک و Win-Back."""
     global alert_system_settings
-    lang = get_user(callback.from_user.id).get('lang', 'fa')
-    
-    # ✅ بارگذاری تنظیمات از دیتابیس
+    lang = get_user(admin_id).get('lang', 'fa')
+
     if 'alert_settings' in configs_pool and isinstance(configs_pool['alert_settings'], dict):
         alert_system_settings.update(configs_pool['alert_settings'])
-    
-    # ✅ اگر alert_system وجود دارد، از تنظیمات واقعی آن استفاده کن
+
     if alert_system:
         enabled = alert_system.enabled
         volume_thresholds = alert_system.volume_thresholds
@@ -3388,14 +3451,33 @@ async def admin_alert_settings(callback: CallbackQuery):
         enabled = alert_system_settings.get('enabled', True)
         volume_thresholds = alert_system_settings.get('volume_thresholds', [10, 5])
         expiry_warnings = alert_system_settings.get('expiry_warnings', [7, 3, 1])
-    
-    # وضعیت سیستم
+
     system_status = t('i18n_status_active', lang) if enabled else t('i18n_status_inactive', lang)
     log_status = t('i18n_status_connected', lang) if alert_system and alert_system.log_system else t('i18n_status_disconnected', lang)
     cache_status = t('i18n_status_active', lang) if alert_system else t('i18n_status_inactive', lang)
 
     text = t('b_alert_settings_b_b_system_982f1a729d', lang, fa_parts=lambda: (f'{system_status}', f'{volume_thresholds}', f'{expiry_warnings}', f'{log_status}', f'{cache_status}'), en_parts=lambda: (f'{system_status}', f'{volume_thresholds}', f'{expiry_warnings}', f'{log_status}', f'{cache_status}'))
-    
+
+    try:
+        from services.conversion_engine import get_conversion_settings
+        _cs = get_conversion_settings()
+    except Exception:
+        _cs = {}
+    _qr_on = bool(_cs.get("quick_renew_button", True))
+    _wb = _cs.get("winback", {}) or {}
+    _wb_on = bool(_wb.get("enabled", True))
+    _wb_days = ", ".join(str(d) for d in (_wb.get("days_after_expiry") or [3, 7]))
+    if lang == "fa":
+        text += (
+            f"\n⚡ <b>دکمه تمدید ۱-کلیکی روی هشدارها:</b> {'🟢 فعال' if _qr_on else '🔴 خاموش'}\n"
+            f"🔄 <b>بازگشت مشتری بعد انقضا (Win-Back):</b> {'🟢 فعال' if _wb_on else '🔴 خاموش'} ({_wb_days} روز)"
+        )
+    else:
+        text += (
+            f"\n⚡ <b>1-Tap Renew on Alerts:</b> {'🟢 ON' if _qr_on else '🔴 OFF'}\n"
+            f"🔄 <b>Post-Expiry Win-Back:</b> {'🟢 ON' if _wb_on else '🔴 OFF'} ({_wb_days}d)"
+        )
+
     buttons = [
         [InlineKeyboardButton(
             text=f"🔘 {(t('disable_26c50d45c1', lang) if enabled else t('enable_a8db0a64c5', lang))}",
@@ -3425,23 +3507,40 @@ async def admin_alert_settings(callback: CallbackQuery):
             text=t('clear_history_648c7d668a', lang),
             callback_data="admin_clear_alert_history"
         )],
+        [
+            InlineKeyboardButton(
+                text=("🟢 تمدید ۱-کلیک" if _qr_on else "🔴 تمدید ۱-کلیک") if lang == "fa" else ("🟢 1-Tap Renew" if _qr_on else "🔴 1-Tap Renew"),
+                callback_data="gt:ux_qr",
+            ),
+            InlineKeyboardButton(
+                text="🔄 تنظیمات Win-Back" if lang == "fa" else "🔄 Win-Back Settings",
+                callback_data="growth_menu_winback",
+                style="primary",
+            ),
+        ],
         [InlineKeyboardButton(
             text=t('back_to_admin_65c13ab7ff', lang),
             callback_data="admin_panel"
         )]
     ]
-    
-    try:
-        await callback.message.edit_text(
-            text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-            parse_mode=ParseMode.HTML
-        )
-    except Exception as e:
-        if "message is not modified" not in str(e):
-            logger.error(f"Error editing settings message: {e}")
-    
-    await callback.answer()
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+
+    if isinstance(target, CallbackQuery):
+        try:
+            await target.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            if "message is not modified" not in str(e):
+                logger.error(f"Error editing settings message: {e}")
+    elif isinstance(target, Message):
+        await target.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+@router.callback_query(F.data == "admin_alert_settings")
+@admin_only
+async def admin_alert_settings(callback: CallbackQuery):
+    """نمایش تنظیمات سیستم هشدار"""
+    await render_admin_alert_settings(callback, callback.from_user.id)
+    await safe_answer(callback)
 
 
 @router.callback_query(F.data == "admin_alert_toggle")

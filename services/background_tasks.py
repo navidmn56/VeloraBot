@@ -259,6 +259,12 @@ def cleanup_expired_states() -> int:
         logger.warning(f"Error cleaning temp inbound stores: {e}")
 
     try:
+        from services.conversion_engine import expire_stale_open_invoices
+        expire_stale_open_invoices()
+    except Exception as e:
+        logger.debug(f"Error expiring stale open invoices: {e}")
+
+    try:
         now_mono = time.monotonic()
         expired_tg = [k for k, (exp, _) in _tg_user_cache.items() if exp < now_mono]
         for k in expired_tg:

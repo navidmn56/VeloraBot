@@ -244,11 +244,27 @@ def get_admin_test_service_keyboard(settings: dict, lang: str) -> InlineKeyboard
             callback_data="admin_test_users",
             style="primary"
         )],
-        [InlineKeyboardButton(
-            text=t('back_14968ad63f', lang),
-            callback_data="admin_panel"
-        )]
     ]
+    try:
+        from services.conversion_engine import get_conversion_settings
+        _tu_on = bool(get_conversion_settings().get("trial_config_upgrade_cta", True))
+    except Exception:
+        _tu_on = True
+    buttons.append([
+        InlineKeyboardButton(
+            text=("🟢 دکمه خرید زیر تست" if _tu_on else "🔴 دکمه خرید زیر تست") if lang == "fa" else ("🟢 Trial Config CTA" if _tu_on else "🔴 Trial Config CTA"),
+            callback_data="gt:ux_tu",
+        ),
+        InlineKeyboardButton(
+            text="🎯 پیگیری و تبدیل تست" if lang == "fa" else "🎯 Trial Conversion",
+            callback_data="growth_menu_trial",
+            style="primary",
+        ),
+    ])
+    buttons.append([InlineKeyboardButton(
+        text=t('back_14968ad63f', lang),
+        callback_data="admin_panel"
+    )])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -294,16 +310,47 @@ async def build_admin_test_service_content(lang: str) -> tuple[str, InlineKeyboa
     else:
         text += f"\n🏷️ <b>Button Label & Emoji:</b> {t_emoji} {html.escape(t_name_en)} / {html.escape(t_name_fa)}"
 
+    try:
+        from services.conversion_engine import get_conversion_settings
+        _cs = get_conversion_settings()
+    except Exception:
+        _cs = {}
+    _tu_on = bool(_cs.get("trial_config_upgrade_cta", True))
+    _tc_on = bool((_cs.get("trial_checkin") or {}).get("enabled", True))
+    _te_on = bool((_cs.get("trial_expired_followup") or {}).get("enabled", True))
+    if lang == "fa":
+        text += (
+            f"\n🛒 <b>دکمه ارتقا زیر تست:</b> {'🟢 فعال' if _tu_on else '🔴 خاموش'} | "
+            f"🎯 <b>پیگیری تبدیل:</b> {'🟢 فعال' if (_tc_on or _te_on) else '🔴 خاموش'}"
+        )
+    else:
+        text += (
+            f"\n🛒 <b>Trial Buy CTA:</b> {'🟢 ON' if _tu_on else '🔴 OFF'} | "
+            f"🎯 <b>Trial Conversion:</b> {'🟢 ON' if (_tc_on or _te_on) else '🔴 OFF'}"
+        )
+
     kb = get_admin_test_service_keyboard(settings, lang)
     return text, kb
+
+
+async def render_admin_test_service(target, admin_id: int) -> None:
+    """نمایش منوی یکپارچه سرویس تست (برای CallbackQuery و Message)."""
+    lang = get_user(admin_id).get('lang', 'fa')
+    text, kb = await build_admin_test_service_content(lang)
+    if isinstance(target, CallbackQuery):
+        try:
+            await target.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            if "message is not modified" not in str(e):
+                await target.message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    elif isinstance(target, Message):
+        await target.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
 
 
 @router.callback_query(F.data == "admin_test_service")
 @admin_only
 async def admin_test_service_settings(callback: CallbackQuery):
-    lang = get_user(callback.from_user.id).get('lang', 'fa')
-    text, kb = await build_admin_test_service_content(lang)
-    await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await render_admin_test_service(callback, callback.from_user.id)
     await safe_answer(callback)
 
 

@@ -1092,9 +1092,9 @@ async def get_user_display_name(user_id: int) -> str:
         return f"{name_escaped} (ID: {user_id})"
 @router.message(F.photo)
 async def handle_receipt(message: Message):
-    """دریافت فیش واریزی - با تشخیص کامل تمدید و نوع پرداخت"""
+    """دریافت فیش واریزی - با تشخیص کامل تمدید، نوع پرداخت و انقضای رسید"""
     user_id = message.from_user.id
-    
+
     user_state = user_states.get(user_id, {})
     if user_state.get('awaiting_chat'):
         await handle_chat_message(message)
@@ -1102,10 +1102,34 @@ async def handle_receipt(message: Message):
     if user_id == ADMIN_ID_INT and user_state.get('awaiting_chat_reply'):
         await admin_chat_reply(message)
         return
-    if not user_state.get('awaiting_receipt'):
-        logger.debug(f"User {user_id} sent a photo but is not in awaiting_receipt state")
+
+    other_awaiting = any(
+        isinstance(k, str) and k.startswith('awaiting_') and k != 'awaiting_receipt' and user_state.get(k)
+        for k in user_state
+    )
+    if other_awaiting:
         return
-    
+    if not user_state.get('awaiting_receipt') and user_id == ADMIN_ID_INT:
+        return
+
+    from services.conversion_engine import (
+        expire_stale_open_invoices,
+        find_recent_expired_invoice,
+        format_expired_invoice_notice,
+    )
+    expire_stale_open_invoices(user_id)
+
+    valid_orders = get_valid_orders()
+    active_open_orders = [
+        o for o in valid_orders.values()
+        if isinstance(o, dict) and o.get('user_id') == user_id and o.get('status') == 'awaiting_payment'
+    ]
+    recent_expired_order = None if active_open_orders else find_recent_expired_invoice(user_id, within_hours=48)
+
+    if not user_state.get('awaiting_receipt') and not active_open_orders and not recent_expired_order:
+        logger.debug(f"User {user_id} sent a photo with no awaiting_receipt or recent expired invoice")
+        return
+
     if user_id in BLACKLIST:
         logger.warning(f"⛔ blocked user {user_id} attempted to send a receipt")
         await message.reply(
@@ -1115,48 +1139,83 @@ async def handle_receipt(message: Message):
         if user_id in user_states:
             user_states.pop(user_id, None)
         return
-    
+
     lang = get_user(user_id).get('lang', 'fa')
-    
+
+    def _expired_action_kb() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🛒 ثبت سفارش جدید" if lang == "fa" else "🛒 New Order",
+                callback_data="buy_service",
+                style="success",
+            ),
+            InlineKeyboardButton(
+                text="💰 افزایش موجودی" if lang == "fa" else "💰 Top Up Wallet",
+                callback_data="increase_balance",
+                style="primary",
+            ),
+        ]])
+
+    target_oid = user_state.get('current_order_id') if isinstance(user_state, dict) else None
+    if target_oid is not None:
+        target_order = orders.get(str(target_oid))
+        if (
+            isinstance(target_order, dict)
+            and target_order.get('user_id') == user_id
+            and target_order.get('status') == 'cancelled'
+            and target_order.get('cancelled_reason') in ('timeout_expired', 'max_open_invoices')
+        ):
+            if user_id in user_states and isinstance(user_states[user_id], dict):
+                user_states[user_id]['awaiting_receipt'] = False
+            await message.reply(
+                format_expired_invoice_notice(
+                    int(target_oid),
+                    str(target_order.get('cancelled_reason') or 'timeout_expired'),
+                    lang,
+                    html_bold=True,
+                ),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_expired_action_kb(),
+            )
+            return
+
+    if not active_open_orders:
+        if recent_expired_order is not None:
+            exp_oid = int(recent_expired_order.get('order_id') or 0)
+            exp_reason = str(recent_expired_order.get('cancelled_reason') or 'timeout_expired')
+            if user_id in user_states and isinstance(user_states[user_id], dict):
+                user_states[user_id]['awaiting_receipt'] = False
+            await message.reply(
+                format_expired_invoice_notice(exp_oid, exp_reason, lang, html_bold=True),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_expired_action_kb(),
+            )
+            return
+        await message.reply(
+            t('no_order_found_0a02e99eb6', lang),
+            reply_markup=get_back_only_keyboard(lang),
+        )
+        if user_id in user_states and isinstance(user_states[user_id], dict):
+            user_states[user_id]['awaiting_receipt'] = False
+        return
+
     try:
         photo_id = message.photo[-1].file_id
     except Exception:
         await message.reply(t('error_9eed101558', lang))
         return
-    
-    valid_orders = get_valid_orders()
-    pending_orders = []
-    for o in valid_orders.values():
-        if o.get('user_id') == user_id and o.get('status') == 'awaiting_payment':
-            pending_orders.append(o)
-    
-    if not pending_orders:
-        await message.reply(t('no_order_found_0a02e99eb6', lang),
-                           reply_markup=get_back_only_keyboard(lang))
-        if user_id in user_states:
-            user_states[user_id]['awaiting_receipt'] = False
-        return
-    
+
+    pending_orders = active_open_orders
     pending_orders.sort(key=lambda x: x.get('created_at', x.get('date', '')), reverse=True)
-    pending = pending_orders[0]
+    pending = None
+    if target_oid is not None:
+        for cand in pending_orders:
+            if str(cand.get('order_id')) == str(target_oid):
+                pending = cand
+                break
+    if pending is None:
+        pending = pending_orders[0]
     order_id = pending['order_id']
-    
-    if len(pending_orders) > 1:
-        old_orders = pending_orders[1:]
-        for old_o in old_orders:
-            old_id = old_o.get('order_id')
-            update_order(old_id, status='cancelled')
-            _cancel_sms_res_safe(old_id)
-            logger.info(f"🗑 Old order #{old_id} was canceled because a newer order exists")
-        
-        try:
-            old_ids = [str(o.get('order_id')) for o in old_orders]
-            await bot.send_message(
-                user_id,
-                t('your_old_orders_have_been_ex_8782dbdfc3', lang, fa_parts=lambda: (f"{premium_emoji('reload', '🔄')}", f"{', '.join(old_ids)}", f"{premium_emoji('success', '✅')}", f'{order_id}'), en_parts=lambda: (f"{premium_emoji('reload', '🔄')}", f"{', '.join(old_ids)}", f"{premium_emoji('success', '✅')}", f'{order_id}'))
-            )
-        except Exception:
-            pass
     
     order_type = pending.get('type', 'purchase')
     parent_order_id = pending.get('parent_order_id')

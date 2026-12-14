@@ -345,7 +345,13 @@ def _build_order_details_text(order: dict, lang: str) -> str:
     elif status == "rejected":
         payment_status = ("پرداخت رد شده", "Payment rejected")
     elif status == "cancelled":
-        payment_status = ("پرداخت لغو شده", "Payment cancelled")
+        c_reason = order.get("cancelled_reason")
+        if c_reason == "timeout_expired":
+            payment_status = ("منقضی شده (پایان مهلت)", "Expired (timed out)")
+        elif c_reason == "max_open_invoices":
+            payment_status = ("بسته شده (سقف ۲ رسید باز)", "Closed (2-invoice limit)")
+        else:
+            payment_status = ("پرداخت لغو شده", "Payment cancelled")
     else:
         payment_status = ("—", "—")
 

@@ -1563,6 +1563,7 @@ async def pay_card(callback: CallbackQuery):
     final_price = 0
     new_state: Optional[dict] = None
     handled_free = False
+    closed_ids: List[int] = []
 
     try:
         async with payment_guard.lock_user(user_id):
@@ -1879,6 +1880,13 @@ async def pay_card(callback: CallbackQuery):
 
             logger.info(f"💰 [pay_card] user {user_id} starting card payment - price: {final_price:,}tomans")
 
+            from services.conversion_engine import (
+                enforce_max_open_invoices,
+                format_closed_invoices_alert,
+                get_invoice_deadline_minutes,
+            )
+            closed_ids = enforce_max_open_invoices(user_id, max_open=2)
+
             if log_system:
                 await log_system.log_user_action(
                     user_id,
@@ -1912,6 +1920,8 @@ async def pay_card(callback: CallbackQuery):
                     return
 
             final_price = payable_amount
+            dl_min = get_invoice_deadline_minutes()
+            expires_iso = (now_tehran() + timedelta(minutes=dl_min)).isoformat()
 
             if is_ready_package:
                 from services.wg_panel_service import (
@@ -1938,6 +1948,8 @@ async def pay_card(callback: CallbackQuery):
                             discount_offset=discount_offset,
                             price=payable_amount,
                             amount=payable_amount,
+                            deadline_minutes=dl_min,
+                            expires_at=expires_iso,
                             status='awaiting_payment',
                             payment_method='card',
                             payment_label='💳 کارت به کارت')
@@ -1951,6 +1963,8 @@ async def pay_card(callback: CallbackQuery):
                             discount_offset=discount_offset,
                             price=payable_amount,
                             amount=payable_amount,
+                            deadline_minutes=dl_min,
+                            expires_at=expires_iso,
                             status='awaiting_payment',
                             payment_method='card',
                             payment_label='💳 کارت به کارت')
@@ -2066,8 +2080,11 @@ async def pay_card(callback: CallbackQuery):
     logger.info(f"✅ [pay_card] user status {user_id} set to awaiting_receipt for order #{order_id}")
     logger.info(f"🔍 [pay_card] new_state: {new_state}")
     debug_coupon_state(user_id, "pay_card_end")
-    
-    await safe_answer(callback)
+
+    if closed_ids:
+        await safe_answer(callback, format_closed_invoices_alert(closed_ids, lang, max_open=2), alert=True)
+    else:
+        await safe_answer(callback)
 
 
 @router.callback_query(F.data.startswith("send_receipt_"))
@@ -2081,12 +2098,26 @@ async def send_receipt_reminder(callback: CallbackQuery):
         await callback.answer(t('invalid_order_77d8e07d6d', lang), show_alert=True)
         return
     
+    from services.conversion_engine import (
+        expire_stale_open_invoices,
+        format_expired_invoice_notice,
+    )
+    expire_stale_open_invoices(user_id)
+
     full_state = user_states.get(user_id, {})
     coupon_code = full_state.get('coupon_code')
     coupon_discount = full_state.get('coupon_discount')
     coupon_applied = full_state.get('coupon_applied', False)
     
     order = orders.get(str(order_id))
+    if order and (order.get('user_id') == user_id or user_id == ADMIN_ID_INT):
+        c_reason = order.get('cancelled_reason')
+        if order.get('status') == 'cancelled' and c_reason in ('timeout_expired', 'max_open_invoices'):
+            await callback.answer(
+                format_expired_invoice_notice(order_id, c_reason, lang, html_bold=False),
+                show_alert=True,
+            )
+            return
     if not order or (order.get('user_id') != user_id and user_id != ADMIN_ID_INT) or order.get('status') != 'awaiting_payment':
         await callback.answer(t('invalid_order_77d8e07d6d', lang), show_alert=True)
         return
