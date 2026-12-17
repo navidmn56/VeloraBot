@@ -36,57 +36,164 @@ def _cancel_balance_sms_reservation_safe(order_id: int) -> None:
         pass
 
 
-def format_shortage_admin_block(order: Optional[dict], lang: str = "fa") -> str:
-    """Compact 3-line admin summary block for shortage-topup orders (safe for photo captions)."""
+def _shortage_outcome_label(outcome: str, lang: str = "fa") -> str:
+    key = str(outcome or "").strip()
+    if lang == "fa":
+        return {
+            "shop_closed": "فروشگاه موقتاً بسته است",
+            "package_inactive": "بسته غیرفعال یا تغییر کرده است",
+            "extend_target_invalid": "سرویس قبلی برای تمدید در دسترس نبود",
+            "insufficient_balance": "موجودی کافی برای قیمت فعلی نبود",
+            "manual_required": "نیاز به تحویل دستی (پنل غیرفعال)",
+            "panel_failed": "خطای موقت ارتباط با پنل",
+            "fulfilled": "سرویس فعال شد",
+        }.get(key, "ذخیره در کیف پول")
+    return {
+        "shop_closed": "shop temporarily closed",
+        "package_inactive": "package inactive or changed",
+        "extend_target_invalid": "target service unavailable for renewal",
+        "insufficient_balance": "insufficient wallet balance for live price",
+        "manual_required": "manual delivery required (panel disabled)",
+        "panel_failed": "temporary panel error",
+        "fulfilled": "service activated",
+    }.get(key, "saved in wallet")
+
+
+def get_shortage_order_summary(order: Optional[dict], lang: str = "fa") -> Optional[Dict[str, Any]]:
+    """Return normalized service & financial breakdown for an is_shortage_topup order."""
     if not isinstance(order, dict) or not order.get("is_shortage_topup"):
-        return ""
+        return None
+
     intent = order.get("auto_purchase_intent")
     if not isinstance(intent, dict):
         intent = {}
 
     is_extend = bool(intent.get("is_extend") and intent.get("extend_order_id"))
+    extend_order_id = intent.get("extend_order_id") if is_extend else None
+
     cat_name = (
         intent.get("category_name") if lang == "fa"
         else (intent.get("category_name_en") or intent.get("category_name"))
-    ) or ("بسته" if (intent.get("is_ready_package") and lang == "fa") else ("Ready Package" if intent.get("is_ready_package") else ("سرویس سفارشی" if lang == "fa" else "Custom Plan")))
+    )
+    if not cat_name and intent.get("category_id") is not None and _main is not None:
+        ready_pkgs = getattr(_main, "READY_PACKAGES", None) or {}
+        for cat in ready_pkgs.get("categories", []):
+            if cat.get("id") == intent.get("category_id"):
+                cat_name = (
+                    cat.get("name") if lang == "fa"
+                    else (cat.get("name_en") or cat.get("name"))
+                )
+                break
+    if not cat_name:
+        if intent.get("is_ready_package"):
+            cat_name = "بسته آماده" if lang == "fa" else "Ready Package"
+        else:
+            cat_name = "سرویس سفارشی" if lang == "fa" else "Custom Plan"
+
     vol = intent.get("volume", 0)
-    days = intent.get("days", 0)
-    vol_lbl = "♾️" if vol == 0 else f"{vol}GB"
-    expected_price = int(intent.get("expected_price") or 0)
+    try:
+        vol_num = float(vol) if vol is not None else 0
+    except (TypeError, ValueError):
+        vol_num = 0
+    if vol_num == 0:
+        vol_label = "♾️ نامحدود" if lang == "fa" else "♾️ Unlimited"
+        vol_short = "♾️"
+    elif vol_num < 1:
+        vol_label = f"{vol_num * 1024:.0f} MB"
+        vol_short = vol_label
+    else:
+        vol_label = f"{vol_num:g} GB"
+        vol_short = f"{vol_num:g}GB"
+
+    try:
+        days = int(intent.get("days") or 0)
+    except (TypeError, ValueError):
+        days = 0
+
+    expected_price = int(order.get("auto_purchase_paid_price") or intent.get("expected_price") or 0)
     shortage_amt = int(intent.get("shortage_amount") or 0)
-    charge_amt = int(order.get("base_price") or order.get("amount") or intent.get("charge_amount") or 0)
-    surplus_amt = int(intent.get("surplus_amount") or max(0, charge_amt - shortage_amt)) if shortage_amt > 0 else 0
+    charge_amt = int(order.get("base_price") or intent.get("charge_amount") or order.get("amount") or order.get("price") or 0)
+    payable_amt = int(order.get("payable_amount") or order.get("price") or order.get("amount") or charge_amt)
+    discount_offset = int(order.get("discount_offset") or 0)
+    if shortage_amt > 0:
+        surplus_amt = int(intent.get("surplus_amount") or max(0, charge_amt - shortage_amt))
+        wallet_share = max(0, expected_price - shortage_amt) if expected_price > 0 else int(intent.get("wallet_balance_snapshot") or 0)
+    else:
+        surplus_amt = int(intent.get("surplus_amount") or 0)
+        wallet_share = int(intent.get("wallet_balance_snapshot") or max(0, expected_price - charge_amt))
+    min_charge = int(intent.get("min_charge") or 0)
+
     done = bool(order.get("auto_purchase_completed"))
     auto_oid = order.get("auto_purchase_order_id")
     outcome = str(order.get("auto_purchase_outcome") or "")
 
-    target_lbl = html_module.escape(str(cat_name))
-    ext_suffix = f" (#{intent.get('extend_order_id')})" if is_extend else ""
+    return {
+        "is_extend": is_extend,
+        "extend_order_id": extend_order_id,
+        "category_name": str(cat_name),
+        "volume": vol,
+        "volume_label": vol_label,
+        "volume_short": vol_short,
+        "days": days,
+        "expected_price": expected_price,
+        "shortage_amount": shortage_amt,
+        "charge_amount": charge_amt,
+        "payable_amount": payable_amt,
+        "discount_offset": discount_offset,
+        "surplus_amount": surplus_amt,
+        "wallet_share": wallet_share,
+        "min_charge": min_charge,
+        "auto_purchase_completed": done,
+        "auto_purchase_order_id": auto_oid,
+        "auto_purchase_outcome": outcome,
+        "outcome_text": _shortage_outcome_label(outcome, lang),
+    }
+
+
+def format_shortage_admin_block(order: Optional[dict], lang: str = "fa") -> str:
+    """Compact admin summary block for shortage-payment service orders (safe for photo captions)."""
+    s = get_shortage_order_summary(order, lang=lang)
+    if not s:
+        return ""
+
+    target_lbl = html_module.escape(s["category_name"])
+    ext_suffix = f" (#{s['extend_order_id']})" if s["is_extend"] and s["extend_order_id"] else ""
+    vol_lbl = s["volume_short"]
+    days = s["days"]
+    expected_price = s["expected_price"]
+    wallet_share = s["wallet_share"]
+    card_amt = s["payable_amount"] or s["charge_amount"]
+    surplus_amt = s["surplus_amount"]
+    done = s["auto_purchase_completed"]
+    auto_oid = s["auto_purchase_order_id"]
+
     if lang == "fa":
-        kind_str = "تمدید خودکار" if is_extend else "خرید خودکار"
+        kind_str = "تمدید سرویس" if s["is_extend"] else "خرید سرویس"
         surplus_part = f" (+{surplus_amt:,} ت مازاد)" if surplus_amt > 0 else ""
         lines = [
-            f"⚡ <b>شارژ کسری + {kind_str}:</b> {target_lbl}{ext_suffix} ({vol_lbl} / {days} روز)",
-            f"💎 <b>قیمت بسته:</b> {expected_price:,} ت | 💳 <b>واریزی کسری:</b> {charge_amt:,} ت{surplus_part}",
+            f"⚡ <b>{kind_str} (پرداخت مابقی):</b> {target_lbl}{ext_suffix} ({vol_lbl} / {days} روز)",
+            f"💎 <b>قیمت بسته:</b> {expected_price:,} ت | 💰 <b>سهم کیف پول:</b> {wallet_share:,} ت",
+            f"💳 <b>واریزی کارت (مابقی):</b> {card_amt:,} ت{surplus_part}",
         ]
         if done and auto_oid:
-            lines.append(f"✅ <b>نتیجه:</b> سفارش <code>#{auto_oid}</code> خودکار فعال شد")
+            lines.append(f"✅ <b>نتیجه:</b> سرویس <code>#{auto_oid}</code> به‌صورت خودکار فعال شد")
         elif order.get("status") == "approved":
-            lines.append(f"ℹ️ <b>نتیجه:</b> ذخیره در کیف پول ({html_module.escape(outcome or 'بدون فعال‌سازی خودکار')})")
+            lines.append(f"ℹ️ <b>نتیجه:</b> ذخیره در کیف پول ({html_module.escape(s['outcome_text'])})")
         else:
-            lines.append("⏳ <b>پس از تایید:</b> با موجودی کاربر به‌صورت خودکار فعال می‌شود")
+            lines.append("⏳ <b>پس از تایید:</b> با موجودی کاربر به‌صورت خودکار فعال و ارسال می‌شود")
         return "\n".join(lines)
 
-    kind_str = "Auto-Renewal" if is_extend else "Auto-Purchase"
+    kind_str = "Service Renewal" if s["is_extend"] else "Service Purchase"
     surplus_part = f" (+{surplus_amt:,} T surplus)" if surplus_amt > 0 else ""
     lines = [
-        f"⚡ <b>Shortage + {kind_str}:</b> {target_lbl}{ext_suffix} ({vol_lbl} / {days}d)",
-        f"💎 <b>Plan Price:</b> {expected_price:,} T | 💳 <b>Shortage Top-Up:</b> {charge_amt:,} T{surplus_part}",
+        f"⚡ <b>{kind_str} (Shortage Pay):</b> {target_lbl}{ext_suffix} ({vol_lbl} / {days}d)",
+        f"💎 <b>Plan Price:</b> {expected_price:,} T | 💰 <b>Wallet Share:</b> {wallet_share:,} T",
+        f"💳 <b>Card Transfer (Shortage):</b> {card_amt:,} T{surplus_part}",
     ]
     if done and auto_oid:
-        lines.append(f"✅ <b>Result:</b> Order <code>#{auto_oid}</code> auto-activated")
+        lines.append(f"✅ <b>Result:</b> Service <code>#{auto_oid}</code> auto-activated")
     elif order.get("status") == "approved":
-        lines.append(f"ℹ️ <b>Result:</b> Saved to wallet ({html_module.escape(outcome or 'not auto-activated')})")
+        lines.append(f"ℹ️ <b>Result:</b> Saved to wallet ({html_module.escape(s['outcome_text'])})")
     else:
         lines.append("⏳ <b>On Approval:</b> Will auto-activate with wallet balance")
     return "\n".join(lines)
@@ -222,6 +329,133 @@ def _build_balance_receipt_text_fallback(order: dict, lang: str = "fa", mode: st
     )
     support_rtl_safe = f"\u200E{support_display}"
     
+    shortage_info = get_shortage_order_summary(order, lang=lang)
+    if shortage_info:
+        cat_esc = html_module.escape(shortage_info["category_name"])
+        vol_lbl = shortage_info["volume_label"]
+        days_val = shortage_info["days"]
+        exp_price = shortage_info["expected_price"]
+        wal_share = shortage_info["wallet_share"]
+        chg_amt = shortage_info["charge_amount"]
+        surplus = shortage_info["surplus_amount"]
+        if mode == "paid":
+            if shortage_info["auto_purchase_completed"] and shortage_info["auto_purchase_order_id"]:
+                aoid = shortage_info["auto_purchase_order_id"]
+                if lang == "fa":
+                    return (
+                        f"{RLM}✅ <b>پرداخت مابقی تأیید و سرویس فعال شد</b>\n\n"
+                        f"{RLM}{id_emoji} رسید پرداخت: <code>#{order_id}</code>\n"
+                        f"{RLM}📦 سفارش سرویس: <code>#{aoid}</code>\n"
+                        f"{RLM}سرویس شما به‌صورت خودکار فعال و ارسال شد."
+                    )
+                return (
+                    f"✅ <b>Shortage payment verified &amp; service activated</b>\n\n"
+                    f"{id_emoji} Payment Order: <code>#{order_id}</code>\n"
+                    f"📦 Service Order: <code>#{aoid}</code>\n"
+                    f"Your service has been automatically activated."
+                )
+            if lang == "fa":
+                return (
+                    f"{RLM}✅ <b>پرداخت مابقی تأیید شد</b>\n\n"
+                    f"{RLM}{id_emoji} سفارش: <code>#{order_id}</code>\n"
+                    f"{RLM}مبلغ واریزی با امنیت به کیف پول شما اضافه شد."
+                )
+            return (
+                f"✅ <b>Shortage payment verified</b>\n\n"
+                f"{id_emoji} Order: <code>#{order_id}</code>\n"
+                f"Your transfer has been safely added to your wallet."
+            )
+        if mode == "waiting":
+            if lang == "fa":
+                return (
+                    f"{RLM}{receipt_emoji} <b>فیش پرداخت مابقی دریافت شد</b>\n\n"
+                    f"{RLM}{id_emoji} سفارش: <code>#{order_id}</code>\n"
+                    f"{RLM}{money_emoji} مبلغ واریزی: <b>{amount_display}</b>\n\n"
+                    f"{RLM}⏳ در انتظار تأیید ادمین... پس از تأیید، سرویس شما خودکار فعال می‌شود."
+                )
+            return (
+                f"{receipt_emoji} <b>Shortage Payment Receipt Received</b>\n\n"
+                f"{id_emoji} Order: <code>#{order_id}</code>\n"
+                f"{money_emoji} Transfer Amount: <b>{amount_display}</b>\n\n"
+                f"⏳ Waiting for admin approval... Your service activates automatically once approved."
+            )
+        if mode == "reminder":
+            if lang == "fa":
+                title_r = "درخواست ارسال فیش تمدید (پرداخت مابقی)" if shortage_info["is_extend"] else "درخواست ارسال فیش پرداخت مابقی"
+                return (
+                    f"{RLM}{receipt_emoji} <b>{title_r}</b>\n\n"
+                    f"{RLM}{id_emoji} سفارش: <code>#{order_id}</code>\n"
+                    f"{RLM}📦 سرویس: {cat_esc} ({vol_lbl} / {days_val} روز)\n"
+                    f"{RLM}{money_emoji} مبلغ قابل واریز: <b>{amount_display}</b>\n\n"
+                    f"{RLM}{note_emoji} <b>نکات مهم:</b>\n"
+                    f"{RLM}1. شماره سفارش <code>#{order_id}</code> را تا زمان تأیید نگه دارید.\n"
+                    f"{RLM}2. پس از تأیید واریز، سرویس شما به‌صورت خودکار فعال می‌شود.\n\n"
+                    f"{RLM}{receipt_emoji} <b>لطفاً پس از واریز، تصویر رسید پرداخت را همین‌جا ارسال کنید.</b>"
+                )
+            title_r = "Renewal Shortage Receipt Request" if shortage_info["is_extend"] else "Shortage Payment Receipt Request"
+            return (
+                f"{receipt_emoji} <b>{title_r}</b>\n\n"
+                f"{id_emoji} Order: <code>#{order_id}</code>\n"
+                f"📦 Service: {cat_esc} ({vol_lbl} / {days_val} days)\n"
+                f"{money_emoji} Amount to transfer: <b>{amount_display}</b>\n\n"
+                f"{note_emoji} <b>Important Notes:</b>\n"
+                f"1. Keep order <code>#{order_id}</code> until confirmation.\n"
+                f"2. Your service activates automatically upon verification.\n\n"
+                f"{receipt_emoji} <b>After transfer, please send the receipt photo right here.</b>"
+            )
+        # mode == "card"
+        if lang == "fa":
+            title_c = "پرداخت مابقی برای تمدید سرویس" if shortage_info["is_extend"] else "پرداخت مابقی برای خرید سرویس"
+            extra_lines = []
+            if surplus > 0:
+                extra_lines.append(f"{RLM}💡 <i>مبلغ <b>{surplus:,} تومان</b> مازاد در کیف پول شما باقی می‌ماند.</i>")
+            if shortage_info["discount_offset"] > 0:
+                extra_lines.append(f"{RLM}🔹 <i>مبلغ واریز شامل {shortage_info['discount_offset']:,} تومان کسر یکتایی تایید خودکار است (کل {chg_amt:,} تومان منظور می‌شود).</i>")
+            extra_lines.append(f"{RLM}⚡ <i>پس از تایید واریز، سرویس به‌صورت خودکار فعال می‌شود (لطفاً تا پیش از تایید از موجودی کیف پول خود استفاده نکنید).</i>")
+            extra_block = "\n" + "\n".join(extra_lines)
+            return (
+                f"{RLM}⚡ <b>{title_c}</b>\n\n"
+                f"{RLM}{id_emoji} سفارش: <code>#{order_id}</code>\n"
+                f"{RLM}📦 سرویس: {cat_esc}\n"
+                f"{RLM}📊 حجم: {vol_lbl} | ⏱ مدت: {days_val} روز\n"
+                f"{RLM}💎 قیمت بسته: {exp_price:,} تومان\n"
+                f"{RLM}{wallet_emoji} سهم کیف پول: {wal_share:,} تومان\n"
+                f"{RLM}{money_emoji} مبلغ قابل واریز (کارت به کارت): <b>{amount_display}</b>"
+                f"{extra_block}\n\n"
+                f"{RLM}{card_emoji} <b>شماره کارت:</b> <code>{LRM}{card_num}</code>\n"
+                f"{RLM}{user_emoji} به نام: {bank_card_holder}\n"
+                f"{RLM}{star_emoji} بانک: {bank_name}\n"
+                f"{RLM}{info_emoji} پشتیبانی: {support_rtl_safe}\n\n"
+                f"{RLM}{note_emoji} <b>نکات مهم:</b>\n"
+                f"{RLM}1. دقیقاً مبلغ بالا را کارت به کارت کنید و تصویر فیش را همین‌جا بفرستید.\n"
+                f"{RLM}2. شماره سفارش: <code>#{order_id}</code>"
+            )
+        title_c = "Pay Remaining for Service Renewal" if shortage_info["is_extend"] else "Pay Remaining for Service Purchase"
+        extra_lines = []
+        if surplus > 0:
+            extra_lines.append(f"💡 <i><b>{surplus:,} Toman</b> extra stays in your wallet.</i>")
+        if shortage_info["discount_offset"] > 0:
+            extra_lines.append(f"🔹 <i>Transfer includes a {shortage_info['discount_offset']:,} Toman unique ID offset (full {chg_amt:,} Toman is credited).</i>")
+        extra_lines.append("⚡ <i>Your service activates automatically upon confirmation (please don't spend your wallet balance beforehand).</i>")
+        extra_block = "\n" + "\n".join(extra_lines)
+        return (
+            f"⚡ <b>{title_c}</b>\n\n"
+            f"{id_emoji} Order: <code>#{order_id}</code>\n"
+            f"📦 Service: {cat_esc}\n"
+            f"📊 Volume: {vol_lbl} | ⏱ Duration: {days_val} days\n"
+            f"💎 Plan Price: {exp_price:,} Toman\n"
+            f"{wallet_emoji} Wallet Share: {wal_share:,} Toman\n"
+            f"{money_emoji} Amount to Transfer (Card): <b>{amount_display}</b>"
+            f"{extra_block}\n\n"
+            f"{card_emoji} <b>Card Number:</b> <code>{card_num}</code>\n"
+            f"{user_emoji} Holder: {bank_card_holder_en}\n"
+            f"{star_emoji} Bank: {bank_name_en}\n"
+            f"{info_emoji} Support: {support_display}\n\n"
+            f"{note_emoji} <b>Important Notes:</b>\n"
+            f"1. Transfer the exact amount above and send the receipt photo here.\n"
+            f"2. Order ID: <code>#{order_id}</code>"
+        )
+
     if mode == "reminder":
         return t('b_top_up_receipt_request_b_o_b50eff979a', lang, fa_parts=lambda: (f'{RLM}', f'{receipt_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{amount_display}', f'{RLM}', f'{note_emoji}', f'{RLM}', f'{order_id}', f'{RLM}', f'{receipt_emoji}'), en_parts=lambda: (f'{receipt_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{amount_display}', f'{note_emoji}', f'{order_id}', f'{receipt_emoji}'))
     
@@ -908,6 +1142,8 @@ async def pay_shortage_card(callback: CallbackQuery):
                     'charge_amount': charge_amount,
                     'surplus_amount': plan['surplus'],
                     'min_charge_applied': plan['capped_by_min_charge'],
+                    'min_charge': plan['min_charge'],
+                    'wallet_balance_snapshot': balance,
                 }
 
                 try:
@@ -949,41 +1185,6 @@ async def pay_shortage_card(callback: CallbackQuery):
         return
 
     text = _build_balance_receipt_text(order, lang, mode="card")
-    surplus = plan['surplus'] if plan else 0
-    if lang == "fa":
-        breakdown = (
-            f"\n\n⚡ <b>جزئیات پرداخت کسری و فعال‌سازی خودکار:</b>\n"
-            f"• قیمت نهایی بسته: <b>{final_price:,} تومان</b>\n"
-            f"• موجودی فعلی کیف پول: <b>{balance:,} تومان</b>\n"
-            f"• مبلغ کسری قابل واریز: <b>{charge_amount:,} تومان</b>"
-        )
-        if surplus > 0:
-            if shortage < 1000 and plan['min_charge'] <= 1000:
-                reason_fa = "حداقل فنی ۱,۰۰۰ تومان سیستم تایید خودکار"
-            else:
-                reason_fa = f"حداقل مبلغ شارژ مجاز ({plan['min_charge']:,} تومان)"
-            breakdown += f"\n💡 <i>به دلیل {reason_fa}، مبلغ <b>{surplus:,} تومان</b> مازاد در کیف پول شما باقی می‌ماند.</i>"
-        if order.get('discount_offset', 0) > 0:
-            breakdown += f"\n🔹 <i>مبلغ انتقال نهایی شامل {order['discount_offset']:,} تومان کسر یکتایی تایید خودکار است (کل {charge_amount:,} تومان به موجودی شما منظور می‌شود).</i>"
-        breakdown += "\n⚠️ <i>موجودی کیف پول پس از تایید واریز کسر می‌شود؛ لطفاً تا پیش از تایید از موجودی خود استفاده نکنید.</i>"
-    else:
-        breakdown = (
-            f"\n\n⚡ <b>Shortage Auto-Activation Breakdown:</b>\n"
-            f"• Final Plan Price: <b>{final_price:,} Toman</b>\n"
-            f"• Current Wallet Balance: <b>{balance:,} Toman</b>\n"
-            f"• Shortage Top-Up Amount: <b>{charge_amount:,} Toman</b>"
-        )
-        if surplus > 0:
-            reason_en = (
-                "technical 1,000 Toman auto-verify minimum"
-                if (shortage < 1000 and plan['min_charge'] <= 1000)
-                else f"minimum wallet top-up rule ({plan['min_charge']:,} Toman)"
-            )
-            breakdown += f"\n💡 <i>Due to the {reason_en}, <b>{surplus:,} Toman</b> extra stays in your wallet.</i>"
-        if order.get('discount_offset', 0) > 0:
-            breakdown += f"\n🔹 <i>Transfer amount includes a {order['discount_offset']:,} Toman unique ID offset (full {charge_amount:,} Toman is credited).</i>"
-        breakdown += "\n⚠️ <i>Wallet balance is deducted only after transfer approval; please don't spend it beforehand.</i>"
-    text += breakdown
 
     payable_num = order.get('payable_amount') or order.get('price') or charge_amount
     bank_card_number = getattr(_main, 'BANK_CARD_NUMBER', '')
@@ -1292,8 +1493,16 @@ async def admin_balance(callback: CallbackQuery):
         except Exception:
             name_escaped = f"ID:{o['user_id']}"
 
+        if o.get('is_shortage_topup'):
+            btn_lbl = (
+                f"⚡ #{o['order_id']} - {name_escaped} - مابقی سرویس ({o['amount']:,})"
+                if lang == "fa"
+                else f"⚡ #{o['order_id']} - {name_escaped} - Shortage ({o['amount']:,})"
+            )
+        else:
+            btn_lbl = f"💰 #{o['order_id']} - {name_escaped} - {o['amount']:,}"
         buttons.append([InlineKeyboardButton(
-            text=f"💰 #{o['order_id']} - {name_escaped} - {o['amount']:,}",
+            text=btn_lbl,
             callback_data=f"view_balance_{o['order_id']}"
         )])
 
@@ -1340,16 +1549,43 @@ async def view_balance(callback: CallbackQuery):
     amount = order.get('amount', 0)
     status = order.get('status', 'unknown')
 
-    text = t('b_balance_request_b_user_id_1f8586653d', lang, fa_parts=lambda: (f'{order_id}', f'{uname_escaped}', f"{order['user_id']}", f'{amount:,}', f'{date_escaped}', f'{status}'), en_parts=lambda: (f'{order_id}', f'{uname_escaped}', f"{order['user_id']}", f'{amount:,}', f'{date_escaped}', f'{status}'))
-    shortage_block = format_shortage_admin_block(order, lang)
-    if shortage_block:
-        text += f"\n━━━━━━━━━━━━━━━━━━━━━━\n{shortage_block}"
+    is_shortage = bool(order.get('is_shortage_topup'))
+    shortage_info = get_shortage_order_summary(order, lang=lang) if is_shortage else None
+    if is_shortage and shortage_info:
+        shortage_block = format_shortage_admin_block(order, lang)
+        if lang == "fa":
+            hdr = "درخواست پرداخت مابقی تمدید" if shortage_info["is_extend"] else "درخواست پرداخت مابقی سرویس"
+            text = (
+                f"⚡ <b>{hdr} #{order_id}</b>\n\n"
+                f"👤 کاربر: {uname_escaped} (ID: <code>{order['user_id']}</code>)\n"
+                f"📅 تاریخ: {date_escaped}\n"
+                f"📊 وضعیت: {status}\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"{shortage_block}"
+            )
+        else:
+            hdr = "Renewal Shortage Payment" if shortage_info["is_extend"] else "Service Shortage Payment"
+            text = (
+                f"⚡ <b>{hdr} #{order_id}</b>\n\n"
+                f"👤 User: {uname_escaped} (ID: <code>{order['user_id']}</code>)\n"
+                f"📅 Date: {date_escaped}\n"
+                f"📊 Status: {status}\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"{shortage_block}"
+            )
+    else:
+        text = t('b_balance_request_b_user_id_1f8586653d', lang, fa_parts=lambda: (f'{order_id}', f'{uname_escaped}', f"{order['user_id']}", f'{amount:,}', f'{date_escaped}', f'{status}'), en_parts=lambda: (f'{order_id}', f'{uname_escaped}', f"{order['user_id']}", f'{amount:,}', f'{date_escaped}', f'{status}'))
 
     buttons = []
     if status in ['pending_balance_charge', 'pending']:
+        approve_btn_text = (
+            ("✅ تایید و فعال‌سازی سرویس" if lang == "fa" else "✅ Approve & Activate Service")
+            if is_shortage
+            else t('approve_8e35ad3e33', lang)
+        )
         buttons.append([
             InlineKeyboardButton(
-                text=t('approve_8e35ad3e33', lang),
+                text=approve_btn_text,
                 callback_data=f"approve_balance_{order_id}",
                 style="success"
             ),
@@ -1503,21 +1739,6 @@ async def _fulfill_balance_order_impl(
             _main.clear_coupon_from_user_db(user_id)
 
         log_sys = _get_log_system()
-        if log_sys:
-            try:
-                await log_sys.log_balance_charge_approved(order_id, user_id, amount)
-            except Exception:
-                pass
-
-        try:
-            _main.CustomLogger.log_event(
-                'BALANCE_CHARGE_APPROVED',
-                f'Top-up #{order_id} approved ({approved_by}) - user: {user_id} - {amount:,} Toman',
-                user_id
-            )
-        except Exception:
-            pass
-
         auto_purchase_completed = False
         auto_outcome = ""
         auto_detail: Dict[str, Any] = {}
@@ -1528,6 +1749,36 @@ async def _fulfill_balance_order_impl(
                 balance_order_id=order_id,
                 intent=intent,
             )
+
+        if log_sys:
+            try:
+                if order.get('is_shortage_topup') and auto_purchase_completed:
+                    auto_oid_log = auto_detail.get("order_id") or order.get("auto_purchase_order_id") or order_id
+                    paid_p_log = int(auto_detail.get("paid_price") or (intent or {}).get("expected_price") or amount)
+                    vol_log = (intent or {}).get("volume", 0)
+                    days_log = (intent or {}).get("days", 0)
+                    await log_sys.log_order_approved(auto_oid_log, user_id, vol_log, days_log, paid_p_log)
+                else:
+                    await log_sys.log_balance_charge_approved(order_id, user_id, amount)
+            except Exception:
+                pass
+
+        try:
+            if order.get('is_shortage_topup') and auto_purchase_completed:
+                auto_oid_log = auto_detail.get("order_id") or order.get("auto_purchase_order_id")
+                _main.CustomLogger.log_event(
+                    'SHORTAGE_ORDER_APPROVED',
+                    f'Shortage payment #{order_id} approved ({approved_by}) -> service #{auto_oid_log} activated - user: {user_id} - card: {amount:,} Toman',
+                    user_id
+                )
+            else:
+                _main.CustomLogger.log_event(
+                    'BALANCE_CHARGE_APPROVED',
+                    f'Top-up #{order_id} approved ({approved_by}) - user: {user_id} - {amount:,} Toman',
+                    user_id
+                )
+        except Exception:
+            pass
 
         if not auto_purchase_completed:
             try:
@@ -1623,10 +1874,16 @@ async def _fulfill_balance_order_impl(
 
         if log_sys:
             try:
+                bal_after_final = int(_main.get_user(user_id).get('balance') or new_balance)
+                if order.get('is_shortage_topup') and auto_purchase_completed:
+                    auto_oid_log = auto_detail.get("order_id") or order.get("auto_purchase_order_id")
+                    detail_str = f"Shortage payment #{order_id} auto-activated service #{auto_oid_log} (by {approved_by})"
+                else:
+                    detail_str = f"Balance top-up (order #{order_id}) by {approved_by}"
                 await log_sys.log_balance_change(
-                    user_id, amount + topup_bonus, new_balance, "add",
+                    user_id, amount + topup_bonus, bal_after_final, "add",
                     admin_id=_main.ADMIN_ID_INT if approved_by == "admin" else None,
-                    details=f"Balance top-up (order #{order_id}) by {approved_by}"
+                    details=detail_str
                 )
             except Exception:
                 pass
@@ -1828,6 +2085,7 @@ async def _complete_auto_purchase_intent(
                     auto_purchase_completed=True,
                     auto_purchase_order_id=new_order_id,
                     auto_purchase_outcome="fulfilled",
+                    auto_purchase_paid_price=live_price,
                 )
                 if user_id in _main.user_states and isinstance(_main.user_states[user_id], dict):
                     st = _main.user_states[user_id]
@@ -1910,22 +2168,72 @@ async def approve_balance(callback: CallbackQuery, order_id: int = None):
     refreshed_order = _main.orders.get(str(order_id)) or order
     user_info = _main.get_user(user_id)
     new_balance = user_info.get('balance', 0)
-    try:
-        success_text = t('i18n_balance_approved_admin', lang, fa_parts=lambda: (f'{order_id}', f'{amount:,}', f'{user_id}', f'{new_balance:,}', now_tehran().strftime('%Y-%m-%d %H:%M:%S')), en_parts=lambda: (f'{order_id}', f'{amount:,}', f'{user_id}', f'{new_balance:,}', now_tehran().strftime('%Y-%m-%d %H:%M:%S')))
-        if refreshed_order.get('is_shortage_topup'):
-            if refreshed_order.get('auto_purchase_completed'):
-                auto_oid = refreshed_order.get('auto_purchase_order_id')
-                if lang == "fa":
-                    success_text += f"\n\n⚡ <b>فعال‌سازی خودکار انجام شد</b> (سفارش <code>#{auto_oid}</code>)؛ عدد بالا موجودی باقی‌مانده پس از کسر هزینه بسته است."
-                else:
-                    success_text += f"\n\n⚡ <b>Auto-purchase completed</b> (order <code>#{auto_oid}</code>); balance above reflects wallet funds remaining after deduction."
-            else:
-                outcome = html_module.escape(str(refreshed_order.get('auto_purchase_outcome') or 'wallet_kept'))
-                if lang == "fa":
-                    success_text += f"\n\nℹ️ <b>فعال‌سازی خودکار انجام نشد</b> (<code>{outcome}</code>)؛ کل مبلغ شارژ با امنیت در کیف پول کاربر ذخیره شد."
-                else:
-                    success_text += f"\n\nℹ️ <b>Auto-activation skipped</b> (<code>{outcome}</code>); full top-up safely stored in user wallet."
+    now_str = now_tehran().strftime('%Y-%m-%d %H:%M:%S')
+    is_shortage = bool(refreshed_order.get('is_shortage_topup'))
+    shortage_info = get_shortage_order_summary(refreshed_order, lang=lang) if is_shortage else None
 
+    if is_shortage and shortage_info:
+        if shortage_info['auto_purchase_completed']:
+            auto_oid = shortage_info['auto_purchase_order_id']
+            cat_esc = html_module.escape(shortage_info['category_name'])
+            vol_s = shortage_info['volume_short']
+            days_v = shortage_info['days']
+            plan_p = shortage_info['expected_price']
+            if lang == "fa":
+                act_lbl = "تمدید" if shortage_info['is_extend'] else "فعال"
+                success_text = (
+                    f"✅ <b>پرداخت مابقی #{order_id} تأیید و سرویس #{auto_oid} {act_lbl} شد!</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"📦 سرویس: {cat_esc} ({vol_s} / {days_v} روز)\n"
+                    f"💎 قیمت بسته: {plan_p:,} تومان\n"
+                    f"💳 واریزی کارت: {amount:,} تومان\n"
+                    f"💰 موجودی باقی‌مانده کاربر: {new_balance:,} تومان\n"
+                    f"👤 کاربر: <code>{user_id}</code>\n"
+                    f"🕐 زمان: {now_str}"
+                )
+                toast_text = f"✅ پرداخت مابقی تأیید و سرویس #{auto_oid} {act_lbl} شد!"
+            else:
+                act_lbl = "renewed" if shortage_info['is_extend'] else "activated"
+                success_text = (
+                    f"✅ <b>Shortage payment #{order_id} approved &amp; service #{auto_oid} {act_lbl}!</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"📦 Service: {cat_esc} ({vol_s} / {days_v}d)\n"
+                    f"💎 Plan Price: {plan_p:,} Toman\n"
+                    f"💳 Card Transfer: {amount:,} Toman\n"
+                    f"💰 Remaining Wallet Balance: {new_balance:,} Toman\n"
+                    f"👤 User: <code>{user_id}</code>\n"
+                    f"🕐 Time: {now_str}"
+                )
+                toast_text = f"✅ Shortage payment approved & service #{auto_oid} {act_lbl}!"
+        else:
+            outcome_txt = html_module.escape(shortage_info['outcome_text'])
+            if lang == "fa":
+                success_text = (
+                    f"⚠️ <b>پرداخت مابقی #{order_id} تأیید شد (ذخیره در کیف پول)</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"💳 مبلغ واریزی: {amount:,} تومان\n"
+                    f"👤 کاربر: <code>{user_id}</code>\n"
+                    f"💰 موجودی فعلی کاربر: {new_balance:,} تومان\n"
+                    f"ℹ️ علت عدم فعال‌سازی خودکار: {outcome_txt}\n"
+                    f"🕐 زمان: {now_str}"
+                )
+                toast_text = "⚠️ پرداخت تأیید شد؛ فعال‌سازی خودکار انجام نشد و مبلغ در کیف پول ذخیره شد."
+            else:
+                success_text = (
+                    f"⚠️ <b>Shortage payment #{order_id} approved (saved to wallet)</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"💳 Card Transfer: {amount:,} Toman\n"
+                    f"👤 User: <code>{user_id}</code>\n"
+                    f"💰 User Wallet Balance: {new_balance:,} Toman\n"
+                    f"ℹ️ Auto-activation note: {outcome_txt}\n"
+                    f"🕐 Time: {now_str}"
+                )
+                toast_text = "⚠️ Payment approved; auto-activation skipped and funds saved to wallet."
+    else:
+        success_text = t('i18n_balance_approved_admin', lang, fa_parts=lambda: (f'{order_id}', f'{amount:,}', f'{user_id}', f'{new_balance:,}', now_str), en_parts=lambda: (f'{order_id}', f'{amount:,}', f'{user_id}', f'{new_balance:,}', now_str))
+        toast_text = t('balance_added_34c9e9c47c', lang)
+
+    try:
         if callback.message.photo:
             await callback.message.edit_caption(
                 caption=success_text, parse_mode=ParseMode.HTML, reply_markup=None
@@ -1953,7 +2261,7 @@ async def approve_balance(callback: CallbackQuery, order_id: int = None):
             pass
 
     await callback.answer(
-        t('balance_added_34c9e9c47c', lang),
+        toast_text,
         show_alert=True
     )
 
@@ -1980,15 +2288,38 @@ async def reject_balance(callback: CallbackQuery):
 
     _main.update_order(order_id, status='rejected')
     _cancel_balance_sms_reservation_safe(order_id)
+    is_shortage = bool(order.get('is_shortage_topup'))
+
+    if order.get('receipt_status_message_id') and hasattr(_main, 'update_user_receipt_review_status'):
+        try:
+            await _main.update_user_receipt_review_status(order, 'rejected')
+        except Exception:
+            pass
 
     try:
         user_lang = _main.get_user(order['user_id']).get('lang', 'fa')
         amount = order.get('amount', 0)
 
-        await _main.bot.send_message(
-            order['user_id'],
-            t('b_your_balance_request_was_r_14ccca2768', user_lang, fa_parts=lambda: (f"{_main.premium_emoji('fail', '❌')}", f"{_main.premium_emoji('id', '🆔')}", f'{order_id}', f"{_main.premium_emoji('wallet', '💰')}", f'{amount:,}'), en_parts=lambda: (f"{_main.premium_emoji('fail', '❌')}", f"{_main.premium_emoji('id', '🆔')}", f'{order_id}', f"{_main.premium_emoji('wallet', '💰')}", f'{amount:,}'))
-        )
+        if is_shortage:
+            if user_lang == "fa":
+                rej_msg = (
+                    f"{_main.premium_emoji('fail', '❌')} <b>فیش پرداخت مابقی شما رد شد!</b>\n\n"
+                    f"{_main.premium_emoji('id', '🆔')} سفارش: <code>#{order_id}</code>\n"
+                    f"{_main.premium_emoji('wallet', '💳')} مبلغ: {amount:,} تومان"
+                )
+            else:
+                rej_msg = (
+                    f"{_main.premium_emoji('fail', '❌')} <b>Your shortage payment receipt was rejected!</b>\n\n"
+                    f"{_main.premium_emoji('id', '🆔')} Order: <code>#{order_id}</code>\n"
+                    f"{_main.premium_emoji('wallet', '💳')} Amount: {amount:,} Toman"
+                )
+            await _main.bot.send_message(order['user_id'], rej_msg, parse_mode=ParseMode.HTML)
+        else:
+            await _main.bot.send_message(
+                order['user_id'],
+                t('b_your_balance_request_was_r_14ccca2768', user_lang, fa_parts=lambda: (f"{_main.premium_emoji('fail', '❌')}", f"{_main.premium_emoji('id', '🆔')}", f'{order_id}', f"{_main.premium_emoji('wallet', '💰')}", f'{amount:,}'), en_parts=lambda: (f"{_main.premium_emoji('fail', '❌')}", f"{_main.premium_emoji('id', '🆔')}", f'{order_id}', f"{_main.premium_emoji('wallet', '💰')}", f'{amount:,}')),
+                parse_mode=ParseMode.HTML,
+            )
     except Exception as e:
         logger = getattr(_main, 'logger', None)
         if logger:
@@ -1999,7 +2330,7 @@ async def reject_balance(callback: CallbackQuery):
         try:
             await log_sys.log_admin_action(
                 callback.from_user.id,
-                f"Rejected top-up request #{order_id}",
+                f"Rejected {'shortage payment' if is_shortage else 'top-up request'} #{order_id}",
                 target_user=order['user_id'],
                 details=f"Amount: {order.get('amount', 0):,} Toman"
             )
@@ -2009,14 +2340,16 @@ async def reject_balance(callback: CallbackQuery):
     try:
         _main.CustomLogger.log_event(
             'BALANCE_REJECTED',
-            f'Top-up #{order_id} rejected - user: {order["user_id"]}',
+            f"{'Shortage payment' if is_shortage else 'Top-up'} #{order_id} rejected - user: {order['user_id']}",
             order['user_id']
         )
     except Exception:
         pass
 
     await callback.answer(
-        t('balance_request_rejected_41a1cb90f2', lang),
+        ("✅ فیش پرداخت مابقی رد شد" if lang == "fa" else "✅ Shortage payment rejected")
+        if is_shortage
+        else t('balance_request_rejected_41a1cb90f2', lang),
         show_alert=True
     )
 
@@ -2033,6 +2366,7 @@ __all__ = [
     'process_balance_amount',
     'create_balance_order',
     'pay_shortage_card',
+    'get_shortage_order_summary',
     'format_shortage_admin_block',
     'get_balance_quick_amounts',
     'get_most_expensive_package_amount',

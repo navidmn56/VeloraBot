@@ -169,6 +169,11 @@ def _classify_order(order: Dict[str, Any]) -> Optional[Tuple[str, str]]:
     if order_type in PURCHASE_TYPES:
         return ("خرید کانفیگ", "out")
     if order_type in CHARGE_TYPES:
+        if order.get("is_shortage_topup"):
+            intent = order.get("auto_purchase_intent")
+            if isinstance(intent, dict) and intent.get("is_extend") and intent.get("extend_order_id"):
+                return ("پرداخت مابقی تمدید", "in")
+            return ("پرداخت مابقی خرید", "in")
         return ("شارژ حساب", "in")
     return None
 
@@ -241,6 +246,8 @@ def _get_en_label(fa_label: str) -> str:
         "خرید کانفیگ": "Purchase",
         "تمدید سرویس": "Extend",
         "شارژ حساب": "Charge",
+        "پرداخت مابقی خرید": "Shortage Payment",
+        "پرداخت مابقی تمدید": "Shortage Renewal",
         "هدیه شارژ": "Top-up Bonus",
         "کش‌بک وفاداری": "Loyalty Cashback",
     }.get(fa_label, fa_label)

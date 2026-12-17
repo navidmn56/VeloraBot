@@ -697,10 +697,10 @@ def _render_kpi_cards(
                 "tc": "#991B1B", "vc": "#B91C1C", "dir": "out",
             },
             {
-                "title": "مجموع واریزها (شارژ)",
+                "title": "مجموع واریزها",
                 "value": f"\u2066{in_val_fa}\u2069",
                 "unit": "تومان",
-                "sub": f"{_to_persian_digits(in_count)} تراکنش شارژ موفق",
+                "sub": f"{_to_persian_digits(in_count)} تراکنش واریز موفق",
                 "bg": "#ECFDF5", "bd": "#A7F3D0", "stripe": "#10B981",
                 "tc": "#065F46", "vc": "#047857", "dir": "in",
             },
@@ -874,6 +874,10 @@ def _render_ledger_table(
         "خرید کانفیگ": "Config Purchase",
         "تمدید سرویس": "Service Renewal",
         "شارژ حساب": "Balance Top-up",
+        "پرداخت مابقی خرید": "Shortage Payment",
+        "پرداخت مابقی تمدید": "Shortage Renewal",
+        "هدیه شارژ": "Top-up Bonus",
+        "کش‌بک وفاداری": "Loyalty Cashback",
     }
 
     for r_idx, (seq_no, item) in enumerate(page_items):
@@ -1148,7 +1152,10 @@ def generate_transactions_pdf_bytes(
     out_count = sum(1 for t in transactions if t.get("direction") == "out")
     purchase_cnt = sum(1 for t in transactions if t.get("type_label") == "خرید کانفیگ")
     extend_cnt = sum(1 for t in transactions if t.get("type_label") == "تمدید سرویس")
-    charge_cnt = sum(1 for t in transactions if t.get("type_label") == "شارژ حساب")
+    charge_cnt = sum(
+        1 for t in transactions
+        if t.get("type_label") in ("شارژ حساب", "پرداخت مابقی خرید", "پرداخت مابقی تمدید")
+    )
 
     dates = [t["date"] for t in transactions if t.get("date")]
     if dates:

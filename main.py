@@ -703,8 +703,45 @@ def build_receipt_text(order: dict, lang: str = "fa", mode: str = "reminder") ->
                     category_name = cat.get('name') or ''
                 break
     is_balance_charge = (order_type == 'balance_charge')
+    is_shortage_topup = bool(is_balance_charge and order.get('is_shortage_topup'))
+    shortage_info = None
+    if is_shortage_topup:
+        try:
+            from balance_system import get_shortage_order_summary
+            shortage_info = get_shortage_order_summary(order, lang=lang)
+        except Exception:
+            shortage_info = None
 
     if mode == "paid":
+        if is_shortage_topup and shortage_info:
+            if shortage_info.get("auto_purchase_completed") and shortage_info.get("auto_purchase_order_id"):
+                aoid = shortage_info["auto_purchase_order_id"]
+                act_fa = "تمدید" if shortage_info.get("is_extend") else "فعال"
+                act_en = "renewed" if shortage_info.get("is_extend") else "activated"
+                if lang == "fa":
+                    return (
+                        f"{RLM}✅ <b>پرداخت مابقی تأیید و سرویس {act_fa} شد</b>\n\n"
+                        f"{RLM}{premium_emoji('id', '🆔')} رسید پرداخت: <code>#{order_id}</code>\n"
+                        f"{RLM}📦 سفارش سرویس: <code>#{aoid}</code>\n"
+                        f"{RLM}پرداخت شما تأیید شد و سرویس به‌صورت خودکار {act_fa} گردید."
+                    )
+                return (
+                    f"✅ <b>Shortage payment verified &amp; service {act_en}</b>\n\n"
+                    f"{premium_emoji('id', '🆔')} Payment Order: <code>#{order_id}</code>\n"
+                    f"📦 Service Order: <code>#{aoid}</code>\n"
+                    f"Your payment was verified and your service has been automatically {act_en}."
+                )
+            if lang == "fa":
+                return (
+                    f"{RLM}✅ <b>پرداخت مابقی تأیید شد</b>\n\n"
+                    f"{RLM}{premium_emoji('id', '🆔')} سفارش: <code>#{order_id}</code>\n"
+                    f"{RLM}مبلغ واریزی با امنیت به کیف پول شما اضافه شد."
+                )
+            return (
+                f"✅ <b>Shortage payment verified</b>\n\n"
+                f"{premium_emoji('id', '🆔')} Order: <code>#{order_id}</code>\n"
+                f"Your payment was verified and safely added to your wallet."
+            )
         return t('b_payment_successful_b_order_cc6bf433a7', lang, fa_parts=lambda: (f'{RLM}', f'{RLM}', f"{premium_emoji('id', '🆔')}", f'{order_id}', f'{RLM}'), en_parts=lambda: (f"{premium_emoji('id', '🆔')}", f'{order_id}'))
 
     icon = "📦"
@@ -777,6 +814,20 @@ def build_receipt_text(order: dict, lang: str = "fa", mode: str = "reminder") ->
 
     tips_block = f"{tips_block}\n\n{deadline_line}"
     if mode == "waiting":
+        if is_shortage_topup:
+            if lang == "fa":
+                return (
+                    f"{RLM}{receipt_emoji} <b>فیش پرداخت مابقی دریافت شد</b>\n\n"
+                    f"{RLM}{id_emoji} سفارش: <code>#{order_id}</code>\n"
+                    f"{RLM}{money_emoji} مبلغ واریزی: <b>{price_display}</b>\n\n"
+                    f"{RLM}⏳ در انتظار تأیید ادمین... پس از تأیید، سرویس شما به‌صورت خودکار فعال می‌شود."
+                )
+            return (
+                f"{receipt_emoji} <b>Shortage Payment Receipt Received</b>\n\n"
+                f"{id_emoji} Order: <code>#{order_id}</code>\n"
+                f"{money_emoji} Transfer Amount: <b>{price_display}</b>\n\n"
+                f"⏳ Waiting for admin approval... Your service activates automatically once approved."
+            )
         return t('b_receipt_received_b_order_c_aa7c9110e7', lang, fa_parts=lambda: (f'{RLM}', f'{receipt_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{price_display}', f'{RLM}'), en_parts=lambda: (f'{receipt_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{price_display}'))
     if mode == "card":
         clean_card = ''.join(filter(str.isdigit, str(BANK_CARD_NUMBER or '')))
@@ -798,11 +849,104 @@ def build_receipt_text(order: dict, lang: str = "fa", mode: str = "reminder") ->
             card_block = (
                 t('b_card_number_b_code_code_ho_829fbb7b75', lang, en_parts=lambda: (f'{card_emoji}', f'{card_num}', f'{user_emoji}', f'{holder_name}', f'{star_emoji}', f'{bank_display}', f'{info_emoji}', f'{support_display}'))
             )
+        if is_shortage_topup and shortage_info:
+            cat_esc = html.escape(shortage_info["category_name"])
+            vol_lbl = shortage_info["volume_label"]
+            days_val = shortage_info["days"]
+            exp_price = shortage_info["expected_price"]
+            wal_share = shortage_info["wallet_share"]
+            chg_amt = shortage_info["charge_amount"]
+            short_amt = shortage_info["shortage_amount"]
+            surplus = shortage_info["surplus_amount"]
+            min_chg = shortage_info["min_charge"]
+            disc_off = shortage_info["discount_offset"]
+            if lang == "fa":
+                title_c = "پرداخت مابقی برای تمدید سرویس" if shortage_info["is_extend"] else "پرداخت مابقی برای خرید سرویس"
+                ext_line = f"\n{RLM}🔄 تمدید سرویس: <code>#{shortage_info['extend_order_id']}</code>" if (shortage_info["is_extend"] and shortage_info["extend_order_id"]) else ""
+                extra_lines = []
+                if surplus > 0:
+                    if short_amt < 1000 and min_chg <= 1000:
+                        reason_fa = "حداقل فنی ۱,۰۰۰ تومان سیستم تایید خودکار"
+                    elif min_chg > 0:
+                        reason_fa = f"حداقل واریز مجاز ({min_chg:,} تومان)"
+                    else:
+                        reason_fa = "حداقل واریز مجاز"
+                    extra_lines.append(f"{RLM}💡 <i>به دلیل {reason_fa}، مبلغ <b>{surplus:,} تومان</b> مازاد در کیف پول شما باقی می‌ماند.</i>")
+                if disc_off > 0:
+                    extra_lines.append(f"{RLM}🔹 <i>مبلغ واریز شامل {disc_off:,} تومان کسر یکتایی تایید خودکار است (کل {chg_amt:,} تومان منظور می‌شود).</i>")
+                extra_lines.append(f"{RLM}⚡ <i>پس از تایید واریز، سرویس به‌صورت خودکار فعال می‌شود (تا پیش از تایید از موجودی کیف پول خود استفاده نکنید).</i>")
+                extra_block = "\n" + "\n".join(extra_lines)
+                return (
+                    f"{RLM}⚡ <b>{title_c}</b>\n\n"
+                    f"{RLM}{id_emoji} سفارش: <code>#{order_id}</code>{ext_line}\n"
+                    f"{RLM}{config_emoji} سرویس: {cat_esc}\n"
+                    f"{RLM}📊 حجم: {vol_lbl} | ⏱ مدت: {days_val} روز\n"
+                    f"{RLM}💎 قیمت بسته: {exp_price:,} تومان\n"
+                    f"{RLM}{wallet_emoji} سهم کیف پول: {wal_share:,} تومان\n"
+                    f"{RLM}{money_emoji} مبلغ قابل واریز (کارت به کارت): <b>{amount_display}</b>"
+                    f"{extra_block}\n\n"
+                    f"{card_block}\n\n"
+                    f"{tips_block}"
+                )
+            title_c = "Pay Remaining for Service Renewal" if shortage_info["is_extend"] else "Pay Remaining for Service Purchase"
+            ext_line = f"\n🔄 Renewing Service: <code>#{shortage_info['extend_order_id']}</code>" if (shortage_info["is_extend"] and shortage_info["extend_order_id"]) else ""
+            extra_lines = []
+            if surplus > 0:
+                if short_amt < 1000 and min_chg <= 1000:
+                    reason_en = "technical 1,000 Toman auto-verify minimum"
+                elif min_chg > 0:
+                    reason_en = f"minimum transfer rule ({min_chg:,} Toman)"
+                else:
+                    reason_en = "minimum transfer rule"
+                extra_lines.append(f"💡 <i>Due to the {reason_en}, <b>{surplus:,} Toman</b> extra stays in your wallet.</i>")
+            if disc_off > 0:
+                extra_lines.append(f"🔹 <i>Transfer includes a {disc_off:,} Toman unique ID offset (full {chg_amt:,} Toman is credited).</i>")
+            extra_lines.append("⚡ <i>Your service activates automatically upon approval (please don't spend your wallet balance beforehand).</i>")
+            extra_block = "\n" + "\n".join(extra_lines)
+            return (
+                f"⚡ <b>{title_c}</b>\n\n"
+                f"{id_emoji} Order: <code>#{order_id}</code>{ext_line}\n"
+                f"{config_emoji} Service: {cat_esc}\n"
+                f"📊 Volume: {vol_lbl} | ⏱ Duration: {days_val} days\n"
+                f"💎 Plan Price: {exp_price:,} Toman\n"
+                f"{wallet_emoji} Wallet Share: {wal_share:,} Toman\n"
+                f"{money_emoji} Amount to Transfer (Card): <b>{amount_display}</b>"
+                f"{extra_block}\n\n"
+                f"{card_block}\n\n"
+                f"{tips_block}"
+            )
         if is_extend:
             return t('b_extension_payment_b_order_4a3c2f1d53', lang, fa_parts=lambda: (f'{RLM}', f'{reload_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{config_emoji}', f'{category_display}', f'{RLM}', f'{volume_display}', f'{RLM}', f'{days}', f'{RLM}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}'), en_parts=lambda: (f'{reload_emoji}', f'{id_emoji}', f'{order_id}', f'{config_emoji}', f'{category_display}', f'{volume_display}', f'{days}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}'))
         if is_balance_charge:
             return t('b_balance_top_up_payment_b_o_0259117500', lang, fa_parts=lambda: (f'{RLM}', f'{wallet_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{amount_display}', f'{card_block}', f'{tips_block}'), en_parts=lambda: (f'{wallet_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{amount_display}', f'{card_block}', f'{tips_block}'))
         return t('b_payment_details_b_order_co_4085f118cb', lang, fa_parts=lambda: (f'{RLM}', f'{config_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{config_emoji}', f'{category_display}', f'{RLM}', f'{volume_display}', f'{RLM}', f'{days}', f'{RLM}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}'), en_parts=lambda: (f'{config_emoji}', f'{id_emoji}', f'{order_id}', f'{config_emoji}', f'{category_display}', f'{volume_display}', f'{days}', f'{money_emoji}', f'{price_display}', f'{card_block}', f'{tips_block}'))
+    if is_shortage_topup and shortage_info:
+        cat_esc = html.escape(shortage_info["category_name"])
+        vol_lbl = shortage_info["volume_label"]
+        days_val = shortage_info["days"]
+        if lang == "fa":
+            title_r = "درخواست ارسال فیش تمدید (پرداخت مابقی)" if shortage_info["is_extend"] else "درخواست ارسال فیش پرداخت مابقی"
+            return (
+                f"{RLM}{receipt_emoji} <b>{title_r}</b>\n\n"
+                f"{RLM}{id_emoji} سفارش: <code>#{order_id}</code>\n"
+                f"{RLM}{config_emoji} سرویس: {cat_esc} ({vol_lbl} / {days_val} روز)\n"
+                f"{RLM}{money_emoji} مبلغ قابل واریز: <b>{amount_display}</b>\n\n"
+                f"{RLM}{note_emoji} <b>نکات مهم:</b>\n"
+                f"{RLM}1. شماره سفارش <code>#{order_id}</code> را تا زمان تأیید پرداخت نگه دارید.\n"
+                f"{RLM}2. پس از تأیید واریز، سرویس شما به‌صورت خودکار فعال می‌شود.\n\n"
+                f"{RLM}{receipt_emoji} <b>لطفاً پس از واریز، تصویر رسید پرداخت را همین‌جا ارسال کنید.</b>"
+            )
+        title_r = "Renewal Shortage Receipt Request" if shortage_info["is_extend"] else "Shortage Payment Receipt Request"
+        return (
+            f"{receipt_emoji} <b>{title_r}</b>\n\n"
+            f"{id_emoji} Order: <code>#{order_id}</code>\n"
+            f"{config_emoji} Service: {cat_esc} ({vol_lbl} / {days_val} days)\n"
+            f"{money_emoji} Amount to Transfer: <b>{amount_display}</b>\n\n"
+            f"{note_emoji} <b>Important Notes:</b>\n"
+            f"1. Keep order <code>#{order_id}</code> until payment is confirmed.\n"
+            f"2. Your service activates automatically once payment is approved.\n\n"
+            f"{receipt_emoji} <b>After payment, please send the receipt right here.</b>"
+        )
     if is_balance_charge:
         return t('b_top_up_receipt_request_b_o_b50eff979a', lang, fa_parts=lambda: (f'{RLM}', f'{receipt_emoji}', f'{RLM}', f'{id_emoji}', f'{order_id}', f'{RLM}', f'{money_emoji}', f'{amount_display}', f'{RLM}', f'{note_emoji}', f'{RLM}', f'{order_id}', f'{RLM}', f'{receipt_emoji}'), en_parts=lambda: (f'{receipt_emoji}', f'{id_emoji}', f'{order_id}', f'{money_emoji}', f'{amount_display}', f'{note_emoji}', f'{order_id}', f'{receipt_emoji}'))
     
@@ -813,19 +957,48 @@ def build_receipt_review_status_text(order: dict, status: str, lang: str) -> str
     order_id = order.get('order_id', '?')
     parent_order_id = order.get('parent_order_id')
     is_balance_charge = order.get('type') == 'balance_charge'
+    is_shortage_topup = bool(is_balance_charge and order.get('is_shortage_topup'))
 
     title = (
         t('b_payment_approved_b_da86ee555a', lang)
         if status == "approved"
         else t('b_receipt_rejected_b_7a4acd988e', lang)
     )
-    if is_balance_charge:
+    if is_shortage_topup:
+        if status == "approved":
+            if order.get('auto_purchase_completed'):
+                intent = order.get('auto_purchase_intent') or {}
+                is_ext_short = bool(intent.get('is_extend') and intent.get('extend_order_id'))
+                if lang == "fa":
+                    title = "✅ <b>پرداخت مابقی تأیید و سرویس شما تمدید شد</b>" if is_ext_short else "✅ <b>پرداخت مابقی تأیید و سرویس شما فعال شد</b>"
+                else:
+                    title = "✅ <b>Shortage payment approved &amp; service renewed</b>" if is_ext_short else "✅ <b>Shortage payment approved &amp; service activated</b>"
+            else:
+                title = (
+                    "✅ <b>پرداخت مابقی تأیید و به کیف پول شما اضافه شد</b>"
+                    if lang == "fa"
+                    else "✅ <b>Shortage payment approved &amp; added to wallet</b>"
+                )
+        else:
+            title = (
+                "❌ <b>فیش پرداخت مابقی رد شد</b>"
+                if lang == "fa"
+                else "❌ <b>Shortage payment receipt rejected</b>"
+            )
+    elif is_balance_charge:
         title = (
             t('b_balance_charge_approved_b_3c0186ab36', lang)
             if status == "approved"
             else t('b_balance_charge_receipt_rej_4ce8c231af', lang)
         )
     details = t('order_number_bfd9355a31', lang, fa_parts=lambda: (f'{order_id}',), en_parts=lambda: (f'{order_id}',))
+    if is_shortage_topup and status == "approved" and order.get('auto_purchase_order_id'):
+        aoid = order.get('auto_purchase_order_id')
+        details += (
+            f"\n📦 سفارش سرویس: #{aoid}"
+            if lang == "fa"
+            else f"\n📦 Service Order: #{aoid}"
+        )
     if parent_order_id is not None:
         details += t('service_renewal_for_order_b59ae135fd', lang, fa_parts=lambda: (f'{parent_order_id}',), en_parts=lambda: (f'{parent_order_id}',))
 
@@ -6877,7 +7050,7 @@ async def handle_admin_special_states(message: Message, user_state: dict):
 @dp.callback_query(F.data == "admin_panel")
 @admin_only(message='⛔ دسترسی محدود!', return_answer=False, on_denied=lambda callback: logger.warning(f"Unauthorized access to the admin panel by user {callback.from_user.id}"))
 async def admin_panel(callback: CallbackQuery):
-    version = "v1.9.9"
+    version = "v1.9.10"
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     logger.info('admin entered panel management')
@@ -7575,9 +7748,15 @@ async def admin_user_detail(callback: CallbackQuery):
             amount = o.get('amount', 0)
             date = html.escape(o.get('date', 'نامشخص')[:10])
             if order_type == 'balance_charge':
-                type_icon = "💰"
-                type_name = "شارژ"
-                detail = f"{amount:,} تومان"
+                if o.get('is_shortage_topup'):
+                    intent_o = o.get('auto_purchase_intent') or {}
+                    type_icon = "⚡"
+                    type_name = "مابقی تمدید" if (intent_o.get('is_extend') and intent_o.get('extend_order_id')) else "مابقی خرید"
+                    detail = f"{amount:,} تومان"
+                else:
+                    type_icon = "💰"
+                    type_name = "شارژ"
+                    detail = f"{amount:,} تومان"
             elif order_type in ['ready_package', 'category_purchase']:
                 type_icon = "📦"
                 type_name = "بسته"
@@ -7836,6 +8015,7 @@ async def admin_stats(callback: CallbackQuery):
         int(o.get('base_price') or o.get('amount') or o.get('price') or 0)
         for o in approved
         if str(o.get('type', '')).lower() == 'balance_charge'
+        and not (o.get('is_shortage_topup') and o.get('auto_purchase_completed'))
     )
     total_balance = sum(u.get('balance', 0) for u in users.values())
     available_configs = get_available_configs_count()

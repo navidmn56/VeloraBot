@@ -53,7 +53,7 @@ from user_manager import (
     add_balance,
     resolve_category_package_discount,
 )
-from balance_system import approve_balance, format_shortage_admin_block
+from balance_system import approve_balance, format_shortage_admin_block, get_shortage_order_summary
 
 
 def _cancel_sms_res_safe(order_id: Optional[int]) -> None:
@@ -1295,8 +1295,15 @@ async def handle_receipt(message: Message):
                 category_icon = cat.get('icon', '📦')
                 break
     
+    is_shortage_topup = bool(order_type == 'balance_charge' and pending.get('is_shortage_topup'))
+    shortage_info_fa = get_shortage_order_summary(pending, 'fa') if is_shortage_topup else None
+
     # ✅ ساخت متن ادمین
-    admin_text = "💰 <b>فیش جدید</b>\n"
+    if is_shortage_topup and shortage_info_fa:
+        hdr_kind = "تمدید سرویس (پرداخت مابقی)" if shortage_info_fa["is_extend"] else "خرید سرویس (پرداخت مابقی)"
+        admin_text = f"⚡ <b>فیش جدید — {hdr_kind}</b>\n"
+    else:
+        admin_text = "💰 <b>فیش جدید</b>\n"
     admin_text += f"🆔 #{order_id} | 👤 {user_display}\n"
     admin_text += f"📅 {date_escaped}\n"
     admin_text += "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1337,11 +1344,27 @@ async def handle_receipt(message: Message):
             admin_text += f"📊 <b>نتیجه:</b> {parent_volume_display} → {new_volume_display} | {parent_days} → {new_days} روز\n"
             
     elif order_type == 'balance_charge':
-        admin_text += "💰 <b>نوع: شارژ حساب</b>\n"
-        admin_text += f"💳 <b>مبلغ شارژ:</b> {expected_price:,} تومان\n"
-        shortage_block = format_shortage_admin_block(pending, 'fa')
-        if shortage_block:
-            admin_text += f"━━━━━━━━━━━━━━━━━━━━━━\n{shortage_block}\n"
+        if is_shortage_topup and shortage_info_fa:
+            cur_user_bal = int((user_db or {}).get('balance') or 0)
+            cat_esc = html.escape(shortage_info_fa['category_name'])
+            vol_s = shortage_info_fa['volume_short']
+            days_v = shortage_info_fa['days']
+            exp_p = shortage_info_fa['expected_price']
+            wal_s = shortage_info_fa['wallet_share']
+            surplus_s = shortage_info_fa['surplus_amount']
+            if shortage_info_fa['is_extend'] and shortage_info_fa['extend_order_id']:
+                admin_text += f"🔄 <b>نوع:</b> تمدید سرویس <code>#{shortage_info_fa['extend_order_id']}</code> (پرداخت مابقی)\n"
+            else:
+                admin_text += "📦 <b>نوع:</b> خرید سرویس (پرداخت مابقی موجودی)\n"
+            admin_text += f"📦 <b>سرویس:</b> {cat_esc} | {vol_s} | {days_v} روز\n"
+            admin_text += f"💎 <b>قیمت بسته:</b> {exp_p:,} تومان\n"
+            admin_text += f"💰 <b>سهم کیف پول:</b> {wal_s:,} تومان (موجودی فعلی: {cur_user_bal:,} ت)\n"
+            surplus_note = f" (+{surplus_s:,} ت مازاد)" if surplus_s > 0 else ""
+            admin_text += f"💳 <b>مبلغ واریزی کارت (مابقی):</b> {expected_price:,} تومان{surplus_note}\n"
+            admin_text += "⚡ <b>پس از تایید:</b> سرویس با موجودی کاربر خودکار ساخته و ارسال می‌شود.\n"
+        else:
+            admin_text += "💰 <b>نوع: شارژ حساب</b>\n"
+            admin_text += f"💳 <b>مبلغ شارژ:</b> {expected_price:,} تومان\n"
         
     elif order_type in ['ready_package', 'category_purchase']:
         category_name_display = category_name or "بسته آماده"
@@ -1498,7 +1521,7 @@ async def handle_receipt(message: Message):
                 
                 if inbound_display and inbound_display != 'None':
                     admin_text += f"📡 <b>اینباند:</b> {inbound_display}\n"
-    else:
+    elif not is_shortage_topup:
         admin_text += "━━━━━━━━━━━━━━━━━━━━━━\n"
         admin_text += f"💰 <b>مبلغ شارژ:</b> {expected_price:,} تومان\n"
     
@@ -1506,9 +1529,14 @@ async def handle_receipt(message: Message):
     admin_text += "⏳ <b>در انتظار تایید</b>"
     
     admin_lang = get_user(ADMIN_ID_INT).get('lang', 'fa')
+    approve_btn_label = (
+        ("✅ تایید و فعال‌سازی سرویس" if admin_lang == "fa" else "✅ Approve & Activate Service")
+        if is_shortage_topup
+        else t('approve_8e35ad3e33', admin_lang)
+    )
     admin_kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text=t('approve_8e35ad3e33', admin_lang), callback_data=f"approve_receipt_{order_id}"),
+            InlineKeyboardButton(text=approve_btn_label, callback_data=f"approve_receipt_{order_id}"),
             InlineKeyboardButton(text=t('custom_payment_36f7f89c87', admin_lang), callback_data=f"custom_payment_receipt_{order_id}")
         ],
         [
@@ -1534,6 +1562,20 @@ async def handle_receipt(message: Message):
         success += t('extending_service_c2ea7f5943', lang, fa_parts=lambda: (f'{parent_order_id}',), en_parts=lambda: (f'{parent_order_id}',))
         success += t('pending_approval_38c828600e', lang, fa_parts=lambda: (f"{premium_emoji('time', '⏳')}",), en_parts=lambda: (f"{premium_emoji('time', '⏳')}",))
     
+    elif order_type == 'balance_charge' and is_shortage_topup:
+        is_ext_short = bool(shortage_info_fa and shortage_info_fa.get('is_extend'))
+        if lang == "fa":
+            rec_title = "فیش پرداخت مابقی (تمدید سرویس) دریافت شد" if is_ext_short else "فیش پرداخت مابقی (خرید سرویس) دریافت شد"
+            success = f"{premium_emoji('success', '✅')} <b>{rec_title}</b>\n\n"
+            success += t('order_number_d0c5838dda', lang, fa_parts=lambda: (f"{premium_emoji('id', '🆔')}", f'{order_id}'), en_parts=lambda: (f"{premium_emoji('id', '🆔')}", f'{order_id}'))
+            success += t('pending_approval_38c828600e', lang, fa_parts=lambda: (f"{premium_emoji('time', '⏳')}",), en_parts=lambda: (f"{premium_emoji('time', '⏳')}",))
+            success += "\n⚡ <i>پس از تأیید، سرویس شما به‌صورت خودکار فعال می‌شود.</i>"
+        else:
+            rec_title = "Shortage payment receipt (renewal) received" if is_ext_short else "Shortage payment receipt received"
+            success = f"{premium_emoji('success', '✅')} <b>{rec_title}</b>\n\n"
+            success += t('order_number_d0c5838dda', lang, fa_parts=lambda: (f"{premium_emoji('id', '🆔')}", f'{order_id}'), en_parts=lambda: (f"{premium_emoji('id', '🆔')}", f'{order_id}'))
+            success += t('pending_approval_38c828600e', lang, fa_parts=lambda: (f"{premium_emoji('time', '⏳')}",), en_parts=lambda: (f"{premium_emoji('time', '⏳')}",))
+            success += "\n⚡ <i>Your service activates automatically once approved.</i>"
     elif order_type == 'balance_charge':
         success = t('b_balance_charge_receipt_rec_896a988ac4', lang, fa_parts=lambda: (f"{premium_emoji('success', '✅')}",), en_parts=lambda: (f"{premium_emoji('success', '✅')}",))
         success += t('order_number_d0c5838dda', lang, fa_parts=lambda: (f"{premium_emoji('id', '🆔')}", f'{order_id}'), en_parts=lambda: (f"{premium_emoji('id', '🆔')}", f'{order_id}'))
@@ -1751,7 +1793,7 @@ async def custom_payment_receipt_confirm(callback: CallbackQuery):
     elif order_type == 'purchase':
         order_desc = f"سرویس سفارشی {volume}GB/{days} روز"
     elif order_type == 'balance_charge':
-        order_desc = "شارژ حساب"
+        order_desc = "پرداخت مابقی سرویس" if order.get('is_shortage_topup') else "شارژ حساب"
     else:
         order_desc = f"سفارش #{oid}"
     diff = 0
@@ -1887,9 +1929,9 @@ async def custom_payment_receipt(callback: CallbackQuery):
 
     if order.get('is_shortage_topup'):
         if lang == "fa":
-            text += "\n\n⚠️ <b>توجه (سفارش شارژ کسری):</b> تایید با پرداخت دلخواه فقط مبلغ واردشده را به کیف پول اضافه می‌کند و بسته مرتبط به‌صورت خودکار فعال <u>نخواهد</u> شد."
+            text += "\n\n⚠️ <b>توجه (سفارش پرداخت مابقی):</b> تایید با پرداخت دلخواه فقط مبلغ واردشده را به کیف پول اضافه می‌کند و بسته مرتبط به‌صورت خودکار فعال <u>نخواهد</u> شد."
         else:
-            text += "\n\n⚠️ <b>Note (Shortage Order):</b> Custom amount approval only credits the wallet and will <u>not</u> auto-activate the linked package."
+            text += "\n\n⚠️ <b>Note (Shortage Payment):</b> Custom amount approval only credits the wallet and will <u>not</u> auto-activate the linked package."
     
     buttons = [[InlineKeyboardButton(
         text=t('cancel_a82655b92b', lang),
@@ -2135,8 +2177,9 @@ async def approve_receipt(callback: CallbackQuery, oid_override: Optional[int] =
         # ✅ صدا زدن مستقیم تابع approve_balance با پارامترهای لازم
         # به جای تغییر callback.data، مستقیم تابع را صدا بزنید
         await approve_balance(callback, order_id=oid)
-        if order.get('status') == 'approved':
-            await update_user_receipt_review_status(order, 'approved')
+        refreshed_bal_order = orders.get(str(oid)) or order
+        if refreshed_bal_order.get('status') == 'approved':
+            await update_user_receipt_review_status(refreshed_bal_order, 'approved')
         return
     
     # ==================== بخش خرید معمولی ====================

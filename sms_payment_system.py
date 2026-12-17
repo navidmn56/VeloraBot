@@ -1680,12 +1680,19 @@ class SMSPaymentManager:
         if not self._main or not hasattr(self._main, "bot"):
             return
         admin_id = self._main.ADMIN_ID_INT
+        order = self._main.orders.get(str(reservation["order_id"]))
+        if isinstance(order, dict) and order.get("is_shortage_topup"):
+            otype_lbl = "پرداخت مابقی سرویس"
+        elif reservation.get("order_type") == "balance_charge":
+            otype_lbl = "شارژ کیف پول"
+        else:
+            otype_lbl = str(reservation.get("order_type") or "")
         text = f"""🧪 <b>تست موفق تطبیق پیامک واریز (Test Mode)</b>
 ━━━━━━━━━━━━━━━━━━━━━━
 🏦 <b>بانک:</b> بلوبانک (سامان)
 💰 <b>مبلغ شناسایی‌شده:</b> <code>{parsed['amount_toman']:,}</code> تومان (<code>{parsed['amount_rial']:,}</code> ریال)
 ⏰ <b>زمان پیامک:</b> <code>{parsed['bank_time_str']}</code> (مورخ {parsed['bank_date_shamsi_str']})
-🎯 <b>سفارش تطبیق‌یافته:</b> #{reservation['order_id']} ({reservation['order_type']})
+🎯 <b>سفارش تطبیق‌یافته:</b> #{reservation['order_id']} ({html.escape(otype_lbl)})
 👤 <b>شناسه کاربر:</b> <code>{reservation['user_id']}</code>
 📉 <b>تخفیف یکتایی:</b> <code>{reservation['discount_offset']}</code> تومان
 ━━━━━━━━━━━━━━━━━━━━━━
@@ -1725,22 +1732,68 @@ class SMSPaymentManager:
             return
         admin_id = self._main.ADMIN_ID_INT
         order = self._main.orders.get(str(reservation["order_id"]))
-        extra_note = ""
+        uid = reservation["user_id"]
+        cur_bal = int((self._main.get_user(uid) or {}).get("balance") or 0)
+
         if isinstance(order, dict) and order.get("is_shortage_topup"):
-            if order.get("auto_purchase_completed"):
-                auto_oid = order.get("auto_purchase_order_id")
-                extra_note = f"\n⚡ <b>خرید خودکار کسری:</b> سرویس <code>#{auto_oid}</code> فعال شد."
+            from balance_system import get_shortage_order_summary
+            s = get_shortage_order_summary(order, lang="fa") or {}
+            if s.get("auto_purchase_completed"):
+                auto_oid = s.get("auto_purchase_order_id")
+                kind_hdr = "تمدید سرویس (پرداخت مابقی)" if s.get("is_extend") else "خرید سرویس (پرداخت مابقی)"
+                cat_esc = html.escape(str(s.get("category_name") or "سرویس"))
+                vol_s = html.escape(str(s.get("volume_short") or ""))
+                days_v = s.get("days", 0)
+                plan_p = int(s.get("expected_price") or 0)
+                text = (
+                    f"✅ <b>تایید خودکار پیامکی — {kind_hdr}</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🏦 <b>بانک:</b> بلوبانک\n"
+                    f"📦 <b>سرویس:</b> {cat_esc} ({vol_s} / {days_v} روز)\n"
+                    f"💎 <b>قیمت بسته:</b> <code>{plan_p:,}</code> تومان\n"
+                    f"💳 <b>واریزی کارت (مابقی):</b> <code>{parsed['amount_toman']:,}</code> تومان\n"
+                    f"💰 <b>موجودی باقی‌مانده کاربر:</b> <code>{cur_bal:,}</code> تومان\n"
+                    f"🆔 <b>رسید پرداخت:</b> #{reservation['order_id']} ← <b>سرویس:</b> <code>#{auto_oid}</code>\n"
+                    f"👤 <b>کاربر:</b> <code>{uid}</code>\n"
+                    f"⏰ <b>زمان:</b> <code>{parsed['bank_time_str']}</code>\n"
+                    f"📦 <b>وضعیت تحویل:</b> سرویس به‌صورت خودکار فعال و برای کاربر ارسال شد."
+                )
             else:
-                outcome = html.escape(str(order.get("auto_purchase_outcome") or "wallet_kept"))
-                extra_note = f"\nℹ️ <b>خرید خودکار کسری:</b> انجام نشد (<code>{outcome}</code>) — مبلغ در کیف پول ماند."
-        text = f"""✅ <b>تایید خودکار پرداخت پیامکی</b>
+                outcome_txt = html.escape(str(s.get("outcome_text") or "ذخیره در کیف پول"))
+                text = (
+                    f"⚠️ <b>تایید پیامکی پرداخت مابقی (ذخیره در کیف پول)</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🏦 <b>بانک:</b> بلوبانک\n"
+                    f"💳 <b>مبلغ واریز:</b> <code>{parsed['amount_toman']:,}</code> تومان\n"
+                    f"🆔 <b>سفارش:</b> #{reservation['order_id']}\n"
+                    f"👤 <b>کاربر:</b> <code>{uid}</code>\n"
+                    f"💰 <b>موجودی فعلی کاربر:</b> <code>{cur_bal:,}</code> تومان\n"
+                    f"⏰ <b>زمان:</b> <code>{parsed['bank_time_str']}</code>\n"
+                    f"📦 <b>وضعیت تحویل:</b> فعال‌سازی خودکار انجام نشد ({outcome_txt}) — مبلغ به کیف پول کاربر اضافه شد."
+                )
+        elif reservation.get("order_type") == "balance_charge" or (
+            isinstance(order, dict) and order.get("type") == "balance_charge"
+        ):
+            text = (
+                f"✅ <b>تایید خودکار پرداخت پیامکی (شارژ کیف پول)</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"🏦 <b>بانک:</b> بلوبانک\n"
+                f"💰 <b>مبلغ واریز:</b> <code>{parsed['amount_toman']:,}</code> تومان\n"
+                f"💰 <b>موجودی فعلی کاربر:</b> <code>{cur_bal:,}</code> تومان\n"
+                f"🆔 <b>سفارش:</b> #{reservation['order_id']}\n"
+                f"👤 <b>کاربر:</b> <code>{uid}</code>\n"
+                f"⏰ <b>زمان:</b> <code>{parsed['bank_time_str']}</code>\n"
+                f"📦 <b>وضعیت تحویل:</b> موجودی کیف پول کاربر شارژ شد."
+            )
+        else:
+            text = f"""✅ <b>تایید خودکار پرداخت پیامکی</b>
 ━━━━━━━━━━━━━━━━━━━━━━
 🏦 <b>بانک:</b> بلوبانک
 💰 <b>مبلغ واریز:</b> <code>{parsed['amount_toman']:,}</code> تومان
 🆔 <b>سفارش:</b> #{reservation['order_id']}
-👤 <b>کاربر:</b> <code>{reservation['user_id']}</code>
+👤 <b>کاربر:</b> <code>{uid}</code>
 ⏰ <b>زمان:</b> <code>{parsed['bank_time_str']}</code>
-📦 <b>وضعیت تحویل:</b> تحویل موفق سرویس.{extra_note}"""
+📦 <b>وضعیت تحویل:</b> تحویل موفق سرویس."""
         try:
             await self._main.bot.send_message(admin_id, text, parse_mode=ParseMode.HTML)
         except Exception as e:
@@ -2546,15 +2599,15 @@ def register_sms_payment_handlers(dp, main_module):
                 if otype == "balance_charge":
                     if refreshed.get("auto_purchase_completed"):
                         ok_msg = (
-                            "✅ پرداخت کسری تأیید و سرویس شما به‌صورت خودکار فعال شد!"
+                            "✅ پرداخت مابقی تأیید و سرویس شما به‌صورت خودکار فعال شد!"
                             if lang == "fa"
                             else "✅ Shortage payment verified and your service is now active!"
                         )
                     elif refreshed.get("is_shortage_topup"):
                         ok_msg = (
-                            "✅ مبلغ کسری به کیف پول شما اضافه شد! جزئیات را در پیام ربات ببینید."
+                            "✅ پرداخت مابقی به کیف پول شما اضافه شد! جزئیات را در پیام ربات ببینید."
                             if lang == "fa"
-                            else "✅ Shortage top-up credited to your wallet! See bot message for details."
+                            else "✅ Shortage payment credited to your wallet! See bot message for details."
                         )
                     else:
                         ok_msg = (

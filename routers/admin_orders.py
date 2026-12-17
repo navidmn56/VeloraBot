@@ -1681,7 +1681,20 @@ async def admin_orders(callback: CallbackQuery):
             text=f"{icon} 📸 #{o['order_id']} - {user_display} - {category_name} - {o.get('price', 0):,}",
             callback_data=f"view_order_{o['order_id']}"
         )])
-    for o in pending_balance:
+    pending_shortage = [o for o in pending_balance if o.get('is_shortage_topup')]
+    pending_regular_balance = [o for o in pending_balance if not o.get('is_shortage_topup')]
+    for o in pending_shortage:
+        user_display = await get_user_display_name(o['user_id'])
+        btn_lbl = (
+            f"⚡ 📸 #{o['order_id']} - {user_display} - مابقی ({o.get('amount', 0):,})"
+            if lang == "fa"
+            else f"⚡ 📸 #{o['order_id']} - {user_display} - Shortage ({o.get('amount', 0):,})"
+        )
+        buttons.append([InlineKeyboardButton(
+            text=btn_lbl,
+            callback_data=f"view_balance_{o['order_id']}"
+        )])
+    for o in pending_regular_balance:
         user_display = await get_user_display_name(o['user_id'])
         buttons.append([InlineKeyboardButton(
             text=f"💰 📸 #{o['order_id']} - {user_display} - {o.get('amount', 0):,}",
@@ -1691,7 +1704,13 @@ async def admin_orders(callback: CallbackQuery):
     buttons.append([InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_panel")])
     
     text = t('b_pending_orders_b_eac487c5b8', lang, fa_parts=lambda: (f'{total_pending}',), en_parts=lambda: (f'{total_pending}',))
-    text += t('purchase_package_top_up_5f2bc35060', lang, fa_parts=lambda: (f'{len(pending_purchase)}', f'{len(pending_ready_package)}', f'{len(pending_balance)}'), en_parts=lambda: (f'{len(pending_purchase)}', f'{len(pending_ready_package)}', f'{len(pending_balance)}'))
+    text += t('purchase_package_top_up_5f2bc35060', lang, fa_parts=lambda: (f'{len(pending_purchase)}', f'{len(pending_ready_package)}', f'{len(pending_regular_balance)}'), en_parts=lambda: (f'{len(pending_purchase)}', f'{len(pending_ready_package)}', f'{len(pending_regular_balance)}'))
+    if pending_shortage:
+        text += (
+            f"⚡ پرداخت مابقی سرویس: {len(pending_shortage)}\n"
+            if lang == "fa"
+            else f"⚡ Shortage Service Payments: {len(pending_shortage)}\n"
+        )
     text += f"<code>🕐 {now_tehran().strftime('%H:%M:%S')}</code>"
     text += t('only_orders_with_receipt_sen_406fcb7c40', lang)
     
@@ -1836,7 +1855,11 @@ async def _render_view_order(
         'deleted': '🗑️ Deleted'
     }
     
-    status_text = status_emoji_fa.get(order_status, f"⚠️ {order_status}") if lang == 'fa' else status_emoji_en.get(order_status, f"⚠️ {order_status}")
+    is_shortage_order = bool(order_type == 'balance_charge' and order.get('is_shortage_topup'))
+    if is_shortage_order and order_status == 'pending_balance_charge':
+        status_text = '📸 فیش ارسال شده (پرداخت مابقی)' if lang == 'fa' else '📸 Receipt sent (Shortage Pay)'
+    else:
+        status_text = status_emoji_fa.get(order_status, f"⚠️ {order_status}") if lang == 'fa' else status_emoji_en.get(order_status, f"⚠️ {order_status}")
     
     # ✅ نمایش حجم
     volume = order.get('volume', 0)
@@ -1862,8 +1885,13 @@ async def _render_view_order(
         
         # ✅ نوع سفارش
         if order_type == 'balance_charge':
-            amount = order.get('amount', 0)
-            text += t('b_type_b_balance_top_up_b_am_46bbab34fd', lang, fa_parts=lambda: (f'{amount:,}',))
+            if is_shortage_order:
+                from balance_system import format_shortage_admin_block
+                shortage_block = format_shortage_admin_block(order, 'fa')
+                text += f"\n{shortage_block}\n"
+            else:
+                amount = order.get('amount', 0)
+                text += t('b_type_b_balance_top_up_b_am_46bbab34fd', lang, fa_parts=lambda: (f'{amount:,}',))
         elif order_type in ['ready_package', 'category_purchase']:
             text += t('b_type_b_ready_package_b_vol_29c4b2a112', lang, fa_parts=lambda: (f'{icon}', f"{category_name or t('i18n_unknown', lang)}", f'{package_info}', f'{volume_display}', f"{order.get('days', 0)}"))
         elif order_type == 'test':
@@ -1877,6 +1905,8 @@ async def _render_view_order(
         
         # ✅ اطلاعات پرداخت
         text += t('b_price_b_toman_105316ef7d', lang, fa_parts=lambda: (f'{price:,}',))
+        if order.get('source_shortage_order_id'):
+            text += f"\u200f💳 <b>رسید پرداخت مابقی مرتبط:</b> <code>#{order.get('source_shortage_order_id')}</code>\n"
         
         if payment_label:
             text += t('b_payment_label_b_7e2a3ffe0a', lang, fa_parts=lambda: (f'{payment_label}',))
@@ -1974,8 +2004,13 @@ async def _render_view_order(
         text += t('b_user_id_b_code_code_40d1d8fdd6', lang, en_parts=lambda: (f"{order.get('user_id')}",))
         
         if order_type == 'balance_charge':
-            amount = order.get('amount', 0)
-            text += t('b_type_b_balance_top_up_b_am_46bbab34fd', lang, en_parts=lambda: (f'{amount:,}',))
+            if is_shortage_order:
+                from balance_system import format_shortage_admin_block
+                shortage_block = format_shortage_admin_block(order, 'en')
+                text += f"\n{shortage_block}\n"
+            else:
+                amount = order.get('amount', 0)
+                text += t('b_type_b_balance_top_up_b_am_46bbab34fd', lang, en_parts=lambda: (f'{amount:,}',))
         elif order_type in ['ready_package', 'category_purchase']:
             text += t('b_type_b_ready_package_b_vol_29c4b2a112', lang, en_parts=lambda: (f'{icon}', f"{category_name or t('i18n_unknown', lang)}", f'{package_info}', f'{volume_display}', f"{order.get('days', 0)}"))
         elif order_type == 'test':
@@ -1988,6 +2023,8 @@ async def _render_view_order(
             text += t('b_type_b_regular_purchase_b_f4372d47fb', lang, en_parts=lambda: (f'{volume_display}', f"{order.get('days', 0)}"))
         
         text += t('b_price_b_toman_105316ef7d', lang, en_parts=lambda: (f'{price:,}',))
+        if order.get('source_shortage_order_id'):
+            text += f"💳 <b>Linked Shortage Payment:</b> <code>#{order.get('source_shortage_order_id')}</code>\n"
         
         if payment_label:
             text += t('b_payment_label_b_7e2a3ffe0a', lang, en_parts=lambda: (f'{payment_label}',))
@@ -2086,9 +2123,14 @@ async def _render_view_order(
             )
         ])
     elif order_status in ['pending', 'pending_balance_charge']:
+        approve_vo_text = (
+            ("✅ تایید و فعال‌سازی سرویس" if lang == "fa" else "✅ Approve & Activate Service")
+            if is_shortage_order
+            else t('approve_8e35ad3e33', lang)
+        )
         buttons.append([
             InlineKeyboardButton(
-                text=t('approve_8e35ad3e33', lang),
+                text=approve_vo_text,
                 callback_data=f"approve_receipt_{order_id}"
             ),
             InlineKeyboardButton(

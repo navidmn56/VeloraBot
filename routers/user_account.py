@@ -364,6 +364,15 @@ def _build_order_details_text(order: dict, lang: str) -> str:
     else:
         config_status = ("ایجاد نشده", "Not created")
 
+    is_shortage_order = bool(order_type == "balance_charge" and order.get("is_shortage_topup"))
+    shortage_summary = None
+    if is_shortage_order:
+        try:
+            from balance_system import get_shortage_order_summary
+            shortage_summary = get_shortage_order_summary(order, lang=lang)
+        except Exception:
+            shortage_summary = None
+
     type_labels = {
         "test": ("سرویس خوشامد", "Welcome service"),
         "purchase": ("خرید سرویس", "Service purchase"),
@@ -372,7 +381,13 @@ def _build_order_details_text(order: dict, lang: str) -> str:
         "balance_charge": ("شارژ کیف پول", "Wallet top-up"),
     }
     type_label = type_labels.get(order_type, (order_type, order_type))[0 if lang == "fa" else 1]
-    if order.get("is_extend") or order.get("parent_order_id") is not None:
+    if is_shortage_order:
+        is_ext_s = bool(shortage_summary and shortage_summary.get("is_extend"))
+        if lang == "fa":
+            type_label = "پرداخت مابقی (تمدید سرویس)" if is_ext_s else "پرداخت مابقی (خرید سرویس)"
+        else:
+            type_label = "Shortage Payment (Renewal)" if is_ext_s else "Shortage Payment (Purchase)"
+    elif order.get("is_extend") or order.get("parent_order_id") is not None:
         type_label = t('service_renewal_078e23b770', lang)
     volume = order.get("volume")
     if volume is None:
@@ -407,6 +422,19 @@ def _build_order_details_text(order: dict, lang: str) -> str:
     if order_type != "balance_charge":
         lines.append(t('b_volume_b_6a2abdd400', lang, fa_parts=lambda: (f'{volume_text}',), en_parts=lambda: (f'{volume_text}',)))
         lines.append(t('b_duration_b_47bbc006d4', lang, fa_parts=lambda: (f'{days_text}',), en_parts=lambda: (f'{days_text}',)))
+    elif is_shortage_order and shortage_summary:
+        cat_esc = html.escape(str(shortage_summary.get("category_name") or ""))
+        vol_s = html.escape(str(shortage_summary.get("volume_label") or ""))
+        days_s = shortage_summary.get("days", 0)
+        plan_p = int(shortage_summary.get("expected_price") or 0)
+        if lang == "fa":
+            lines.append(f"📦 <b>سرویس مرتبط:</b> {cat_esc} ({vol_s} / {days_s} روز)")
+            if plan_p > 0:
+                lines.append(f"💎 <b>قیمت بسته:</b> {plan_p:,} تومان")
+        else:
+            lines.append(f"📦 <b>Linked Service:</b> {cat_esc} ({vol_s} / {days_s} days)")
+            if plan_p > 0:
+                lines.append(f"💎 <b>Plan Price:</b> {plan_p:,} Toman")
     lines.append(t('b_payment_method_b_c40179aa5d', lang, fa_parts=lambda: (f'{payment_method}',), en_parts=lambda: (f'{payment_method}',)))
     lines.append(t('b_receipt_b_ddff46b739', lang, fa_parts=lambda: (f"{('ارسال شده' if receipt else 'ثبت نشده')}",), en_parts=lambda: (f"{('Submitted' if receipt else 'Not submitted')}",)))
     lines.append(t('b_approved_b_d62b0021e2', lang, fa_parts=lambda: (f'{approved_at}',), en_parts=lambda: (f'{approved_at}',)))
@@ -417,7 +445,7 @@ def _build_order_details_text(order: dict, lang: str) -> str:
         lines.append(f"⚡ <b>سفارش فعال‌شده خودکار:</b> #{aoid}" if lang == "fa" else f"⚡ <b>Auto-Activated Order:</b> #{aoid}")
     if order.get("source_shortage_order_id"):
         soid = html.escape(str(order.get("source_shortage_order_id")))
-        lines.append(f"💳 <b>شارژ کسری مرتبط:</b> #{soid}" if lang == "fa" else f"💳 <b>Linked Shortage Top-Up:</b> #{soid}")
+        lines.append(f"💳 <b>پرداخت مابقی مرتبط:</b> #{soid}" if lang == "fa" else f"💳 <b>Linked Shortage Payment:</b> #{soid}")
     if rejection:
         lines.append(t('b_rejection_reason_b_e8ed3647cc', lang, fa_parts=lambda: (f'{rejection}',), en_parts=lambda: (f'{rejection}',)))
     if order_type != "balance_charge":
