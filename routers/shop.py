@@ -1667,8 +1667,19 @@ async def buy_specific_package(callback: CallbackQuery):
         except Exception:
             pass
 
-    from services.conversion_engine import compute_shortage_topup_plan
-    shortage_plan = compute_shortage_topup_plan(balance, final_price, configs_pool.get('price_settings', {}))
+    from services.conversion_engine import compute_shortage_topup_plan, expire_stale_open_invoices
+    from user_manager import get_locked_balance_details
+    expire_stale_open_invoices(user_id)
+    locked_balance, lock_oids = get_locked_balance_details(user_id)
+    available_balance = max(0, int(balance or 0) - locked_balance)
+    if locked_balance > 0:
+        oids_str = "، ".join(f"#{i}" for i in lock_oids) if lock_oids else ""
+        if lang == "fa":
+            text += f"\n🔒 <i>{locked_balance:,} تومان از موجودی شما برای سفارش باز ({oids_str}) قفل است (قابل استفاده: {available_balance:,} تومان).</i>\n"
+        else:
+            text += f"\n🔒 <i>{locked_balance:,} Toman is locked for open order ({oids_str}) — Available: {available_balance:,} Toman.</i>\n"
+
+    shortage_plan = compute_shortage_topup_plan(available_balance, final_price, configs_pool.get('price_settings', {}))
 
     if shortage_plan and shortage_plan['surplus'] > 0:
         chg_amt = shortage_plan['charge_amount']
@@ -1681,9 +1692,9 @@ async def buy_specific_package(callback: CallbackQuery):
     if shortage_plan:
         chg_amt = shortage_plan['charge_amount']
         shortage_btn_txt = (
-            f"⚡ پرداخت مابقی ({chg_amt:,} تومان) و تحویل خودکار"
+            f"⚡ پرداخت مابقی ({chg_amt:,} تومان) کارت به کارت"
             if lang == "fa"
-            else f"⚡ Pay Remaining ({chg_amt:,} T) & Auto-Activate"
+            else f"⚡ Pay Remaining ({chg_amt:,} T) by Card"
         )
         buttons.append([
             InlineKeyboardButton(
@@ -1885,14 +1896,30 @@ async def _process_pay_ready_package_balance(callback: CallbackQuery, user_id: i
     discount_percent = disc_info['discount_percent']
     discount_source = disc_info['discount_source']
     price = max(0, orig_price - (orig_price * discount_percent // 100)) if discount_percent > 0 else orig_price
-    balance = user.get('balance', 0)
+    from services.conversion_engine import expire_stale_open_invoices
+    from user_manager import get_locked_balance_details
+    expire_stale_open_invoices(user_id)
+    balance = int(user.get('balance', 0) or 0)
+    locked_balance, lock_oids = get_locked_balance_details(user_id)
+    available_balance = max(0, balance - locked_balance)
     inbound_id = category.get('inbound_id')
     
-    if balance < price:
-        await callback.answer(
-            t('insufficient_balance_balance_4c0cf35f27', lang, fa_parts=lambda: (f'{balance:,}', f'{price:,}'), en_parts=lambda: (f'{balance:,}', f'{price:,}')),
-            show_alert=True
-        )
+    if available_balance < price:
+        if locked_balance > 0:
+            oids_str = "، ".join(f"#{i}" for i in lock_oids) if lock_oids else ""
+            lock_alert = (
+                f"🔒 {locked_balance:,} تومان از موجودی شما برای سفارش باز ({oids_str}) قفل است و قابل استفاده نیست.\n"
+                f"موجودی قابل استفاده: {available_balance:,} تومان | مبلغ بسته: {price:,} تومان"
+                if lang == "fa"
+                else f"🔒 {locked_balance:,} Toman is locked for open order ({oids_str}) and cannot be spent.\n"
+                f"Available: {available_balance:,} Toman | Plan Price: {price:,} Toman"
+            )
+            await callback.answer(lock_alert, show_alert=True)
+        else:
+            await callback.answer(
+                t('insufficient_balance_balance_4c0cf35f27', lang, fa_parts=lambda: (f'{balance:,}', f'{price:,}'), en_parts=lambda: (f'{balance:,}', f'{price:,}')),
+                show_alert=True
+            )
         return
     
     new_balance = balance - price

@@ -189,14 +189,27 @@ async def my_account(callback: CallbackQuery):
 
     logger.debug(f"User {user_id} views their account - total purchases: {total_purchases}, active configs: {len(active_configs)}")
 
+    from services.conversion_engine import expire_stale_open_invoices
+    from user_manager import get_locked_balance_details
+    expire_stale_open_invoices(user_id)
+    total_bal = int(user.get('balance', 0) or 0)
+    locked_bal, lock_oids = get_locked_balance_details(user_id)
+    avail_bal = max(0, total_bal - locked_bal)
+
     if lang == "fa":
         RLM = "\u200F"  # Right-to-Left Mark
 
         text = (
-            t('b_my_account_b_b_id_b_b_name_1389d533c6', lang, fa_parts=lambda: (f'{RLM}', f"{premium_emoji('user1', '👤')}", f'{RLM}', f'{RLM}', f"{premium_emoji('id', '🆔')}", f'{user_id}', f'{RLM}', f"{premium_emoji('user', '👤')}", f'{user_name_escaped}', f'{RLM}', f"{premium_emoji('wallet', '💰')}", f"{user.get('balance', 0):,}", f'{RLM}', f"{premium_emoji('invite', '👥')}", f'{ref_count}', f'{RLM}', f"{premium_emoji('config', '📦')}", f'{total_purchases}', f'{RLM}', f"{premium_emoji('renew', '🔄')}", f'{total_extends}', f'{RLM}', f"{premium_emoji('config', '🟢')}", f'{len(active_configs)}', f'{RLM}', f"{premium_emoji('calendar', '📅')}", f'{join_date_escaped}', f'{RLM}', f"{(coupon_info.lstrip() if coupon_info else '')}"))
+            t('b_my_account_b_b_id_b_b_name_1389d533c6', lang, fa_parts=lambda: (f'{RLM}', f"{premium_emoji('user1', '👤')}", f'{RLM}', f'{RLM}', f"{premium_emoji('id', '🆔')}", f'{user_id}', f'{RLM}', f"{premium_emoji('user', '👤')}", f'{user_name_escaped}', f'{RLM}', f"{premium_emoji('wallet', '💰')}", f"{total_bal:,}", f'{RLM}', f"{premium_emoji('invite', '👥')}", f'{ref_count}', f'{RLM}', f"{premium_emoji('config', '📦')}", f'{total_purchases}', f'{RLM}', f"{premium_emoji('renew', '🔄')}", f'{total_extends}', f'{RLM}', f"{premium_emoji('config', '🟢')}", f'{len(active_configs)}', f'{RLM}', f"{premium_emoji('calendar', '📅')}", f'{join_date_escaped}', f'{RLM}', f"{(coupon_info.lstrip() if coupon_info else '')}"))
         )
+        if locked_bal > 0:
+            oids_str = "، ".join(f"#{i}" for i in lock_oids) if lock_oids else ""
+            text += f"\n{RLM}🔒 <b>موجودی قفل‌شده ({oids_str}):</b> {locked_bal:,} تومان <i>(قابل استفاده: {avail_bal:,} تومان)</i>"
     else:
-        text = t('b_my_account_b_b_id_b_b_name_1389d533c6', lang, en_parts=lambda: (f"{premium_emoji('user1', '👤')}", f"{premium_emoji('id', '🆔')}", f'{user_id}', f"{premium_emoji('user', '👤')}", f'{user_name_escaped}', f"{premium_emoji('wallet', '💰')}", f"{user.get('balance', 0):,}", f"{premium_emoji('invite', '👥')}", f'{ref_count}', f"{premium_emoji('config', '📦')}", f'{total_purchases}', f"{premium_emoji('renew', '🔄')}", f'{total_extends}', f"{premium_emoji('config', '🟢')}", f'{len(active_configs)}', f"{premium_emoji('calendar', '📅')}", f'{join_date_escaped}', f'{coupon_info}'))
+        text = t('b_my_account_b_b_id_b_b_name_1389d533c6', lang, en_parts=lambda: (f"{premium_emoji('user1', '👤')}", f"{premium_emoji('id', '🆔')}", f'{user_id}', f"{premium_emoji('user', '👤')}", f'{user_name_escaped}', f"{premium_emoji('wallet', '💰')}", f"{total_bal:,}", f"{premium_emoji('invite', '👥')}", f'{ref_count}', f"{premium_emoji('config', '📦')}", f'{total_purchases}', f"{premium_emoji('renew', '🔄')}", f'{total_extends}', f"{premium_emoji('config', '🟢')}", f'{len(active_configs)}', f"{premium_emoji('calendar', '📅')}", f'{join_date_escaped}', f'{coupon_info}'))
+        if locked_bal > 0:
+            oids_str = ", ".join(f"#{i}" for i in lock_oids) if lock_oids else ""
+            text += f"\n🔒 <b>Locked Balance ({oids_str}):</b> {locked_bal:,} Toman <i>(Available: {avail_bal:,} Toman)</i>"
 
     buttons = []
     if coupon_is_valid:

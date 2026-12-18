@@ -855,63 +855,46 @@ def build_receipt_text(order: dict, lang: str = "fa", mode: str = "reminder") ->
             days_val = shortage_info["days"]
             exp_price = shortage_info["expected_price"]
             wal_share = shortage_info["wallet_share"]
-            chg_amt = shortage_info["charge_amount"]
-            short_amt = shortage_info["shortage_amount"]
-            surplus = shortage_info["surplus_amount"]
-            min_chg = shortage_info["min_charge"]
-            disc_off = shortage_info["discount_offset"]
+            exp_price_display = t('toman_287614cf02', lang, fa_parts=lambda: (f'{exp_price:,}',), en_parts=lambda: (f'{exp_price:,}',))
+            wal_share_display = t('toman_287614cf02', lang, fa_parts=lambda: (f'{wal_share:,}',), en_parts=lambda: (f'{wal_share:,}',))
             if lang == "fa":
-                title_c = "پرداخت مابقی برای تمدید سرویس" if shortage_info["is_extend"] else "پرداخت مابقی برای خرید سرویس"
-                ext_line = f"\n{RLM}🔄 تمدید سرویس: <code>#{shortage_info['extend_order_id']}</code>" if (shortage_info["is_extend"] and shortage_info["extend_order_id"]) else ""
-                extra_lines = []
-                if surplus > 0:
-                    if short_amt < 1000 and min_chg <= 1000:
-                        reason_fa = "حداقل فنی ۱,۰۰۰ تومان سیستم تایید خودکار"
-                    elif min_chg > 0:
-                        reason_fa = f"حداقل واریز مجاز ({min_chg:,} تومان)"
-                    else:
-                        reason_fa = "حداقل واریز مجاز"
-                    extra_lines.append(f"{RLM}💡 <i>به دلیل {reason_fa}، مبلغ <b>{surplus:,} تومان</b> مازاد در کیف پول شما باقی می‌ماند.</i>")
-                if disc_off > 0:
-                    extra_lines.append(f"{RLM}🔹 <i>مبلغ واریز شامل {disc_off:,} تومان کسر یکتایی تایید خودکار است (کل {chg_amt:,} تومان منظور می‌شود).</i>")
-                extra_lines.append(f"{RLM}⚡ <i>پس از تایید واریز، سرویس به‌صورت خودکار فعال می‌شود (تا پیش از تایید از موجودی کیف پول خود استفاده نکنید).</i>")
-                extra_block = "\n" + "\n".join(extra_lines)
+                if shortage_info["is_extend"]:
+                    hdr_line = f"{RLM}{reload_emoji} <b>پرداخت تمدید سرویس</b>"
+                    vol_line = f"{RLM}📊 حجم اضافه: {vol_lbl}"
+                    days_line = f"{RLM}⏱ مدت اضافه: {days_val} روز"
+                else:
+                    hdr_line = f"{RLM}{config_emoji} <b>اطلاعات پرداخت سفارش</b>"
+                    vol_line = f"{RLM}📊 حجم: {vol_lbl}"
+                    days_line = f"{RLM}⏱ مدت: {days_val} روز"
                 return (
-                    f"{RLM}⚡ <b>{title_c}</b>\n\n"
-                    f"{RLM}{id_emoji} سفارش: <code>#{order_id}</code>{ext_line}\n"
+                    f"{hdr_line}\n\n"
+                    f"{RLM}{id_emoji} سفارش: <code>#{order_id}</code>\n"
                     f"{RLM}{config_emoji} سرویس: {cat_esc}\n"
-                    f"{RLM}📊 حجم: {vol_lbl} | ⏱ مدت: {days_val} روز\n"
-                    f"{RLM}💎 قیمت بسته: {exp_price:,} تومان\n"
-                    f"{RLM}{wallet_emoji} سهم کیف پول: {wal_share:,} تومان\n"
-                    f"{RLM}{money_emoji} مبلغ قابل واریز (کارت به کارت): <b>{amount_display}</b>"
-                    f"{extra_block}\n\n"
+                    f"{vol_line}\n"
+                    f"{days_line}\n"
+                    f"{RLM}{money_emoji} مبلغ: <b>{exp_price_display}</b>\n"
+                    f"{RLM}{money_emoji} سهم کیف پول: {wal_share_display}\n"
+                    f"{RLM}{money_emoji} مبلغ قابل واریز نهایی: <b>{amount_display}</b>\n\n"
                     f"{card_block}\n\n"
                     f"{tips_block}"
                 )
-            title_c = "Pay Remaining for Service Renewal" if shortage_info["is_extend"] else "Pay Remaining for Service Purchase"
-            ext_line = f"\n🔄 Renewing Service: <code>#{shortage_info['extend_order_id']}</code>" if (shortage_info["is_extend"] and shortage_info["extend_order_id"]) else ""
-            extra_lines = []
-            if surplus > 0:
-                if short_amt < 1000 and min_chg <= 1000:
-                    reason_en = "technical 1,000 Toman auto-verify minimum"
-                elif min_chg > 0:
-                    reason_en = f"minimum transfer rule ({min_chg:,} Toman)"
-                else:
-                    reason_en = "minimum transfer rule"
-                extra_lines.append(f"💡 <i>Due to the {reason_en}, <b>{surplus:,} Toman</b> extra stays in your wallet.</i>")
-            if disc_off > 0:
-                extra_lines.append(f"🔹 <i>Transfer includes a {disc_off:,} Toman unique ID offset (full {chg_amt:,} Toman is credited).</i>")
-            extra_lines.append("⚡ <i>Your service activates automatically upon approval (please don't spend your wallet balance beforehand).</i>")
-            extra_block = "\n" + "\n".join(extra_lines)
+            if shortage_info["is_extend"]:
+                hdr_line = f"{reload_emoji} <b>Extension Payment</b>"
+                vol_line = f"📊 Volume to add: {vol_lbl}"
+                days_line = f"⏱ Duration to add: {days_val} days"
+            else:
+                hdr_line = f"{config_emoji} <b>Payment Details</b>"
+                vol_line = f"📊 Volume: {vol_lbl}"
+                days_line = f"⏱ Duration: {days_val} days"
             return (
-                f"⚡ <b>{title_c}</b>\n\n"
-                f"{id_emoji} Order: <code>#{order_id}</code>{ext_line}\n"
+                f"{hdr_line}\n\n"
+                f"{id_emoji} Order: <code>#{order_id}</code>\n"
                 f"{config_emoji} Service: {cat_esc}\n"
-                f"📊 Volume: {vol_lbl} | ⏱ Duration: {days_val} days\n"
-                f"💎 Plan Price: {exp_price:,} Toman\n"
-                f"{wallet_emoji} Wallet Share: {wal_share:,} Toman\n"
-                f"{money_emoji} Amount to Transfer (Card): <b>{amount_display}</b>"
-                f"{extra_block}\n\n"
+                f"{vol_line}\n"
+                f"{days_line}\n"
+                f"{money_emoji} Amount: <b>{exp_price_display}</b>\n"
+                f"{money_emoji} Wallet Share: {wal_share_display}\n"
+                f"{money_emoji} Final Transfer Amount: <b>{amount_display}</b>\n\n"
                 f"{card_block}\n\n"
                 f"{tips_block}"
             )
@@ -7726,6 +7709,15 @@ async def admin_user_detail(callback: CallbackQuery):
     join_date_escaped = html.escape(target.get('join_date', 'نامشخص'))
     
     text = t('b_b_code_code_t_d80f500220', lang, fa_parts=lambda: (f'{user_name_escaped}', f'{username_line}', f'{target_id}', f"{target.get('balance', 0):,}", f'{ref_count}', f'{len(user_orders)}', f'{len(approved)}', f'{join_date_escaped}'), en_parts=lambda: (f'{user_name_escaped}', f'{username_line}', f'{target_id}', f"{target.get('balance', 0):,}", f'{ref_count}', f'{len(user_orders)}', f'{len(approved)}', f'{join_date_escaped}'))
+    from user_manager import get_locked_balance_details
+    _locked_u, _lock_oids_u = get_locked_balance_details(target_id)
+    if _locked_u > 0:
+        _oids_u_str = "، ".join(f"#{i}" for i in _lock_oids_u) if _lock_oids_u else ""
+        _avail_u = max(0, int(target.get('balance', 0) or 0) - _locked_u)
+        if lang == "fa":
+            text += f"\n🔒 <b>موجودی قفل‌شده ({_oids_u_str}):</b> {_locked_u:,} تومان (قابل استفاده: {_avail_u:,} تومان)"
+        else:
+            text += f"\n🔒 <b>Locked Balance ({_oids_u_str}):</b> {_locked_u:,} Toman (Available: {_avail_u:,} Toman)"
     buttons = []
     
     if username_clean:

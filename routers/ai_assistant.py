@@ -299,6 +299,16 @@ def build_ai_user_database_context(user_id: int, message_text: str = "") -> str:
         )
     )
     user_snapshot = {field: user[field] for field in user_fields if field in user}
+    if balance_query:
+        try:
+            from user_manager import get_locked_balance
+            locked_bal = get_locked_balance(user_id)
+            if locked_bal > 0:
+                total_b = int(user.get('balance') or 0)
+                user_snapshot['locked_balance'] = locked_bal
+                user_snapshot['available_balance'] = max(0, total_b - locked_bal)
+        except Exception:
+            pass
     order_fields = (
         'order_id', 'status', 'type', 'volume', 'days', 'price', 'amount',
         'payment_method', 'date', 'approved_date', 'category_name',

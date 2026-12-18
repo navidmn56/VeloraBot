@@ -1448,15 +1448,26 @@ async def buy_service(callback: CallbackQuery):
         except Exception:
             pass
 
-    from services.conversion_engine import compute_shortage_topup_plan
-    shortage_plan = compute_shortage_topup_plan(balance, final_price, configs_pool.get('price_settings', {}))
+    from services.conversion_engine import compute_shortage_topup_plan, expire_stale_open_invoices
+    from user_manager import get_locked_balance_details
+    expire_stale_open_invoices(user_id)
+    locked_balance, lock_oids = get_locked_balance_details(user_id)
+    available_balance = max(0, int(balance or 0) - locked_balance)
+    if locked_balance > 0:
+        oids_str = "، ".join(f"#{i}" for i in lock_oids) if lock_oids else ""
+        if lang == "fa":
+            text += f"\n🔒 <i>{locked_balance:,} تومان از موجودی شما برای سفارش باز ({oids_str}) قفل است (قابل استفاده: {available_balance:,} تومان).</i>"
+        else:
+            text += f"\n🔒 <i>{locked_balance:,} Toman is locked for open order ({oids_str}) — Available: {available_balance:,} Toman.</i>"
+
+    shortage_plan = compute_shortage_topup_plan(available_balance, final_price, configs_pool.get('price_settings', {}))
     keyboard = get_purchase_keyboard(vol, days, lang)
     if shortage_plan:
         chg_amt = shortage_plan['charge_amount']
         shortage_btn_txt = (
-            f"⚡ پرداخت مابقی ({chg_amt:,} تومان) و تحویل خودکار"
+            f"⚡ پرداخت مابقی ({chg_amt:,} تومان) کارت به کارت"
             if lang == "fa"
-            else f"⚡ Pay Remaining ({chg_amt:,} T) & Auto-Activate"
+            else f"⚡ Pay Remaining ({chg_amt:,} T) by Card"
         )
         if shortage_plan['surplus'] > 0:
             if lang == "fa":

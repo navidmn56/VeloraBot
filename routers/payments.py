@@ -342,14 +342,20 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         volume_display = (t('unlimited_b72dd6e126', lang)) if vol == 0 else f"{vol} GB"
         logger.info(f"🛒 [pay_balance] Custom purchase: {volume_display}/{days}days - price: {final_price:,}tomans")
     
+    from services.conversion_engine import compute_shortage_topup_plan, expire_stale_open_invoices
+    from user_manager import get_locked_balance_details
+    expire_stale_open_invoices(user_id)
+
     user = get_user(user_id)
-    balance = user.get('balance', 0)
+    balance = int(user.get('balance', 0) or 0)
+    locked_balance, lock_oids = get_locked_balance_details(user_id)
+    available_balance = max(0, balance - locked_balance)
     
-    logger.info(f"💰 [pay_balance] user balance: {balance:,}tomans")
+    logger.info(f"💰 [pay_balance] user balance: {balance:,} (locked: {locked_balance:,}, available: {available_balance:,}) tomans")
     logger.info(f"💰 [pay_balance] final price: {final_price:,}tomans")
     
-    # ✅ بررسی موجودی کافی (برای خریدهای غیر رایگان)
-    if final_price > 0 and balance < final_price:
+    # ✅ بررسی موجودی قابل استفاده کافی (موجودی قفل‌شده بابت سفارش باز قابل خرج نیست)
+    if final_price > 0 and available_balance < final_price:
         current_user_state['payment_ready'] = True
         # ==================== 0) حذف پیام بسته ====================
         try:
@@ -359,7 +365,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             logger.debug(f"Failed to delete message: {e}")
         
         # ==================== محاسبه کمبود ====================
-        shortage = final_price - balance
+        shortage = final_price - available_balance
         
         # ==================== 1) آلرت ====================
         alert_text = t('insufficient_balance_ac359d68f7', lang)
@@ -374,21 +380,32 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             logger.warning(f"⚠️ Error sending sticker: {e}")
         
         # ==================== 3) متن + دکمه‌ها ====================
-        from services.conversion_engine import compute_shortage_topup_plan
-        shortage_plan = compute_shortage_topup_plan(balance, final_price, configs_pool.get('price_settings', {}))
+        shortage_plan = compute_shortage_topup_plan(available_balance, final_price, configs_pool.get('price_settings', {}))
 
         text = (
             t('b_insufficient_balance_b_pri_bfeaf3048a', lang, fa_parts=lambda: (f'{final_price:,}', f'{balance:,}', f'{shortage:,}'), en_parts=lambda: (f'{final_price:,}', f'{balance:,}', f'{shortage:,}'))
         )
+        if locked_balance > 0:
+            oids_str = "، ".join(f"#{i}" for i in lock_oids) if lock_oids else ""
+            if lang == "fa":
+                text += (
+                    f"\n\n🔒 <b>موجودی قفل‌شده (غیرقابل استفاده):</b> {locked_balance:,} تومان (سفارش باز {oids_str})"
+                    f"\n💳 <b>موجودی قابل استفاده فعلی:</b> {available_balance:,} تومان"
+                )
+            else:
+                text += (
+                    f"\n\n🔒 <b>Locked Balance (Read-only):</b> {locked_balance:,} Toman (open order {oids_str})"
+                    f"\n💳 <b>Available to Spend:</b> {available_balance:,} Toman"
+                )
         if shortage_plan:
             chg_amt = shortage_plan['charge_amount']
             surplus_amt = shortage_plan['surplus']
             if lang == "fa":
-                text += f"\n\n💡 <i>نیازی به شارژ کل مبلغ نیست! می‌توانید فقط <b>{chg_amt:,} تومان</b> کسری را کارت به کارت کنید تا بسته بلافاصله فعال شود.</i>"
+                text += f"\n\n💡 <i>نیازی به شارژ کل مبلغ نیست! می‌توانید فقط <b>{chg_amt:,} تومان</b> مابقی را کارت به کارت کنید.</i>"
                 if surplus_amt > 0:
                     text += f"\nℹ️ <i>(به‌دلیل حداقل واریز مجاز، +{surplus_amt:,} تومان مازاد در کیف پول شما ذخیره می‌شود.)</i>"
             else:
-                text += f"\n\n💡 <i>No need to pay the full amount—pay only <b>{chg_amt:,} Toman</b> below to activate automatically.</i>"
+                text += f"\n\n💡 <i>No need to pay the full amount—pay only <b>{chg_amt:,} Toman</b> by card below.</i>"
                 if surplus_amt > 0:
                     text += f"\nℹ️ <i>(+{surplus_amt:,} Toman extra from minimum top-up rule stays in your wallet.)</i>"
 
@@ -399,9 +416,9 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         if shortage_plan:
             chg_amt = shortage_plan['charge_amount']
             shortage_label = (
-                f"⚡ پرداخت فقط کسری ({chg_amt:,} تومان) و تحویل خودکار"
+                f"⚡ پرداخت مابقی ({chg_amt:,} تومان) کارت به کارت"
                 if lang == "fa"
-                else f"⚡ Pay Shortage ({chg_amt:,} T) & Auto-Activate"
+                else f"⚡ Pay Remaining ({chg_amt:,} T) by Card"
             )
             kb_rows.append([InlineKeyboardButton(
                 text=shortage_label,

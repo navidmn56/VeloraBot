@@ -7,7 +7,7 @@ import os
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from database import configs_pool, save_all, users, TEHRAN_TZ, now_tehran_iso
+from database import configs_pool, orders, save_all, users, TEHRAN_TZ, now_tehran_iso
 from db_storage import DATA_DIR, DB_FILES, save_json
 
 logger = logging.getLogger(__name__)
@@ -1028,6 +1028,79 @@ def record_purchase(user_id: int, amount: int):
         users[uid]['updated_at'] = now_tehran_iso()
         schedule_file_save('users', delay=0.5)
         logger.info(f"🛒 user purchase {user_id}: {amount}tomans")
+
+
+ACTIVE_BALANCE_LOCK_STATUSES = ("awaiting_payment", "pending_balance_charge", "pending")
+
+
+def get_locked_balance_details(
+    user_id: int,
+    exclude_order_id: Optional[int] = None,
+) -> Tuple[int, List[int]]:
+    """
+    محاسبه موجودی قفل‌شده (Read-Only) بابت سفارش‌های باز پرداخت مابقی.
+    منبع حقیقت خود سفارش‌های باز است تا با لغو، انقضا، رد یا تایید، قفل به‌صورت خودکار آزاد شود.
+    """
+    user = users.get(str(user_id))
+    total_balance = max(0, int((user or {}).get("balance") or 0))
+    if total_balance <= 0:
+        return 0, []
+
+    raw_locked = 0
+    lock_order_ids: List[int] = []
+    for oid_str, order in list(orders.items()):
+        if not isinstance(order, dict):
+            continue
+        if order.get("user_id") != user_id:
+            continue
+        if not order.get("is_shortage_topup"):
+            continue
+        if order.get("status") not in ACTIVE_BALANCE_LOCK_STATUSES:
+            continue
+        try:
+            oid_int = int(order.get("order_id") or oid_str)
+        except (TypeError, ValueError):
+            oid_int = 0
+        if exclude_order_id is not None and oid_int == exclude_order_id:
+            continue
+
+        amt = int(order.get("locked_wallet_amount") or 0)
+        if amt <= 0:
+            intent = order.get("auto_purchase_intent")
+            if isinstance(intent, dict):
+                exp_p = int(intent.get("expected_price") or 0)
+                sh_amt = int(intent.get("shortage_amount") or 0)
+                if exp_p > 0 and sh_amt > 0:
+                    amt = max(0, exp_p - sh_amt)
+                else:
+                    amt = int(intent.get("wallet_balance_snapshot") or 0)
+        if amt > 0:
+            raw_locked += amt
+            if oid_int:
+                lock_order_ids.append(oid_int)
+
+    locked = min(total_balance, raw_locked)
+    return locked, sorted(lock_order_ids)
+
+
+def get_locked_balance(
+    user_id: int,
+    exclude_order_id: Optional[int] = None,
+) -> int:
+    """مقدار موجودی قفل‌شده (غیرقابل خرج) کاربر برای سفارش‌های باز پرداخت مابقی."""
+    locked, _ = get_locked_balance_details(user_id, exclude_order_id=exclude_order_id)
+    return locked
+
+
+def get_available_balance(
+    user_id: int,
+    exclude_order_id: Optional[int] = None,
+) -> int:
+    """موجودی قابل استفاده (قابل خرج) کاربر = کل موجودی منهای موجودی قفل‌شده."""
+    user = users.get(str(user_id))
+    total_balance = max(0, int((user or {}).get("balance") or 0))
+    locked, _ = get_locked_balance_details(user_id, exclude_order_id=exclude_order_id)
+    return max(0, total_balance - locked)
 
 
 def add_balance(user_id: int, amount: int) -> int:

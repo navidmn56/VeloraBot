@@ -1,18 +1,18 @@
-
-
 <div align="center">
 
 <h1>VeloraBot</h1>
 
-<strong>Telegram VPN Configuration Management Bot</strong>
+<strong>Automated Telegram VPN Sales, Billing &amp; Management Bot</strong>
 
 <p>
-Python-based Telegram bot for automated VPN configuration sales, user management, payments, referrals, service renewal, and configuration delivery.
+Python-based Telegram bot (aiogram 3) for automated VPN configuration sales, 3X-UI &amp; WireGuard panel provisioning, automatic SMS bank verification, smart shortage payments with wallet locking, AI-powered support, growth automation, and bilingual PDF billing statements.
 </p>
 
 <br>
 
+[![Version](https://img.shields.io/badge/Version-v1.9.10-0EA5E9?style=for-the-badge)](https://github.com/navidmn56/VeloraBot/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![aiogram](https://img.shields.io/badge/aiogram-3.x-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white)](https://docs.aiogram.dev/)
 [![3X-UI](https://img.shields.io/badge/3X--UI-MHSanaei-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/MHSanaei/3x-ui)
 [![Status](https://img.shields.io/badge/Status-Active-success?style=for-the-badge)](https://github.com/navidmn56/VeloraBot)
 
@@ -22,7 +22,7 @@ Python-based Telegram bot for automated VPN configuration sales, user management
 
 <div align="center">
 
-<img src="docs/screenshot/Screenshot.standard.png" alt="VeloraBot" width="360" height="519">
+<img src="docs/screenshot/Screenshot.standard.png" alt="VeloraBot Main Interface" width="360" height="519">
 
 </div>
 
@@ -30,56 +30,46 @@ Python-based Telegram bot for automated VPN configuration sales, user management
 
 ## Overview
 
-VeloraBot is a Python-based Telegram bot designed to automate VPN configuration sales and management through the **MHSanaei 3X-UI** panel.
+**VeloraBot** is a modular, production-ready Telegram bot built with Python and **aiogram 3** to automate the entire lifecycle of VPN configuration sales and customer operations.
 
-It provides an automated environment for selling and managing VPN configurations directly through Telegram, including user management, payments, referrals, configuration delivery, service renewal, logging, and optional AI-powered support.
-
-The bot is designed to work specifically with **MHSanaei 3X-UI** and its API.
-
-Smart support lets users choose AI chat or open a support ticket. A ticket can optionally reference one of the user's configurations; administrators can review the user's profile and available configuration details while replying. Users and administrators can exchange text and supported media in tickets, and users can pause ticket input without closing the ticket. AI receives a read-only, user-scoped snapshot of profile and recent transaction data only for relevant personal questions. It can show concise, context-aware, color-styled buttons for account, configuration, coupon, balance, referral, language, purchase, active database packages, test, support, and eligible renewal actions. When a user requests a volume shared by multiple packages, each matching button includes a shortened package/category name; the list is capped at eight. Vague purchase requests show at most three options, while an explicit full-list request is capped at eight. Smart purchase asks simple purpose and volume questions locally, then asks about stability only when current eligible package names or descriptions offer both regular and higher-stability options. Gemini reviews active package names and descriptions and may ask one additional package-specific clarification when a newly added package has an unresolved compatibility or use-case requirement; otherwise it recommends immediately. Each user can start one assessment every 24 hours. Finite-volume requests are kept separate from unlimited offers, and recommendations favor the least expensive adequate package unless the user signals that reliability or quality is important. The latest recommendation and a short history are persisted to the user record so the user can reopen its invoice action or start a new assessment. The displayed recommendation and invoice use the same validated package. Confirming the recommendation creates a card invoice and asks for the receipt without charging the user. Other explicit balance-payment actions use the existing balance checkout and deliver the configuration on success. Package data is refreshed from the database, and the system instruction is concise and cached when unchanged. AI answers are sent and saved only when Gemini reports a normal completion; a response cut off by the output-token limit is retried once with a larger limit.
+It integrates natively with **MHSanaei 3X-UI** (VLESS/VMess/Trojan/Shadowsocks inbounds, subscription links, IP/HWID controls, live traffic sync) and optional **Azumi WireGuard** panels (automated peer provisioning, `.conf` files, QR codes, and visual WireGuard summary cards), paired with a complete billing, conversion, and AI support stack in both **Persian (RTL)** and **English (LTR)**.
 
 ---
 
-## Features
+## Key Features
 
-| Feature                    | Description                                              |
-| -------------------------- | -------------------------------------------------------- |
-| **Telegram Bot**           | User and administrator management through Telegram       |
-| **VPN Sales**              | Sell and automatically deliver VPN configurations        |
-| **3X-UI Integration**      | Manage clients and configurations through MHSanaei 3X-UI |
-| **Service Renewal**        | Allow users to renew existing VPN services               |
-| **Payments**               | Balance management, orders and receipt handling          |
-| **Referrals**              | Referral links and reward system                         |
-| **Smart Support**          | Choose between Google Gemini AI and a human-support ticket; AI context is read-only and user-scoped |
-| **Support Tickets**        | Two-way text/media messaging, optional config selection, and pausing user input without closing the ticket |
-| **Logging**                | Application and Telegram logging                         |
-| **Configuration Delivery** | Automated configuration and subscription delivery, including WireGuard QR codes and `.conf` files |
-| **User Management**        | Manage users and their services                          |
-| **Local Data Storage**     | JSON-based runtime data storage                          |
+| Module | Capabilities |
+| ------ | ------------ |
+| **3X-UI & WireGuard Provisioning** | Automated client/peer creation, multi-inbound category routing, service renewal (extend volume & days), live usage/online status sync, IP & HWID caps, QR codes, subscription links, and WireGuard `.conf` + visual cards |
+| **Ready Packages & Custom Plans** | Categorized ready-made packages with badges, icons, per-category discounts, custom volume/duration builder, and free test/trial accounts with per-user limits |
+| **Smart Payments & Shortage Pay** | Card-to-card checkout, wallet balance payments, and **Pay Remaining by Card** (shortage payment) that automatically **locks the user's wallet share as read-only** while the invoice is open, prevents double-spending, auto-releases on cancel/expiry/rejection, and auto-activates the service on approval |
+| **Automatic SMS Bank Verification** | Automated bank transfer matching (BlueBank / Saman) via unique-amount reservation, one-tap user verification button, test mode, ambiguous-match protection, and admin retry / manual delivery fallback |
+| **Invoice Lifecycle & Anti-Spam** | Maximum 2 open invoices per user (oldest automatically closed with yellow warning notice), silent expiration of overdue unpaid invoices, quiet hours, and per-user notification deduplication |
+| **Growth & Sales Hub (CRO Engine)** | Unified admin hub controlling first-purchase offers, abandoned-cart reminders & rescue offers, trial check-in & expiry follow-up, win-back campaigns, loyalty cashback, wallet top-up bonuses, two-sided referrals, optional channel reward, and live conversion funnel analytics |
+| **Smart Support & Gemini AI** | Choice between **Google Gemini AI Assistant** (read-only user-scoped account/balance/order context, context-aware action buttons, Smart Purchase Advisor with 24h cooldown and live catalog validation) and two-way **Human Support Tickets** with text/media exchange and input pause |
+| **Transactions & Official PDF Statements** | Paginated in-bot transaction history and multi-page vector **PDF account statements** (Persian RTL with Jalali dates & English LTR) featuring summary cards, QR bot verification, and exact ledger reconciliation |
+| **Security, Operations & Auto-Updater** | Concurrency payment/order guards (`payment_guard`, `order_guard`), rate limiting, server guard monitoring, forced channel join, optional manual user approval, daily usage SQLite tracking, automated backups, Telegram log channel, broadcast messaging, and in-bot **GitHub Auto-Updater** |
 
 ---
 
-## 3X-UI
+## Supported Panels
 
-VeloraBot is developed specifically for:
+VeloraBot is built and tested specifically for:
 
-**MHSanaei 3X-UI**
+* **MHSanaei 3X-UI** — https://github.com/MHSanaei/3x-ui (primary Xray/V2Ray panel)
+* **Azumi WireGuard Panel** — optional dedicated WireGuard peer integration (`services/wg_panel_api.py`)
 
-https://github.com/MHSanaei/3x-ui
-
-Other VPN management panels are not supported.
-
-Compatibility with future 3X-UI releases is not guaranteed until tested.
+Other third-party VPN panels are not officially supported, and compatibility with future upstream panel releases is verified per update.
 
 ---
 
 ## Screenshots
 
-### Ai Support
+### AI Support
 
 <div align="center">
 
-<img src="docs/screenshot/AiSupport.standard.png" alt="VeloraBot User Interface" width="360" height="519">
+<img src="docs/screenshot/AiSupport.standard.png" alt="VeloraBot AI Support" width="360" height="519">
 
 </div>
 
@@ -95,14 +85,13 @@ Compatibility with future 3X-UI releases is not guaranteed until tested.
 
 ## Requirements
 
-Before installing VeloraBot, make sure your server has the following:
+Before installing VeloraBot, make sure your server has:
 
-* Linux server
+* Linux server (Ubuntu / Debian recommended)
 * Python 3.10+
 * Git
-* Telegram Bot Token
-* MHSanaei 3X-UI
-* 3X-UI API access
+* Telegram Bot Token (from `@BotFather`)
+* MHSanaei 3X-UI panel & API credentials (and optional WireGuard panel / Gemini API key)
 
 ---
 
@@ -116,11 +105,11 @@ On an interactive Linux server, run the installer with root privileges:
 curl -fsSL https://raw.githubusercontent.com/navidmn56/VeloraBot/main/install.sh | sudo bash
 ```
 
-This downloads and runs the latest installer from the `main` branch. Review `install.sh` before running it if you want to inspect the commands that will execute with root privileges.
+This downloads and runs the latest installer from the `main` branch. Always review `install.sh` before executing with root privileges.
 
 ### Manual Installation
 
-### 1. Clone the Repository
+#### 1. Clone the Repository
 
 ```bash
 cd /opt
@@ -128,44 +117,30 @@ git clone https://github.com/navidmn56/VeloraBot.git
 cd VeloraBot
 ```
 
-### 2. Create a Virtual Environment
-
-Install the required Python packages:
+#### 2. Create a Virtual Environment
 
 ```bash
 sudo apt update
 sudo apt install -y python3-venv python3-pip
-```
-
-Create the virtual environment:
-
-```bash
 python3 -m venv .venv
-```
-
-Activate it:
-
-```bash
 source .venv/bin/activate
 ```
 
-### 3. Install Dependencies
+#### 3. Install Dependencies
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 4. Configure the Bot
-
-Open the configuration file:
+#### 4. Configure the Bot
 
 ```bash
 nano config.py
 ```
 
-Configure your Telegram bot, 3X-UI panel and other required settings.
+Set your Telegram bot token, admin ID, bank card details, MHSanaei 3X-UI panel settings, and any optional integrations (Gemini AI, WireGuard, SMS webhook).
 
-### 5. Run the Bot
+#### 5. Run the Bot
 
 ```bash
 python main.py
@@ -175,15 +150,9 @@ python main.py
 
 ## systemd Service
 
-For production environments, it is recommended to run VeloraBot as a systemd service.
+For production deployments, run VeloraBot as a managed `systemd` service.
 
-Create the service file:
-
-```bash
-sudo nano /etc/systemd/system/velorabot.service
-```
-
-Add:
+Create `/etc/systemd/system/velorabot.service`:
 
 ```ini
 [Unit]
@@ -193,22 +162,18 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-
 User=root
 WorkingDirectory=/opt/VeloraBot
-
 ExecStart=/opt/VeloraBot/.venv/bin/python /opt/VeloraBot/main.py
-
 Restart=always
 RestartSec=5
-
 Environment=PYTHONUNBUFFERED=1
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-### Enable the Service
+Enable and start the service:
 
 ```bash
 sudo systemctl daemon-reload
@@ -216,39 +181,20 @@ sudo systemctl enable velorabot
 sudo systemctl start velorabot
 ```
 
----
-
-## Service Commands
-
-Check the current status:
+### Service Commands
 
 ```bash
-sudo systemctl status velorabot
-```
-
-Restart the bot:
-
-```bash
-sudo systemctl restart velorabot
-```
-
-Stop the bot:
-
-```bash
-sudo systemctl stop velorabot
-```
-
-View live logs:
-
-```bash
-sudo journalctl -u velorabot -f
+sudo systemctl status velorabot        # Check service status
+sudo systemctl restart velorabot       # Restart the bot
+sudo systemctl stop velorabot          # Stop the bot
+sudo journalctl -u velorabot -f        # Follow live logs
 ```
 
 ---
 
-## Update
+## Updating
 
-To update an existing installation:
+You can update VeloraBot directly from the **Admin Panel → GitHub Updater**, or manually via Git:
 
 ```bash
 cd /opt/VeloraBot
@@ -266,31 +212,36 @@ sudo systemctl restart velorabot
 
 ## Versioning
 
-VeloraBot uses semantic versioning.
-
-Current release:
-
-**v1.1.0**
-
-The `v1.1.0` release introduces the **Service Renewal** functionality.
-
-Version format:
+VeloraBot follows **Semantic Versioning (SemVer)**:
 
 ```text
 vMAJOR.MINOR.PATCH
 ```
 
-For example:
+Current release: **`v1.9.10`**
+
+### How Version Numbers Work
+
+| Segment | Example (`v1.9.10`) | Meaning |
+| ------- | ------------------- | ------- |
+| **MAJOR** | **`1`** | Major architectural milestones, breaking changes, or incompatible platform/storage overhauls |
+| **MINOR** | **`9`** | New features and backward-compatible capabilities added to the bot |
+| **PATCH** | **`10`** | Bug fixes, UI/UX & copy refinements, and stability or performance improvements |
+
+### Release Progression Examples
 
 ```text
-v1.0.0
-v1.1.0
-v1.1.1
+v1.9.9  → v1.9.10   # Bug fixes, UI/UX refinements, wallet balance locking polish (PATCH)
+v1.9.10 → v1.10.0   # New feature release (MINOR)
+v1.x.x  → v2.0.0    # Major breaking architectural release (MAJOR)
 ```
 
-* **MAJOR** — Breaking changes
-* **MINOR** — New features
-* **PATCH** — Bug fixes and small improvements
+### Highlights in `v1.9.10`
+
+* Unified **Shortage Payment (Pay Remaining by Card)** flow across user invoices, admin receipts, manual approval, SMS auto-verification, order details, transactions/PDF, and admin statistics
+* Clean standard invoice presentation for shortage orders showing only **Wallet Share** and **Final Transfer Amount** without clutter
+* **Read-Only Locked Wallet Balance** for open shortage invoices: reserved wallet funds remain visible to the user/admin but cannot be double-spent until the invoice is completed, cancelled, rejected, or expired
+* Consolidated Growth & Sales Hub, max-2 open invoice enforcement with silent expiry, anti-spam deduplication, and Gemini AI output/digit normalization
 
 ---
 
@@ -298,77 +249,42 @@ v1.1.1
 
 ```text
 VeloraBot/
-├── data/
-│   └── .gitkeep
-├── .gitignore
-├── config.py
-├── install.sh
-├── logger_system.py
-├── main.py
-├── requirements.txt
-└── test.py
+├── main.py                        # Bot bootstrap, shared helpers, and core callbacks
+├── config.py                      # Environment & bot/panel configuration
+├── database.py / db_storage.py    # Atomic JSON persistence & runtime state collections
+├── user_manager.py                # Users, coupons, wallet balance & read-only balance locking
+├── balance_system.py              # Wallet top-ups, shortage payment & auto-activation engine
+├── sms_payment_system.py          # Automatic SMS bank payment verification & reservations
+├── transaction_system.py          # User ledger aggregation & pagination
+├── transaction_pdf_generator.py   # Bilingual (FA/EN) vector PDF statement generator
+├── wireguard_system.py            # WireGuard config helpers & visual card generator
+├── daily_usage_system.py          # Daily traffic usage SQLite tracker
+├── alert_system.py                # Expiry & quota alert engine
+├── logger_system.py               # Telegram log channel & audit events
+├── routers/                       # Modular aiogram routers (shop, orders, payments, admin, AI, support, growth)
+├── services/                      # Panel APIs (3X-UI, WireGuard), conversion engine, background tasks, updater
+├── core/                          # Debounced save scheduler, task manager, state stores
+├── utils/                         # Guards, filters, rate limiter, payment concurrency locks
+├── strings/                       # Bilingual (FA / EN) localization tables
+├── assets/                        # Fonts (Vazirmatn) & visual assets
+├── docs/                          # Documentation & screenshots
+├── data/                          # Runtime JSON/SQLite data (excluded from Git)
+├── install.sh                     # Interactive Linux installer
+└── requirements.txt               # Python dependencies
 ```
-
-Runtime files generated inside `data/` are ignored by Git.
-
 
 ---
 
-## Data Storage
+## Data Storage & Security
 
-VeloraBot currently uses local JSON-based runtime storage.
-
-Runtime data is stored inside:
-
-```text
-data/
-```
-
-These files are intentionally excluded from Git through `.gitignore`.
-
----
-
-## Configuration
-
-The main configuration file is:
-
-```text
-config.py
-```
-
-Before starting the bot, make sure the required Telegram and 3X-UI settings are correctly configured.
-
-Never commit private credentials, bot tokens, passwords, or other sensitive configuration values to the repository.
-
----
-
-## Compatibility
-
-VeloraBot is currently designed for:
-
-```text
-MHSanaei 3X-UI
-```
-
-The bot depends on the 3X-UI API and may require changes when future 3X-UI versions introduce API or structural changes.
-
----
-
-## Development Status
-
-VeloraBot is actively developed.
-
-New features, improvements and bug fixes may be added regularly.
-
-The project may still contain bugs and unexpected behavior.
+* Runtime data (users, orders, coupons, settings, SQLite daily usage) is stored inside `data/` and intentionally excluded from Git via `.gitignore`.
+* Never commit private credentials, bot tokens, panel passwords, or API keys in `config.py`.
 
 ---
 
 ## Contributing
 
-Contributions, bug reports and feature suggestions are welcome.
-
-If you find a bug or have an idea for improving VeloraBot, feel free to open an issue or submit a pull request.
+Bug reports, feature ideas, and pull requests are welcome. Please open an issue or submit a PR on GitHub.
 
 ---
 
@@ -378,11 +294,8 @@ If you find a bug or have an idea for improving VeloraBot, feel free to open an 
 
 **Navid**
 
-GitHub:
-https://github.com/navidmn56
-
-Project:
-https://github.com/navidmn56/VeloraBot
+GitHub: https://github.com/navidmn56  
+Project: https://github.com/navidmn56/VeloraBot
 
 </div>
 
@@ -390,6 +303,6 @@ https://github.com/navidmn56/VeloraBot
 
 <div align="center">
 
-**VeloraBot — Telegram VPN Configuration Management**
+**VeloraBot — Automated Telegram VPN Sales & Management**
 
 </div>
