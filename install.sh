@@ -256,44 +256,212 @@ die() {
 }
 
 # ============================================================
-# UI (Purple Gradient Banner & Clean Box Framing)
+# UI (Purple Gradient Banner & Responsive Exact Box Framing)
 # ============================================================
 
+_detect_term_cols() {
+    if (( NON_INTERACTIVE == 1 )); then
+        printf '%s' "60"
+        return 0
+    fi
+    local cols=""
+    if [[ -r /dev/tty ]]; then
+        cols="$({ stty size < /dev/tty | awk '{print $2}'; } 2>/dev/null || true)"
+    fi
+    if [[ ! "${cols}" =~ ^[0-9]+$ ]] || (( cols <= 0 )); then
+        cols="$(tput cols 2>/dev/null || true)"
+    fi
+    if [[ ! "${cols}" =~ ^[0-9]+$ ]] || (( cols <= 0 )); then
+        cols="${COLUMNS:-80}"
+    fi
+    if [[ ! "${cols}" =~ ^[0-9]+$ ]] || (( cols <= 0 )); then
+        cols=80
+    fi
+    printf '%s' "${cols}"
+}
+
+_ui_inner_width() {
+    local cols inner
+    cols="$(_detect_term_cols)"
+    if (( cols >= 64 )); then
+        inner=58
+    else
+        inner=$(( cols - 4 ))
+        (( inner < 32 )) && inner=32
+    fi
+    printf '%s' "${inner}"
+}
+
+_ui_repeat() {
+    local ch="$1"
+    local count="$2"
+    local out="" i=0
+    (( count <= 0 )) && { printf '%s' ""; return 0; }
+    while (( i < count )); do
+        out+="${ch}"
+        (( i++ )) || true
+    done
+    printf '%s' "${out}"
+}
+
+_ui_clip() {
+    local text="$1"
+    local max_len="$2"
+    if (( max_len <= 0 )); then
+        printf '%s' ""
+        return 0
+    fi
+    if (( ${#text} <= max_len )); then
+        printf '%s' "${text}"
+        return 0
+    fi
+    if (( max_len <= 3 )); then
+        printf '%s' "${text:0:${max_len}}"
+        return 0
+    fi
+    printf '%s...' "${text:0:$(( max_len - 3 ))}"
+}
+
+_ui_box_top() {
+    local inner="$1"
+    local color="$2"
+    printf '  %b╭%s╮%b\n' "${color}" "$(_ui_repeat '─' "${inner}")" "${NC}"
+}
+
+_ui_box_mid() {
+    local inner="$1"
+    local color="$2"
+    printf '  %b├%s┤%b\n' "${color}" "$(_ui_repeat '─' "${inner}")" "${NC}"
+}
+
+_ui_box_bot() {
+    local inner="$1"
+    local color="$2"
+    printf '  %b╰%s╯%b\n' "${color}" "$(_ui_repeat '─' "${inner}")" "${NC}"
+}
+
+_ui_box_empty() {
+    local inner="$1"
+    local color="$2"
+    printf '  %b│%b%s%b│%b\n' "${color}" "${NC}" "$(_ui_repeat ' ' "${inner}")" "${color}" "${NC}"
+}
+
+_ui_box_center_raw() {
+    local inner="$1"
+    local bcolor="$2"
+    local tcolor="$3"
+    local text="$4"
+    local vis_len="$5"
+    local pad lpad rpad
+    pad=$(( inner - vis_len ))
+    (( pad < 0 )) && pad=0
+    lpad=$(( pad / 2 ))
+    rpad=$(( pad - lpad ))
+    printf '  %b│%b%s%b%s%b%s%b│%b\n' \
+        "${bcolor}" "${NC}" \
+        "$(_ui_repeat ' ' "${lpad}")" \
+        "${tcolor}" "${text}" "${NC}" \
+        "$(_ui_repeat ' ' "${rpad}")" \
+        "${bcolor}" "${NC}"
+}
+
+_ui_box_center() {
+    local inner="$1"
+    local bcolor="$2"
+    local tcolor="$3"
+    local text="$4"
+    local clipped
+    clipped="$(_ui_clip "${text}" $(( inner - 2 )))"
+    _ui_box_center_raw "${inner}" "${bcolor}" "${tcolor}" "${clipped}" "${#clipped}"
+}
+
+_ui_box_left() {
+    local inner="$1"
+    local bcolor="$2"
+    local tcolor="$3"
+    local text="$4"
+    local clipped rpad
+    clipped="$(_ui_clip "${text}" $(( inner - 4 )))"
+    rpad=$(( inner - 2 - ${#clipped} ))
+    (( rpad < 0 )) && rpad=0
+    printf '  %b│%b  %b%s%b%s%b│%b\n' \
+        "${bcolor}" "${NC}" \
+        "${tcolor}" "${clipped}" "${NC}" \
+        "$(_ui_repeat ' ' "${rpad}")" \
+        "${bcolor}" "${NC}"
+}
+
+_ui_box_kv() {
+    local inner="$1"
+    local bcolor="$2"
+    local label="$3"
+    local vcolor="$4"
+    local val="$5"
+    local key_w=18
+    (( inner < 52 )) && key_w=13
+    local lbl max_val vclipped kpad rpad
+    lbl="$(_ui_clip "${label}" "${key_w}")"
+    max_val=$(( inner - 2 - key_w - 3 - 2 ))
+    (( max_val < 4 )) && max_val=4
+    vclipped="$(_ui_clip "${val}" "${max_val}")"
+    kpad=$(( key_w - ${#lbl} ))
+    (( kpad < 0 )) && kpad=0
+    rpad=$(( inner - 2 - key_w - 3 - ${#vclipped} ))
+    (( rpad < 0 )) && rpad=0
+    printf '  %b│%b  %s%s : %b%s%b%s%b│%b\n' \
+        "${bcolor}" "${NC}" \
+        "${lbl}" "$(_ui_repeat ' ' "${kpad}")" \
+        "${vcolor}" "${vclipped}" "${NC}" \
+        "$(_ui_repeat ' ' "${rpad}")" \
+        "${bcolor}" "${NC}"
+}
+
 draw_line() {
-    printf '%b%s%b\n' "${PURPLE_DEEP}" \
-        '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━' \
-        "${NC}"
+    local inner
+    inner="$(_ui_inner_width)"
+    printf '  %b%s%b\n' "${PURPLE_DEEP}" "$(_ui_repeat '━' $(( inner + 2 )))" "${NC}"
 }
 
 draw_banner() {
+    local inner
+    inner="$(_ui_inner_width)"
     printf '\n'
-    printf '%b  ╭────────────────────────────────────────────────────────╮%b\n' "${PURPLE_DEEP}" "${NC}"
-    printf '%b  │%b                                                        %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_DEEP}" "${NC}"
-    printf '%b  │%b  %b██╗   ██╗███████╗██╗      ██████╗ ██████╗  █████╗ %b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_MAIN}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
-    printf '%b  │%b  %b██║   ██║██╔════╝██║     ██╔═══██╗██╔══██╗██╔══██╗%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_LIGHT}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
-    printf '%b  │%b  %b██║   ██║█████╗  ██║     ██║   ██║██████╔╝███████║%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${ORCHID}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
-    printf '%b  │%b  %b╚██╗ ██╔╝██╔══╝  ██║     ██║   ██║██╔══██╗██╔══██║%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_LIGHT}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
-    printf '%b  │%b  %b ╚████╔╝ ███████╗███████╗╚██████╔╝██║  ██║██║  ██║%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_MAIN}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
-    printf '%b  │%b  %b  ╚═══╝  ╚══════╝╚══════╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_DEEP}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
-    printf '%b  │%b      %b✦  B O T  •  Management & Installer CLI  ✦%b      %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${LAVENDER}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
-    printf '%b  │%b   %bgithub.com/navidmn56/VeloraBot  •  Purple Edition%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${DIM}${LAVENDER}" "${NC}" "${PURPLE_DEEP}" "${NC}"
-    printf '%b  ╰────────────────────────────────────────────────────────╯%b\n' "${PURPLE_DEEP}" "${NC}"
+    _ui_box_top "${inner}" "${PURPLE_DEEP}"
+    if (( inner >= 54 )); then
+        _ui_box_empty "${inner}" "${PURPLE_DEEP}"
+        _ui_box_center_raw "${inner}" "${PURPLE_DEEP}" "${PURPLE_MAIN}${BOLD}"  '██╗   ██╗███████╗██╗      ██████╗ ██████╗  █████╗ ' 50
+        _ui_box_center_raw "${inner}" "${PURPLE_DEEP}" "${PURPLE_LIGHT}${BOLD}" '██║   ██║██╔════╝██║     ██╔═══██╗██╔══██╗██╔══██╗' 50
+        _ui_box_center_raw "${inner}" "${PURPLE_DEEP}" "${ORCHID}${BOLD}"       '██║   ██║█████╗  ██║     ██║   ██║██████╔╝███████║' 50
+        _ui_box_center_raw "${inner}" "${PURPLE_DEEP}" "${PURPLE_LIGHT}${BOLD}" '╚██╗ ██╔╝██╔══╝  ██║     ██║   ██║██╔══██╗██╔══██║' 50
+        _ui_box_center_raw "${inner}" "${PURPLE_DEEP}" "${PURPLE_MAIN}${BOLD}"  ' ╚████╔╝ ███████╗███████╗╚██████╔╝██║  ██║██║  ██║' 50
+        _ui_box_center_raw "${inner}" "${PURPLE_DEEP}" "${PURPLE_DEEP}${BOLD}"  '  ╚═══╝  ╚══════╝╚══════╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝' 50
+        _ui_box_empty "${inner}" "${PURPLE_DEEP}"
+        _ui_box_center "${inner}" "${PURPLE_DEEP}" "${LAVENDER}${BOLD}" 'B O T  |  Management & Installer CLI'
+        _ui_box_center "${inner}" "${PURPLE_DEEP}" "${DIM}${LAVENDER}" 'github.com/navidmn56/VeloraBot | Purple Edition'
+    else
+        _ui_box_center "${inner}" "${PURPLE_DEEP}" "${ORCHID}${BOLD}" 'VELORABOT'
+        _ui_box_center "${inner}" "${PURPLE_DEEP}" "${LAVENDER}" 'Management & Installer CLI'
+        _ui_box_center "${inner}" "${PURPLE_DEEP}" "${DIM}${LAVENDER}" 'Purple Edition'
+    fi
+    _ui_box_bot "${inner}" "${PURPLE_DEEP}"
     printf '\n'
 }
 
 draw_header() {
+    local inner
+    inner="$(_ui_inner_width)"
     printf '\n'
-    printf '%b╭────────────────────────────────────────────────────────────╮%b\n' "${PURPLE_MAIN}" "${NC}"
-    printf '%b│%b  %b✦ %s%b\n' "${PURPLE_MAIN}" "${NC}" "${BOLD}${LAVENDER}" "$1" "${NC}"
-    printf '%b╰────────────────────────────────────────────────────────────╯%b\n' "${PURPLE_MAIN}" "${NC}"
+    _ui_box_top "${inner}" "${PURPLE_MAIN}"
+    _ui_box_left "${inner}" "${PURPLE_MAIN}" "${BOLD}${LAVENDER}" "> $1"
+    _ui_box_bot "${inner}" "${PURPLE_MAIN}"
     printf '\n'
 }
 
 draw_step() {
     printf '\n'
-    printf '%b━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%b\n' "${PURPLE_DEEP}${BOLD}" "${NC}"
-    printf '%b  ▸ %b%s%b\n' "${ORCHID}${BOLD}" "${WHITE}${BOLD}" "$1" "${NC}"
-    printf '%b━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%b\n' "${PURPLE_DEEP}${BOLD}" "${NC}"
+    draw_line
+    printf '  %b▸ %b%s%b\n' "${ORCHID}${BOLD}" "${WHITE}${BOLD}" "$1" "${NC}"
+    draw_line
     printf '\n'
 }
 
@@ -468,6 +636,7 @@ on_exit() {
 
     close_tty
     cleanup_temp
+    { exec 9>&-; } 2>/dev/null || true
     exit "${exit_code}"
 }
 
@@ -632,9 +801,20 @@ check_root() {
 }
 
 acquire_lock() {
+    local lock_file="/var/lock/velorabot-installer.lock"
     mkdir -p /var/lock 2>/dev/null || true
-    exec 9>/var/lock/velorabot-installer.lock
-    flock -n 9 || die "Another VeloraBot installer instance is already running."
+    exec 9>>"${lock_file}"
+    if ! flock -w 15 9; then
+        local holder=""
+        if [[ -s "${lock_file}" ]]; then
+            holder="$(tr '\n' ' ' < "${lock_file}" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+        fi
+        if [[ -n "${holder}" ]]; then
+            die "Another VeloraBot installer instance is already running. (holder: ${holder})"
+        fi
+        die "Another VeloraBot installer instance is already running."
+    fi
+    printf 'pid=%s mode=%s\n' "$$" "${SCRIPT_MODE}" > "${lock_file}" 2>/dev/null || true
 }
 
 # ─── FIX (RB): preflight ───
@@ -3765,42 +3945,44 @@ show_management_panel() {
         clear > /dev/tty 2>/dev/null || true
         draw_banner
 
-        local has_install=0
+        local inner has_install=0
+        inner="$(_ui_inner_width)"
         if [[ -d "${INSTALL_DIR}" && -f "${INSTALL_DIR}/main.py" ]]; then
             has_install=1
         fi
 
-        printf '%b  ╭────────────────────────────────────────────────────────╮%b\n' "${PURPLE_MAIN}" "${NC}"
+        _ui_box_top "${inner}" "${PURPLE_MAIN}"
         if (( has_install == 1 )); then
             read_current_version
-            printf '%b  │%b  %-20s : %b● Installed%b\n' "${PURPLE_MAIN}" "${NC}" "Status" "${GREEN}${BOLD}" "${NC}"
+            _ui_box_kv "${inner}" "${PURPLE_MAIN}" "Status" "${GREEN}${BOLD}" "* Installed"
             if service_is_active; then
-                printf '%b  │%b  %-20s : %b● Active%b\n' "${PURPLE_MAIN}" "${NC}" "Service" "${GREEN}${BOLD}" "${NC}"
+                _ui_box_kv "${inner}" "${PURPLE_MAIN}" "Service" "${GREEN}${BOLD}" "* Active"
             else
-                printf '%b  │%b  %-20s : %b○ Inactive%b\n' "${PURPLE_MAIN}" "${NC}" "Service" "${YELLOW}${BOLD}" "${NC}"
+                _ui_box_kv "${inner}" "${PURPLE_MAIN}" "Service" "${YELLOW}${BOLD}" "o Inactive"
             fi
-            printf '%b  │%b  %-20s : %b%s%b\n' "${PURPLE_MAIN}" "${NC}" "Commit / Version" "${LAVENDER}" "${CURRENT_VERSION}" "${NC}"
+            _ui_box_kv "${inner}" "${PURPLE_MAIN}" "Commit / Version" "${LAVENDER}" "${CURRENT_VERSION}"
             if watchdog_status; then
-                printf '%b  │%b  %-20s : %b● Enabled%b\n' "${PURPLE_MAIN}" "${NC}" "Migration Watchdog" "${GREEN}" "${NC}"
+                _ui_box_kv "${inner}" "${PURPLE_MAIN}" "Watchdog" "${GREEN}" "* Enabled"
             else
-                printf '%b  │%b  %-20s : %b○ Disabled%b\n' "${PURPLE_MAIN}" "${NC}" "Migration Watchdog" "${DIM}" "${NC}"
+                _ui_box_kv "${inner}" "${PURPLE_MAIN}" "Watchdog" "${DIM}" "o Disabled"
             fi
-            printf '%b  │%b  %-20s : %b%s%b\n' "${PURPLE_MAIN}" "${NC}" "Install Path" "${DIM}" "${INSTALL_DIR}" "${NC}"
-            printf '%b  │%b  %-20s : %bvelorabot%b\n' "${PURPLE_MAIN}" "${NC}" "CLI Shortcut" "${ORCHID}${BOLD}" "${NC}"
-            printf '%b  ╰────────────────────────────────────────────────────────╯%b\n\n' "${PURPLE_MAIN}" "${NC}"
+            _ui_box_kv "${inner}" "${PURPLE_MAIN}" "Install Path" "${DIM}" "${INSTALL_DIR}"
+            _ui_box_kv "${inner}" "${PURPLE_MAIN}" "CLI Shortcut" "${ORCHID}${BOLD}" "velorabot"
+            _ui_box_bot "${inner}" "${PURPLE_MAIN}"
+            printf '\n'
 
-            printf '  %b── Bot & Configuration ──%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
+            printf '  %b-- Bot & Configuration --%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
             printf '  %b 1)%b Update to latest version\n' "${ORCHID}" "${NC}"
-            printf '  %b 2)%b Force re-sync (re-download current version)\n' "${ORCHID}" "${NC}"
+            printf '  %b 2)%b Force re-sync current version\n' "${ORCHID}" "${NC}"
             printf '  %b 3)%b Edit configuration keys\n' "${ORCHID}" "${NC}"
             printf '  %b 4)%b Repair & fix permissions\n\n' "${ORCHID}" "${NC}"
 
-            printf '  %b── Service Control ──%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
+            printf '  %b-- Service Control --%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
             printf '  %b 5)%b Start / Restart service\n' "${ORCHID}" "${NC}"
             printf '  %b 6)%b Stop service (Migration)\n' "${ORCHID}" "${NC}"
             printf '  %b 7)%b View service logs\n\n' "${ORCHID}" "${NC}"
 
-            printf '  %b── Backup & Migration ──%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
+            printf '  %b-- Backup & Migration --%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
             printf '  %b 8)%b %bCreate Setup Link (Backup)%b\n' "${ORCHID}" "${NC}" "${LAVENDER}" "${NC}"
             printf '  %b 9)%b %bRestore from Setup Link%b\n' "${ORCHID}" "${NC}" "${LAVENDER}" "${NC}"
             printf '  %b10)%b Enable Migration Watchdog\n' "${ORCHID}" "${NC}"
@@ -3808,9 +3990,10 @@ show_management_panel() {
 
             printf '  %b 0)%b Exit\n' "${DIM}" "${NC}"
         else
-            printf '%b  │%b  %-20s : %b○ Not Installed%b\n' "${PURPLE_MAIN}" "${NC}" "Status" "${YELLOW}${BOLD}" "${NC}"
-            printf '%b  │%b  %-20s : %b%s%b\n' "${PURPLE_MAIN}" "${NC}" "Install Path" "${DIM}" "${INSTALL_DIR}" "${NC}"
-            printf '%b  ╰────────────────────────────────────────────────────────╯%b\n\n' "${PURPLE_MAIN}" "${NC}"
+            _ui_box_kv "${inner}" "${PURPLE_MAIN}" "Status" "${YELLOW}${BOLD}" "o Not Installed"
+            _ui_box_kv "${inner}" "${PURPLE_MAIN}" "Install Path" "${DIM}" "${INSTALL_DIR}"
+            _ui_box_bot "${inner}" "${PURPLE_MAIN}"
+            printf '\n'
 
             printf '  %b 1)%b %bFresh Install VeloraBot%b\n' "${ORCHID}" "${NC}" "${WHITE}${BOLD}" "${NC}"
             printf '  %b 2)%b %bRestore from Setup Link (Migrate)%b\n\n' "${ORCHID}" "${NC}" "${LAVENDER}" "${NC}"
@@ -4841,7 +5024,6 @@ main() {
         return 0
     fi
 
-    acquire_lock
     check_operating_system
 
     # ─── FIX #1: --force-update becomes an update ───
@@ -4849,11 +5031,15 @@ main() {
         SCRIPT_MODE="update"
     fi
 
+    # Keep the interactive management panel lock-free so idling in SSH never blocks Telegram auto-updates
     if [[ "${SCRIPT_MODE}" == "auto" ]] && \
        (( FORCE_UPDATE == 0 )) && \
        (( REPAIR_ONLY == 0 )); then
         show_management_panel
     fi
+
+    # Acquire lock only right before mutating operations (install/update/restore/repair/backup-link)
+    acquire_lock
 
     TEMP_ROOT="$(mktemp -d /tmp/velorabot-installer.XXXXXX)"
 
