@@ -6,15 +6,18 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import threading
 from collections import deque
 from datetime import datetime
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple, Union
 from zoneinfo import ZoneInfo
 
-DATA_DIR = "data"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
 LOGS_DIR = os.path.join(DATA_DIR, "logs")
 DEBUG_LOG_FILE = os.path.join(LOGS_DIR, "debug.log")
+FALLBACK_DEBUG_LOG_FILE = os.path.join(tempfile.gettempdir(), "velorabot-debug.log")
 TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 
 CONSOLE_LOG_FORMAT = "%(asctime)s - %(levelname)s - %(name)s - %(message)s"
@@ -137,7 +140,6 @@ def configure_logging(debug_log_file: Optional[str] = None) -> logging.Logger:
     """
     target_path = debug_log_file or DEBUG_LOG_FILE
     target_abs = os.path.abspath(target_path)
-    os.makedirs(os.path.dirname(target_abs), exist_ok=True)
 
     console_level = (
         logging.DEBUG
@@ -166,7 +168,7 @@ def configure_logging(debug_log_file: Optional[str] = None) -> logging.Logger:
     if not _has_filter_type(console_handler, _SensitiveDataFilter):
         console_handler.addFilter(_SensitiveDataFilter())
 
-    # ─── Debug File Handler (data/logs/debug.log) ───
+    # ─── Debug File Handler (data/logs/debug.log with safe fallback) ───
     existing_file_handlers = [
         h for h in list(root_logger.handlers)
         if getattr(h, "_velorabot_debug_file_handler", False)
@@ -184,21 +186,50 @@ def configure_logging(debug_log_file: Optional[str] = None) -> logging.Logger:
                 pass
 
     if file_handler is None:
-        file_handler = logging.FileHandler(
-            target_abs,
-            mode="a",
-            encoding="utf-8",
-            delay=False,
-        )
-        setattr(file_handler, "_velorabot_debug_file_handler", True)
-        root_logger.addHandler(file_handler)
+        candidate_paths = [target_abs]
+        fallback_abs = os.path.abspath(FALLBACK_DEBUG_LOG_FILE)
+        if fallback_abs != target_abs:
+            candidate_paths.append(fallback_abs)
 
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(_TehranFormatter(FILE_LOG_FORMAT))
-    if not _has_filter_type(file_handler, _SensitiveDataFilter):
-        file_handler.addFilter(_SensitiveDataFilter())
-    if not _has_filter_type(file_handler, _ExcludeEventLogsFilter):
-        file_handler.addFilter(_ExcludeEventLogsFilter())
+        for idx, cand_path in enumerate(candidate_paths):
+            try:
+                os.makedirs(os.path.dirname(cand_path), exist_ok=True)
+                file_handler = logging.FileHandler(
+                    cand_path,
+                    mode="a",
+                    encoding="utf-8",
+                    delay=False,
+                )
+                setattr(file_handler, "_velorabot_debug_file_handler", True)
+                root_logger.addHandler(file_handler)
+                if idx > 0:
+                    root_logger.warning(
+                        "Cannot open debug log file %s; falling back to %s",
+                        target_abs,
+                        cand_path,
+                    )
+                break
+            except OSError as exc:
+                if idx == 0:
+                    root_logger.warning(
+                        "Cannot open debug log file %s (%s); trying fallback...",
+                        cand_path,
+                        exc,
+                    )
+                else:
+                    root_logger.warning(
+                        "Cannot open fallback debug log file %s (%s); continuing with console logging only.",
+                        cand_path,
+                        exc,
+                    )
+
+    if file_handler is not None:
+        file_handler.setLevel(logging.DEBUG)
+        file_handler.setFormatter(_TehranFormatter(FILE_LOG_FORMAT))
+        if not _has_filter_type(file_handler, _SensitiveDataFilter):
+            file_handler.addFilter(_SensitiveDataFilter())
+        if not _has_filter_type(file_handler, _ExcludeEventLogsFilter):
+            file_handler.addFilter(_ExcludeEventLogsFilter())
 
     for noisy_name in NOISY_THIRD_PARTY_LOGGERS:
         logging.getLogger(noisy_name).setLevel(logging.WARNING)

@@ -1670,7 +1670,7 @@ STRINGS = {
     'i18n_sms_expiry_window': '⏱ Expiry window: {0} minutes',
     'i18n_sms_webhook_token': '🔑 Webhook token',
     'i18n_sms_message_history': '📋 SMS history',
-    'i18n_sms_setup_guide': '📱 App setup guide',
+    'i18n_sms_setup_guide': '☁️ Tunnel & SMS Guide',
     'i18n_sms_back_to_admin': '🔙 Back to admin panel',
     'i18n_broadcast_test_sending': '⏳ Sending test...',
     'i18n_broadcast_test_message': '📢 <b>Broadcast test</b>\n\n✅ If you can see this message, the broadcast system is working!\n\n<i>This is a test message.</i>',

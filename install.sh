@@ -49,8 +49,33 @@ close_tty() {
 }
 
 # ============================================================
-# Colors
+# Colors (Purple / Violet Theme with ANSI Fallback)
 # ============================================================
+
+_detect_256_color() {
+    local colors=0
+    if command -v tput >/dev/null 2>&1; then
+        colors="$(tput colors 2>/dev/null || echo 0)"
+    fi
+    [[ "${colors}" =~ ^[0-9]+$ ]] && (( colors >= 256 )) && return 0
+    [[ "${TERM:-}" == *256color* || "${COLORTERM:-}" == "truecolor" || "${COLORTERM:-}" == "24bit" ]] && return 0
+    return 1
+}
+
+if _detect_256_color; then
+    PURPLE_DEEP='\033[38;5;93m'
+    PURPLE_MAIN='\033[38;5;135m'
+    PURPLE_LIGHT='\033[38;5;141m'
+    LAVENDER='\033[38;5;183m'
+    ORCHID='\033[38;5;177m'
+else
+    PURPLE_DEEP='\033[0;35m'
+    PURPLE_MAIN='\033[1;35m'
+    PURPLE_LIGHT='\033[1;35m'
+    LAVENDER='\033[0;37m'
+    ORCHID='\033[1;35m'
+fi
+readonly PURPLE_DEEP PURPLE_MAIN PURPLE_LIGHT LAVENDER ORCHID
 
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
@@ -58,6 +83,7 @@ readonly YELLOW='\033[1;33m'
 readonly BLUE='\033[0;34m'
 readonly MAGENTA='\033[0;35m'
 readonly CYAN='\033[0;36m'
+readonly WHITE='\033[1;37m'
 readonly BOLD='\033[1m'
 readonly DIM='\033[2m'
 readonly NC='\033[0m'
@@ -92,6 +118,8 @@ readonly UPDATER_SERVICE_NAME="${SERVICE_NAME}-updater"
 readonly UPDATER_SERVICE_FILE="/etc/systemd/system/${UPDATER_SERVICE_NAME}.service"
 readonly UPDATER_SUDOERS_FILE="/etc/sudoers.d/${SERVICE_NAME}-updater"
 readonly UPDATER_LOG_FILE="/var/log/velorabot-telegram-update.log"
+readonly CLI_BIN="/usr/local/bin/velorabot"
+readonly CLI_ALIAS="/usr/local/bin/velora"
 
 readonly BACKUP_ROOT="/opt/VeloraBot-backups"
 readonly BACKUP_KEEP=5
@@ -215,43 +243,57 @@ write_log() {
         >> "${LOG_FILE}" 2>/dev/null || true
 }
 
-log_info()    { printf '%b[INFO]%b %s\n' "${CYAN}"   "${NC}" "$*"; write_log "INFO" "$*"; }
-log_success() { printf '%b[ OK ]%b %s\n' "${GREEN}"  "${NC}" "$*"; write_log "OK"   "$*"; }
-log_warning() { printf '%b[WARN]%b %s\n' "${YELLOW}" "${NC}" "$*" >&2; write_log "WARN" "$*"; }
-log_error()   { printf '%b[FAIL]%b %s\n' "${RED}"    "${NC}" "$*" >&2; write_log "FAIL" "$*"; }
-log_command() { printf '%b[CMD ]%b %s\n' "${DIM}"    "${NC}" "$*"; write_log "CMD" "$*"; }
+log_info()    { printf '%b[INFO]%b %s\n' "${PURPLE_LIGHT}" "${NC}" "$*"; write_log "INFO" "$*"; }
+log_success() { printf '%b[ OK ]%b %s\n' "${GREEN}"        "${NC}" "$*"; write_log "OK"   "$*"; }
+log_warning() { printf '%b[WARN]%b %s\n' "${YELLOW}"       "${NC}" "$*" >&2; write_log "WARN" "$*"; }
+log_error()   { printf '%b[FAIL]%b %s\n' "${RED}"          "${NC}" "$*" >&2; write_log "FAIL" "$*"; }
+log_command() { printf '%b[CMD ]%b %s\n' "${DIM}"          "${NC}" "$*"; write_log "CMD" "$*"; }
 
 die() {
     log_error "$*"
-    printf '\n%s\n  %s\n' "Installer log:" "${LOG_FILE}"
+    printf '\n%bInstaller log:%b\n  %s\n' "${LAVENDER}" "${NC}" "${LOG_FILE}"
     exit 1
 }
 
 # ============================================================
-# UI
+# UI (Purple Gradient Banner & Clean Box Framing)
 # ============================================================
 
 draw_line() {
-    printf '%b%s%b\n' "${BLUE}" \
+    printf '%b%s%b\n' "${PURPLE_DEEP}" \
         '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━' \
         "${NC}"
 }
 
+draw_banner() {
+    printf '\n'
+    printf '%b  ╭────────────────────────────────────────────────────────╮%b\n' "${PURPLE_DEEP}" "${NC}"
+    printf '%b  │%b                                                        %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_DEEP}" "${NC}"
+    printf '%b  │%b  %b██╗   ██╗███████╗██╗      ██████╗ ██████╗  █████╗ %b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_MAIN}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
+    printf '%b  │%b  %b██║   ██║██╔════╝██║     ██╔═══██╗██╔══██╗██╔══██╗%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_LIGHT}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
+    printf '%b  │%b  %b██║   ██║█████╗  ██║     ██║   ██║██████╔╝███████║%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${ORCHID}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
+    printf '%b  │%b  %b╚██╗ ██╔╝██╔══╝  ██║     ██║   ██║██╔══██╗██╔══██║%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_LIGHT}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
+    printf '%b  │%b  %b ╚████╔╝ ███████╗███████╗╚██████╔╝██║  ██║██║  ██║%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_MAIN}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
+    printf '%b  │%b  %b  ╚═══╝  ╚══════╝╚══════╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${PURPLE_DEEP}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
+    printf '%b  │%b      %b✦  B O T  •  Management & Installer CLI  ✦%b      %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${LAVENDER}${BOLD}" "${NC}" "${PURPLE_DEEP}" "${NC}"
+    printf '%b  │%b   %bgithub.com/navidmn56/VeloraBot  •  Purple Edition%b  %b│%b\n' "${PURPLE_DEEP}" "${NC}" "${DIM}${LAVENDER}" "${NC}" "${PURPLE_DEEP}" "${NC}"
+    printf '%b  ╰────────────────────────────────────────────────────────╯%b\n' "${PURPLE_DEEP}" "${NC}"
+    printf '\n'
+}
+
 draw_header() {
-    printf '\n'; draw_line
-    printf '%b  %s%b\n' "${BOLD}${CYAN}" "$1" "${NC}"
-    draw_line; printf '\n'
+    printf '\n'
+    printf '%b╭────────────────────────────────────────────────────────────╮%b\n' "${PURPLE_MAIN}" "${NC}"
+    printf '%b│%b  %b✦ %s%b\n' "${PURPLE_MAIN}" "${NC}" "${BOLD}${LAVENDER}" "$1" "${NC}"
+    printf '%b╰────────────────────────────────────────────────────────────╯%b\n' "${PURPLE_MAIN}" "${NC}"
+    printf '\n'
 }
 
 draw_step() {
     printf '\n'
-    printf '%b%s%b\n' "${MAGENTA}${BOLD}" \
-        '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━' \
-        "${NC}"
-    printf '%b  %s%b\n' "${MAGENTA}${BOLD}" "$1" "${NC}"
-    printf '%b%s%b\n' "${MAGENTA}${BOLD}" \
-        '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━' \
-        "${NC}"
+    printf '%b━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%b\n' "${PURPLE_DEEP}${BOLD}" "${NC}"
+    printf '%b  ▸ %b%s%b\n' "${ORCHID}${BOLD}" "${WHITE}${BOLD}" "$1" "${NC}"
+    printf '%b━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%b\n' "${PURPLE_DEEP}${BOLD}" "${NC}"
     printf '\n'
 }
 
@@ -334,12 +376,15 @@ restore_application_backup() {
     fi
 
     # Restore full ownership and permissions safely (no die inside rollback trap)
+    mkdir -p "${DATA_DIR}" "${DATA_DIR}/logs" "${DATA_DIR}/backups" 2>/dev/null || true
+    touch "${DATA_DIR}/logs/debug.log" 2>/dev/null || true
     chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${INSTALL_DIR}" 2>/dev/null || true
     chmod 755 "${INSTALL_DIR}" 2>/dev/null || true
     [[ -f "${CONFIG_FILE}" ]] && chmod 600 "${CONFIG_FILE}" 2>/dev/null || true
+    [[ -f "${VERSION_FILE}" ]] && chmod 644 "${VERSION_FILE}" 2>/dev/null || true
     if [[ -d "${DATA_DIR}" ]]; then
-        find "${DATA_DIR}" -type d -exec chmod 700 {} + 2>/dev/null || true
-        find "${DATA_DIR}" -type f -exec chmod 600 {} + 2>/dev/null || true
+        find "${DATA_DIR}" -type d -exec chmod 750 {} + 2>/dev/null || true
+        find "${DATA_DIR}" -type f -exec chmod 640 {} + 2>/dev/null || true
     fi
 
     if [[ "${SERVICE_BACKUP_EXISTS}" -eq 1 && -f "${BACKUP_DIR}/service" ]]; then
@@ -521,24 +566,29 @@ ask_yes_no() {
 
 show_help() {
     cat <<EOF
-VeloraBot Installer / Updater / Repairer / Backup / Restore
+VeloraBot Installer / Management CLI (Purple Edition)
 
-Usage:
-  sudo bash $0                                # Interactive menu
-  sudo bash $0 --install                      # Fresh install
-  sudo bash $0 --update                       # Update existing install
-  sudo bash $0 --update --yes                 # Unattended update (auto-confirm)
-  sudo bash $0 --force-update                 # Force re-sync
-  sudo bash $0 --skip-config                  # Skip config prompts
-  sudo bash $0 --non-interactive              # Disable TTY prompts
-  sudo bash $0 --yes                          # Auto-confirm update (non-interactive)
-  sudo bash $0 --repair                       # Repair installation
-  sudo bash $0 --backup-link                  # Create Setup Link (source)
-  sudo bash $0 --restore                      # Restore from Setup Link (interactive prompt)
-  sudo bash $0 --restore "URL#PASS"           # Restore from Setup Link (inline)
-  sudo bash $0 --help
+Quick launch (Sanaei-style):
+  bash <(curl -Ls https://raw.githubusercontent.com/${REPO_FULL}/${BRANCH}/install.sh)
 
-Source of truth:
+Installed shortcut commands:
+  velorabot                         # Open interactive management panel
+  velorabot install                 # Fresh install
+  velorabot update                  # Update to latest version
+  velorabot config                  # Edit config.py keys (local)
+  velorabot repair                  # Repair environment & fix permissions
+  velorabot backup                  # Create encrypted Setup Link (source)
+  velorabot restore [URL#PASS]      # Restore from Setup Link (target)
+  velorabot start|stop|restart      # Manage systemd service
+  velorabot status                  # Show service status
+  velorabot logs                    # Follow live service logs
+
+Flags (automation & backward compatibility):
+  --install | --update | --force-update | --skip-config
+  --non-interactive | --yes (-y) | --repair
+  --backup-link | --create-setup-link | --restore [URL#PASS] | --help (-h)
+
+Source:
   ${REPO_URL} (branch: ${BRANCH})
 EOF
 }
@@ -546,24 +596,25 @@ EOF
 parse_arguments() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --install)              SCRIPT_MODE="install" ;;
-            --update)               SCRIPT_MODE="update" ;;
-            --force-update)         FORCE_UPDATE=1 ;;
-            --skip-config)          SKIP_CONFIG=1 ;;
-            --non-interactive)      NON_INTERACTIVE=1 ;;
-            --yes|-y)               ASSUME_YES=1; NON_INTERACTIVE=1 ;;
-            --repair)               REPAIR_ONLY=1 ;;
-            --backup-link)          SCRIPT_MODE="backup-link" ;;
-            --create-setup-link)    SCRIPT_MODE="backup-link" ;;
-            --restore)
+            --install|install)                      SCRIPT_MODE="install" ;;
+            --update|update)                        SCRIPT_MODE="update" ;;
+            --force-update)                         FORCE_UPDATE=1 ;;
+            --skip-config)                          SKIP_CONFIG=1 ;;
+            --non-interactive)                      NON_INTERACTIVE=1 ;;
+            --yes|-y)                               ASSUME_YES=1; NON_INTERACTIVE=1 ;;
+            --repair|repair)                        REPAIR_ONLY=1 ;;
+            --backup-link|--create-setup-link|backup) SCRIPT_MODE="backup-link" ;;
+            config)                                 SCRIPT_MODE="config" ;;
+            start|stop|restart|status|log|logs)     SCRIPT_MODE="svc-$1" ;;
+            --restore|restore)
                 SCRIPT_MODE="restore"
                 if [[ -n "${2:-}" && "${2:0:1}" != "-" ]]; then
                     RESTORE_LINK="$2"
                     shift
                 fi
                 ;;
-            --help|-h)              show_help; exit 0 ;;
-            *)                      die "Unknown argument: $1" ;;
+            --help|-h|help)                         show_help; exit 0 ;;
+            *)                                      die "Unknown argument: $1" ;;
         esac
         shift
     done
@@ -911,6 +962,7 @@ read_current_version() {
 
 write_version_file() {
     printf '%s\n' "${LATEST_VERSION}" > "${VERSION_FILE}"
+    chown "${SERVICE_USER}:${SERVICE_GROUP}" "${VERSION_FILE}" 2>/dev/null || true
     chmod 644 "${VERSION_FILE}"
 }
 
@@ -1058,17 +1110,51 @@ ensure_service_user() {
 
 fix_permissions() {
     ensure_service_user
-    mkdir -p "${DATA_DIR}"
+
+    local parent_dir
+    parent_dir="$(dirname "${INSTALL_DIR}")"
+    if [[ -d "${parent_dir}" ]]; then
+        chmod a+rx "${parent_dir}" 2>/dev/null || true
+    fi
+
+    # Pre-create runtime directories and debug log file before applying ownership
+    mkdir -p "${DATA_DIR}" "${DATA_DIR}/logs" "${DATA_DIR}/backups"
+    touch "${DATA_DIR}/logs/debug.log"
+
     chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${INSTALL_DIR}" \
         || die "chown failed on ${INSTALL_DIR}"
     chmod 755 "${INSTALL_DIR}" 2>/dev/null || true
     [[ -f "${CONFIG_FILE}" ]] && chmod 600 "${CONFIG_FILE}" 2>/dev/null || true
-    chmod 700 "${DATA_DIR}" 2>/dev/null || true
-    find "${DATA_DIR}" -type f -exec chmod 600 {} + 2>/dev/null || true
+    [[ -f "${VERSION_FILE}" ]] && chmod 644 "${VERSION_FILE}" 2>/dev/null || true
+
+    find "${DATA_DIR}" -type d -exec chmod 750 {} + 2>/dev/null || true
+    find "${DATA_DIR}" -type f -exec chmod 640 {} + 2>/dev/null || true
+
     find "${INSTALL_DIR}" -maxdepth 1 -type f -name '*.log' \
         -exec chown "${SERVICE_USER}:${SERVICE_GROUP}" {} + 2>/dev/null || true
     find "${INSTALL_DIR}" -maxdepth 1 -type f -name '*.log' \
         -exec chmod 640 {} + 2>/dev/null || true
+
+    if [[ -f "${UPDATER_LOG_FILE}" ]]; then
+        chown "root:${SERVICE_GROUP}" "${UPDATER_LOG_FILE}" 2>/dev/null || true
+        chmod 640 "${UPDATER_LOG_FILE}" 2>/dev/null || true
+    fi
+
+    # Active write self-test as the dedicated service user
+    local test_cmd="test -w '${DATA_DIR}' && test -w '${DATA_DIR}/logs' && test -w '${DATA_DIR}/logs/debug.log'"
+    local write_ok=0
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "${SERVICE_USER}" -- sh -c "${test_cmd}" 2>/dev/null && write_ok=1
+    else
+        su -s /bin/sh "${SERVICE_USER}" -c "${test_cmd}" 2>/dev/null && write_ok=1
+    fi
+
+    if (( write_ok == 0 )); then
+        log_error "Write permission check FAILED for user '${SERVICE_USER}' on ${DATA_DIR}/logs/debug.log"
+        ls -ld "${parent_dir}" "${INSTALL_DIR}" "${DATA_DIR}" "${DATA_DIR}/logs" "${DATA_DIR}/logs/debug.log" >&2 || true
+        die "Service user '${SERVICE_USER}' cannot write to data/logs/debug.log. Check filesystem mount flags/ACLs."
+    fi
+    log_success "Permissions verified: '${SERVICE_USER}' can write to data/ and data/logs/debug.log."
 }
 
 write_service_file() {
@@ -1086,6 +1172,7 @@ Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_GROUP}
 WorkingDirectory=${INSTALL_DIR}
+UMask=0027
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=${VENV_DIR}/bin/python ${INSTALL_DIR}/main.py
@@ -1096,7 +1183,7 @@ LimitNOFILE=65535
 
 NoNewPrivileges=no
 ProtectSystem=full
-ReadWritePaths=${INSTALL_DIR}
+ReadWritePaths=${INSTALL_DIR} ${DATA_DIR} ${DATA_DIR}/logs ${DATA_DIR}/backups
 ProtectHome=no
 PrivateTmp=yes
 PrivateDevices=no
@@ -1130,6 +1217,48 @@ EOF
 
     systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1 || true
     mkdir -p "${SERVICE_OVERRIDE_DIR}" 2>/dev/null || true
+
+    # Warn if a stale drop-in override could block write access or switch User
+    if [[ -d "${SERVICE_OVERRIDE_DIR}" ]]; then
+        local ov_file
+        while IFS= read -r -d '' ov_file; do
+            if grep -qE '^[[:space:]]*ProtectSystem=strict' "${ov_file}" 2>/dev/null; then
+                log_warning "Drop-in override ${ov_file} sets ProtectSystem=strict — this may block log/data writes!"
+            fi
+            if grep -qE '^[[:space:]]*User=' "${ov_file}" 2>/dev/null; then
+                local ov_user
+                ov_user="$(grep -E '^[[:space:]]*User=' "${ov_file}" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '[:space:]')"
+                if [[ -n "${ov_user}" && "${ov_user}" != "${SERVICE_USER}" ]]; then
+                    log_warning "Drop-in override ${ov_file} overrides User=${ov_user} (expected ${SERVICE_USER})!"
+                fi
+            fi
+        done < <(find "${SERVICE_OVERRIDE_DIR}" -maxdepth 1 -type f -name '*.conf' -print0 2>/dev/null)
+    fi
+}
+
+install_cli_shortcut() {
+    local src=""
+    if [[ -f "${INSTALL_DIR}/install.sh" ]]; then
+        src="${INSTALL_DIR}/install.sh"
+    elif [[ -n "${RELEASE_ROOT:-}" && -f "${RELEASE_ROOT}/install.sh" ]]; then
+        src="${RELEASE_ROOT}/install.sh"
+    elif [[ -f "$0" && "$0" != /dev/fd/* ]]; then
+        src="$0"
+    fi
+
+    if [[ -z "${src}" ]]; then
+        log_warning "Could not locate install.sh source to install ${CLI_BIN} shortcut."
+        return 0
+    fi
+
+    if cp -f "${src}" "${CLI_BIN}" 2>/dev/null; then
+        chown root:root "${CLI_BIN}" 2>/dev/null || true
+        chmod 755 "${CLI_BIN}" 2>/dev/null || true
+        ln -sf "${CLI_BIN}" "${CLI_ALIAS}" 2>/dev/null || true
+        log_success "CLI shortcut installed: velorabot (alias: velora)"
+    else
+        log_warning "Could not install CLI shortcut at ${CLI_BIN}."
+    fi
 }
 
 configure_self_update_permissions() {
@@ -1342,7 +1471,8 @@ RUN_LOG="$(mktemp /tmp/velorabot-update-run.XXXXXX.log)"
 trap 'rm -f -- "${TMP_SCRIPT}" "${RUN_LOG}" 2>/dev/null || true' EXIT
 
 : > "${UPDATER_LOG}"
-chmod 600 "${UPDATER_LOG}" 2>/dev/null || true
+chown "root:${SERVICE_GROUP}" "${UPDATER_LOG}" 2>/dev/null || true
+chmod 640 "${UPDATER_LOG}" 2>/dev/null || true
 
 if ! curl --fail --silent --show-error --location \
     --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 \
@@ -2424,37 +2554,37 @@ edit_all_config_keys() {
 
         draw_header "Edit Configuration Keys"
 
-        printf '  %2d) %-22s : %s\n'  1 "BOT_TOKEN"            "$(mask_secret "${BOT_TOKEN}")"
-        printf '  %2d) %-22s : %s\n'  2 "ADMIN_ID"             "${ADMIN_ID}"
-        printf '  %2d) %-22s : %s\n'  3 "LOG_BOT_TOKEN"        "$(mask_secret "${LOG_BOT_TOKEN}")"
-        printf '  %2d) %-22s : %s\n'  4 "LOG_CHANNEL_ID"       "${LOG_CHANNEL_ID}"
-        printf '  %2d) %-22s : %s\n'  5 "BANK_CARD_NUMBER"     "${BANK_CARD_NUMBER}"
-        printf '  %2d) %-22s : %s\n'  6 "BANK_CARD_HOLDER"     "${BANK_CARD_HOLDER}"
-        printf '  %2d) %-22s : %s\n'  7 "BANK_CARD_HOLDER_EN"  "${BANK_CARD_HOLDER_EN:-<not set>}"
-        printf '  %2d) %-22s : %s\n'  8 "BANK_NAME"            "${BANK_NAME}"
-        printf '  %2d) %-22s : %s\n'  9 "BANK_NAME_EN"         "${BANK_NAME_EN:-<not set>}"
-        printf '  %2d) %-22s : %s\n' 10 "SENAI_PANEL_URL"      "${SENAI_PANEL_URL}"
-        printf '  %2d) %-22s : %s\n' 11 "SENAI_PANEL_USERNAME" "${SENAI_PANEL_USERNAME}"
-        printf '  %2d) %-22s : %s\n' 12 "SENAI_PANEL_PASSWORD" "$(mask_secret "${SENAI_PANEL_PASSWORD}")"
-        printf '  %2d) %-22s : %s\n' 13 "SENAI_SUB_URL"        "${SENAI_SUB_URL}"
-        printf '  %2d) %-22s : %s\n' 14 "SUPPORT_USERNAME"     "${SUPPORT_USERNAME}"
-        printf '  %2d) %-22s : %s\n' 15 "GEMINI_ENABLED"       "${GEMINI_ENABLED}"
-        printf '  %2d) %-22s : %s\n' 16 "GEMINI_API_KEY"       "$(mask_secret "${GEMINI_API_KEY}")"
-        printf '  %2d) %-22s : %s\n' 17 "GEMINI_MODEL"         "${GEMINI_MODEL}"
-        printf '  %2d) %-22s : %s\n' 18 "GEMINI_TEMPERATURE"   "${GEMINI_TEMPERATURE}"
-        printf '  %2d) %-22s : %s\n' 19 "GEMINI_MAX_TOKENS"    "${GEMINI_MAX_TOKENS}"
-        printf '  %2d) %-22s : %s\n' 20 "GEMINI_DAILY_LIMIT"   "${GEMINI_DAILY_LIMIT}"
-        printf '  %2d) %-22s : %s\n' 21 "WG_PANEL_ENABLED"     "${WG_PANEL_ENABLED}"
-        printf '  %2d) %-22s : %s\n' 22 "WG_PANEL_URL"         "${WG_PANEL_URL:-<not set>}"
-        printf '  %2d) %-22s : %s\n' 23 "WG_PANEL_API_KEY"     "$( [[ -n "${WG_PANEL_API_KEY}" ]] && mask_secret "${WG_PANEL_API_KEY}" || printf '<optional/empty>' )"
-        printf '  %2d) %-22s : %s\n' 24 "WG_PANEL_CONFIG_FILE" "${WG_PANEL_CONFIG_FILE:-wg0.conf}"
-        printf '  %2d) %-22s : %s\n' 25 "WG_PANEL_DNS"         "${WG_PANEL_DNS:-1.1.1.1, 8.8.8.8}"
-        printf '  %2d) %-22s : %s\n' 26 "WG_PANEL_MTU"         "${WG_PANEL_MTU:-1280}"
-        printf '  %2d) %-22s : %s\n' 27 "WG_PANEL_KEEPALIVE"   "${WG_PANEL_KEEPALIVE:-25}"
-        printf '  %2d) %-22s : %s\n' 28 "WG_PANEL_ALLOWED_IPS" "${WG_PANEL_ALLOWED_IPS:-0.0.0.0/0, ::/0}"
-        printf '  %2d) %-22s : %s\n' 29 "WG_PANEL_FIRST_USAGE" "${WG_PANEL_FIRST_USAGE:-False}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}"  1 "${NC}" "BOT_TOKEN"            "$(mask_secret "${BOT_TOKEN}")"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}"  2 "${NC}" "ADMIN_ID"             "${ADMIN_ID}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}"  3 "${NC}" "LOG_BOT_TOKEN"        "$(mask_secret "${LOG_BOT_TOKEN}")"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}"  4 "${NC}" "LOG_CHANNEL_ID"       "${LOG_CHANNEL_ID}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}"  5 "${NC}" "BANK_CARD_NUMBER"     "${BANK_CARD_NUMBER}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}"  6 "${NC}" "BANK_CARD_HOLDER"     "${BANK_CARD_HOLDER}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}"  7 "${NC}" "BANK_CARD_HOLDER_EN"  "${BANK_CARD_HOLDER_EN:-<not set>}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}"  8 "${NC}" "BANK_NAME"            "${BANK_NAME}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}"  9 "${NC}" "BANK_NAME_EN"         "${BANK_NAME_EN:-<not set>}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 10 "${NC}" "SENAI_PANEL_URL"      "${SENAI_PANEL_URL}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 11 "${NC}" "SENAI_PANEL_USERNAME" "${SENAI_PANEL_USERNAME}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 12 "${NC}" "SENAI_PANEL_PASSWORD" "$(mask_secret "${SENAI_PANEL_PASSWORD}")"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 13 "${NC}" "SENAI_SUB_URL"        "${SENAI_SUB_URL}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 14 "${NC}" "SUPPORT_USERNAME"     "${SUPPORT_USERNAME}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 15 "${NC}" "GEMINI_ENABLED"       "${GEMINI_ENABLED}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 16 "${NC}" "GEMINI_API_KEY"       "$(mask_secret "${GEMINI_API_KEY}")"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 17 "${NC}" "GEMINI_MODEL"         "${GEMINI_MODEL}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 18 "${NC}" "GEMINI_TEMPERATURE"   "${GEMINI_TEMPERATURE}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 19 "${NC}" "GEMINI_MAX_TOKENS"    "${GEMINI_MAX_TOKENS}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 20 "${NC}" "GEMINI_DAILY_LIMIT"   "${GEMINI_DAILY_LIMIT}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 21 "${NC}" "WG_PANEL_ENABLED"     "${WG_PANEL_ENABLED}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 22 "${NC}" "WG_PANEL_URL"         "${WG_PANEL_URL:-<not set>}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 23 "${NC}" "WG_PANEL_API_KEY"     "$( [[ -n "${WG_PANEL_API_KEY}" ]] && mask_secret "${WG_PANEL_API_KEY}" || printf '<optional/empty>' )"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 24 "${NC}" "WG_PANEL_CONFIG_FILE" "${WG_PANEL_CONFIG_FILE:-wg0.conf}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 25 "${NC}" "WG_PANEL_DNS"         "${WG_PANEL_DNS:-1.1.1.1, 8.8.8.8}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 26 "${NC}" "WG_PANEL_MTU"         "${WG_PANEL_MTU:-1280}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 27 "${NC}" "WG_PANEL_KEEPALIVE"   "${WG_PANEL_KEEPALIVE:-25}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 28 "${NC}" "WG_PANEL_ALLOWED_IPS" "${WG_PANEL_ALLOWED_IPS:-0.0.0.0/0, ::/0}"
+        printf '  %b%2d)%b %-22s : %s\n' "${PURPLE_LIGHT}" 29 "${NC}" "WG_PANEL_FIRST_USAGE" "${WG_PANEL_FIRST_USAGE:-False}"
         printf '\n'
-        printf '  b) Back to main menu\n'
+        printf '  %b 0)%b Back to main menu (or b)\n' "${ORCHID}" "${NC}"
         printf '\n'
 
         local choice=""
@@ -2622,7 +2752,7 @@ edit_all_config_keys() {
                 WG_PANEL_FIRST_USAGE="False"
                 [[ "${wg_fu}" == "true" ]] && WG_PANEL_FIRST_USAGE="True"
                 log_success "WG_PANEL_FIRST_USAGE updated." ;;
-            b|B|back|q|quit) return 0 ;;
+            0|b|B|back|q|quit) return 0 ;;
             *) log_warning "Invalid option."; continue ;;
         esac
 
@@ -2720,7 +2850,7 @@ _try_upload_setup() {
     log_info "Trying ${host_label}..."
     local raw_resp http_code body
     raw_resp="$(
-        curl -sSL --max-time 180 \
+        curl -sSL --max-time 600 --retry 2 --retry-delay 2 \
             -w $'\n%{http_code}' \
             "$@" \
             "$url_endpoint" \
@@ -2740,18 +2870,247 @@ _try_upload_setup() {
     return 1
 }
 
+_try_upload_bashupload() {
+    local enc_file="$1"
+    local user_agent="$2"
+    log_info "Trying bashupload.com..."
+    local raw_resp http_code body url
+    raw_resp="$(
+        curl -sSL --max-time 600 --retry 2 --retry-delay 2 \
+            -w $'\n%{http_code}' \
+            -H "User-Agent: ${user_agent}" \
+            -T "$enc_file" \
+            "https://bashupload.com/setup.enc" \
+            2>>"$LOG_FILE" || true
+    )"
+    http_code="$(printf '%s' "$raw_resp" | tail -n1 | tr -d '\r\n')"
+    body="$(printf '%s' "$raw_resp" | sed '$d' | tr -d '\r')"
+    url="$(printf '%s\n' "$body" | grep -Eo 'https://bashupload\.com/[^[:space:]"<>]+' | head -n1 || true)"
+
+    if [[ "$http_code" =~ ^2[0-9][0-9]$ ]] && [[ -n "$url" ]]; then
+        [[ "$url" != *"?"* ]] && url="${url}?download=1"
+        log_success "Uploaded to bashupload.com"
+        printf '%s' "$url"
+        return 0
+    fi
+
+    local preview
+    preview="$(printf '%s' "$body" | head -n1 | cut -c1-80)"
+    log_warning "bashupload.com upload failed (HTTP ${http_code:-000}${preview:+, response: ${preview}})"
+    return 1
+}
+
+_try_upload_tmpfiles() {
+    local enc_file="$1"
+    local user_agent="$2"
+    log_info "Trying tmpfiles.org..."
+    local raw_resp http_code body dl_url
+    raw_resp="$(
+        curl -sSL --max-time 600 --retry 2 --retry-delay 2 \
+            -w $'\n%{http_code}' \
+            -H "User-Agent: ${user_agent}" \
+            -F "file=@${enc_file}" \
+            "https://tmpfiles.org/api/v1/upload" \
+            2>>"$LOG_FILE" || true
+    )"
+    http_code="$(printf '%s' "$raw_resp" | tail -n1 | tr -d '\r\n')"
+    body="$(printf '%s' "$raw_resp" | sed '$d' | tr -d '\r')"
+    dl_url="$(
+        TMP_BODY="$body" "${PYTHON_BIN}" - <<'PY' 2>/dev/null || true
+import json, os
+try:
+    data = json.loads(os.environ.get("TMP_BODY", ""))
+    url = str((data.get("data") or {}).get("url") or "").strip()
+    if url.startswith(("http://", "https://")):
+        url = url.replace("://tmpfiles.org/", "://tmpfiles.org/dl/", 1)
+        if url.startswith("http://tmpfiles.org/"):
+            url = "https://" + url[len("http://"):]
+        print(url)
+except Exception:
+    pass
+PY
+    )"
+
+    if [[ "$http_code" =~ ^2[0-9][0-9]$ ]] && [[ "$dl_url" =~ ^https?:// ]]; then
+        log_success "Uploaded to tmpfiles.org"
+        printf '%s' "$dl_url"
+        return 0
+    fi
+
+    local preview
+    preview="$(printf '%s' "$body" | head -n1 | cut -c1-80)"
+    log_warning "tmpfiles.org upload failed (HTTP ${http_code:-000}${preview:+, response: ${preview}})"
+    return 1
+}
+
+_compact_staged_sqlite() {
+    local stage_data="$1"
+    [[ -d "$stage_data" ]] || return 0
+    "${PYTHON_BIN}" - "$stage_data" <<'PY'
+import os, sqlite3, sys
+
+root = sys.argv[1]
+for dirpath, _dirs, files in os.walk(root):
+    for fn in files:
+        if not fn.endswith(".db"):
+            continue
+        db_path = os.path.join(dirpath, fn)
+        before = os.path.getsize(db_path)
+        wal_path = db_path + "-wal"
+        shm_path = db_path + "-shm"
+        try:
+            conn = sqlite3.connect(db_path, timeout=30)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.execute("VACUUM;")
+                conn.commit()
+            finally:
+                conn.close()
+            for sidecar in (wal_path, shm_path):
+                if os.path.exists(sidecar):
+                    try:
+                        os.remove(sidecar)
+                    except OSError:
+                        pass
+            after = os.path.getsize(db_path)
+            saved = max(0, before - after)
+            if saved > 1024:
+                print(f"  Compacted {fn}: {before/1024:.1f} KB -> {after/1024:.1f} KB (saved {saved/1024:.1f} KB)")
+        except Exception as exc:
+            print(f"  Skipped SQLite compact for {fn}: {exc}")
+PY
+}
+
+serve_setup_link_direct() {
+    local enc_file="$1"
+    local password="$2"
+    [[ -f "$enc_file" ]] || return 1
+
+    local public_ip=""
+    public_ip="$(curl -4 -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+    [[ -z "$public_ip" ]] && public_ip="$(curl -4 -fsSL --max-time 5 https://ifconfig.me 2>/dev/null || true)"
+    [[ -z "$public_ip" ]] && public_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    public_ip="$(printf '%s' "$public_ip" | tr -d '[:space:]')"
+    [[ -z "$public_ip" ]] && public_ip="<THIS_SERVER_IP>"
+
+    local default_port
+    default_port="$("${PYTHON_BIN}" -c 'import random; print(random.randint(20000, 55000))' 2>/dev/null || echo 38421)"
+    local port="$default_port"
+    prompt_with_default "Port for temporary direct transfer server" "$default_port" port
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( 10#$port < 1024 || 10#$port > 65535 )); then
+        log_warning "Invalid port '${port}'; using ${default_port}."
+        port="$default_port"
+    fi
+
+    local token
+    token="$(openssl rand -hex 16)"
+    local direct_link="http://${public_ip}:${port}/${token}/setup.enc#${password}"
+    local restore_cmd
+    restore_cmd="$(_format_restore_command)"
+
+    draw_header "Direct Transfer Server Active (No Size Limit)"
+    printf '%b🔒 IMPORTANT:%b Keep this link private. The server auto-stops right after 1 download (or 30 min timeout).\n\n' \
+        "${YELLOW}${BOLD}" "${NC}"
+    printf '%b🔗 Direct Setup Link:%b\n' "${BOLD}${LAVENDER}" "${NC}"
+    printf '%b%s%b\n\n' "${GREEN}${BOLD}" "$direct_link" "${NC}"
+    printf '%bOn the target server, run:%b\n' "${BOLD}" "${NC}"
+    printf '  %s\n' "$restore_cmd"
+    printf '  (then paste the Direct Setup Link above)\n\n'
+    printf '%bNOTE:%b If a firewall (e.g. ufw) blocks port %s, temporarily allow it:\n' "${DIM}" "${NC}" "$port"
+    printf '  ufw allow %s/tcp   (remove afterwards with: ufw delete allow %s/tcp)\n\n' "$port" "$port"
+    log_info "Waiting up to 30 minutes for target server to download (press Ctrl+C to stop)..."
+
+    "${PYTHON_BIN}" - "$enc_file" "$port" "$token" <<'PY'
+import http.server, os, socketserver, sys, threading, time
+
+enc_path = sys.argv[1]
+port = int(sys.argv[2])
+token = sys.argv[3]
+allowed_path = f"/{token}/setup.enc"
+file_size = os.path.getsize(enc_path)
+done_event = threading.Event()
+completed = {"ok": False}
+
+class OneShotHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def do_HEAD(self):
+        if self.path != allowed_path:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(file_size))
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path != allowed_path:
+            self.send_response(404)
+            self.end_headers()
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(file_size))
+            self.send_header("Content-Disposition", 'attachment; filename="setup.enc"')
+            self.end_headers()
+            sent = 0
+            with open(enc_path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    sent += len(chunk)
+            if sent == file_size:
+                completed["ok"] = True
+                print(f"\n[ OK ] Transfer complete ({sent} bytes sent to {self.client_address[0]}). Stopping server.")
+                done_event.set()
+        except Exception as exc:
+            print(f"\n[WARN] Client disconnected or error during transfer: {exc}")
+
+class ReuseTCPServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+try:
+    httpd = ReuseTCPServer(("0.0.0.0", port), OneShotHandler)
+except OSError as exc:
+    print(f"[FAIL] Could not bind port {port}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+httpd.timeout = 1.0
+deadline = time.time() + 1800
+try:
+    while not done_event.is_set() and time.time() < deadline:
+        httpd.handle_request()
+except KeyboardInterrupt:
+    print("\n[INFO] Direct transfer server stopped by user.")
+finally:
+    httpd.server_close()
+
+if not completed["ok"]:
+    sys.exit(2)
+PY
+    local srv_rc=$?
+    if (( srv_rc == 0 )); then
+        log_success "Direct transfer finished successfully."
+        return 0
+    fi
+    return 1
+}
+
 _format_restore_command() {
-    local script_base
-    script_base="$(basename "${0:-install.sh}")"
-    if [[ "$script_base" == *.sh && -f "$0" ]]; then
-        printf 'sudo bash %s --restore' "$script_base"
+    if [[ -x "${CLI_BIN}" ]]; then
+        printf 'velorabot restore'
     else
-        printf 'bash <(curl -fsSL https://raw.githubusercontent.com/navidmn56/VeloraBot/main/install.sh) --restore'
+        printf 'bash <(curl -Ls https://raw.githubusercontent.com/%s/%s/install.sh) restore' "${REPO_FULL}" "${BRANCH}"
     fi
 }
 
 create_setup_link() {
-    draw_step "Creating Setup Link"
+    draw_step "Creating Setup Link (Large-DB Ready)"
 
     [[ -d "$INSTALL_DIR" ]] || die "VeloraBot is not installed on this server."
     [[ -f "$CONFIG_FILE" ]] || die "config.py not found."
@@ -2760,29 +3119,86 @@ create_setup_link() {
     command -v openssl >/dev/null 2>&1 || \
         apt-get -o DPkg::Lock::Timeout=120 install -y -qq openssl >/dev/null 2>&1
     command -v openssl >/dev/null 2>&1 || die "openssl is required."
+    command -v rsync >/dev/null 2>&1 || \
+        apt-get -o DPkg::Lock::Timeout=120 install -y -qq rsync >/dev/null 2>&1
+    command -v rsync >/dev/null 2>&1 || die "rsync is required."
 
     stop_service_if_active
 
     local work_dir="$TEMP_ROOT/setup-link"
+    local stage_dir="$work_dir/stage"
     rm -rf "$work_dir"
-    mkdir -p "$work_dir"
+    mkdir -p "$stage_dir/data"
 
-    log_info "Packing data/ and config.py (excluding logs and backup snapshots)..."
-    if ! tar -czf "$work_dir/setup.tar.gz" \
-        --exclude='data/*.log' \
-        --exclude='data/*.log.*' \
-        --exclude='data/backups/*' \
-        -C "$INSTALL_DIR" \
-        data config.py 2>>"$LOG_FILE"; then
+    log_info "Staging data/ and config.py (excluding logs, backups, caches, images)..."
+    if ! rsync -a \
+        --exclude='/logs/' \
+        --exclude='/logs/*' \
+        --exclude='/backups/' \
+        --exclude='/backups/*' \
+        --exclude='/cache/' \
+        --exclude='/cache/*' \
+        --exclude='*.log' \
+        --exclude='*.log.*' \
+        --exclude='*.old' \
+        --exclude='*.tmp' \
+        --exclude='*.bak' \
+        --exclude='*.backup' \
+        --exclude='index.html' \
+        --exclude='qr_*.png' \
+        --exclude='*.png' \
+        --exclude='__pycache__/' \
+        --exclude='*.pyc' \
+        "$DATA_DIR/" "$stage_dir/data/" 2>>"$LOG_FILE"; then
+        if (( SERVICE_WAS_ACTIVE == 1 )); then
+            systemctl start "$SERVICE_NAME" >/dev/null 2>&1 || true
+        fi
+        die "Failed to stage data/ directory."
+    fi
+    cp -a "$CONFIG_FILE" "$stage_dir/config.py"
+
+    log_info "Compacting staged SQLite databases (checkpoint + VACUUM)..."
+    _compact_staged_sqlite "$stage_dir/data" || true
+
+    local staged_size
+    staged_size="$(du -sh "$stage_dir/data" 2>/dev/null | cut -f1)"
+    log_info "Staged data size: ${staged_size:-unknown}"
+    log_info "Top 5 largest staged files:"
+    find "$stage_dir/data" -type f -exec du -h {} + 2>/dev/null | sort -rh | head -n 5 | sed 's/^/    /' || true
+
+    log_info "Compressing archive (gzip -9)..."
+    if ! GZIP=-9 tar -czf "$work_dir/setup.tar.gz" -C "$stage_dir" data config.py 2>>"$LOG_FILE"; then
         if (( SERVICE_WAS_ACTIVE == 1 )); then
             systemctl start "$SERVICE_NAME" >/dev/null 2>&1 || true
         fi
         die "Failed to pack files."
     fi
 
+    local raw_bytes
+    raw_bytes="$(stat -c%s "$work_dir/setup.tar.gz" 2>/dev/null || wc -c < "$work_dir/setup.tar.gz")"
+    if (( NON_INTERACTIVE == 0 )) && (( raw_bytes > 104857600 )) && [[ -f "$stage_dir/data/daily_usage.db" ]]; then
+        local du_bytes
+        du_bytes="$(stat -c%s "$stage_dir/data/daily_usage.db" 2>/dev/null || wc -c < "$stage_dir/data/daily_usage.db")"
+        if (( du_bytes > 52428800 )); then
+            local du_hr
+            du_hr="$(du -h "$stage_dir/data/daily_usage.db" | cut -f1)"
+            log_warning "daily_usage.db is ${du_hr} and the compressed archive exceeds 100 MB."
+            if ask_yes_no "Omit daily_usage.db history to shrink the migration archive? [y/N]: " "n"; then
+                rm -f -- "$stage_dir/data/daily_usage.db" "$work_dir/setup.tar.gz"
+                if ! GZIP=-9 tar -czf "$work_dir/setup.tar.gz" -C "$stage_dir" data config.py 2>>"$LOG_FILE"; then
+                    if (( SERVICE_WAS_ACTIVE == 1 )); then
+                        systemctl start "$SERVICE_NAME" >/dev/null 2>&1 || true
+                    fi
+                    die "Failed to repack files."
+                fi
+                log_info "Repacked without daily_usage.db."
+            fi
+        fi
+    fi
+
     local raw_size
     raw_size="$(du -h "$work_dir/setup.tar.gz" | cut -f1)"
-    log_info "Archive size: $raw_size"
+    log_info "Compressed archive size: $raw_size"
 
     # ─── FIX (SL#2): hex password, no tr/head trimming ───
     local password
@@ -2800,32 +3216,56 @@ create_setup_link() {
         die "Failed to encrypt archive."
     fi
 
-    local enc_size
+    local enc_size enc_bytes
     enc_size="$(du -h "$work_dir/setup.enc" | cut -f1)"
-    log_info "Encrypted size: $enc_size"
+    enc_bytes="$(stat -c%s "$work_dir/setup.enc" 2>/dev/null || wc -c < "$work_dir/setup.enc")"
+    log_info "Encrypted size: $enc_size (${enc_bytes} bytes)"
 
-    log_info "Uploading to temporary file host..."
+    # ─── Preserve local copy BEFORE uploading so it is always safe ───
+    local keep_file="/root/velorabot-setup-$(date +%Y%m%d_%H%M%S).enc"
+    if cp -- "$work_dir/setup.enc" "$keep_file" 2>/dev/null; then
+        chmod 600 "$keep_file"
+        prune_old_setup_archives
+    else
+        keep_file=""
+    fi
+
+    log_info "Uploading to high-capacity temporary file host..."
 
     local upload_url=""
     local host_name=""
     local retention="a few days (host-dependent)"
-    local user_agent="VeloraBot-Installer/1.0 (https://github.com/navidmn56/VeloraBot)"
+    local user_agent="VeloraBot-Installer/2.0 (https://github.com/navidmn56/VeloraBot)"
 
-    if upload_url="$(_try_upload_setup "beacon.host" "https://beacon.host/v1/upload" \
-        -H "User-Agent: ${user_agent}" -F "file=@$work_dir/setup.enc")"; then
-        host_name="beacon.host"
-    elif upload_url="$(_try_upload_setup "x0.at" "https://x0.at/" \
-        -H "User-Agent: ${user_agent}" -F "file=@$work_dir/setup.enc")"; then
-        host_name="x0.at"
-        retention="3 to 100 days (size-dependent)"
-    elif upload_url="$(_try_upload_setup "uguu.se" "https://uguu.se/upload?output=text" \
-        -H "User-Agent: ${user_agent}" -F "files[]=@$work_dir/setup.enc")"; then
-        host_name="uguu.se"
-        retention="3 hours (uguu.se)"
-    elif upload_url="$(_try_upload_setup "litterbox.catbox.moe" "https://litterbox.catbox.moe/resources/internals/api.php" \
+    local lim_litterbox=$((1000 * 1024 * 1024))
+    local lim_bashupload=$((50 * 1024 * 1024 * 1024))
+    local lim_x0=$((500 * 1024 * 1024))
+    local lim_uguu=$((125 * 1024 * 1024))
+    local lim_tmpfiles=$((95 * 1024 * 1024))
+    local lim_beacon=$((20 * 1024 * 1024))
+
+    if (( enc_bytes <= lim_litterbox )) && upload_url="$(_try_upload_setup "litterbox.catbox.moe" "https://litterbox.catbox.moe/resources/internals/api.php" \
         -H "User-Agent: ${user_agent}" -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@$work_dir/setup.enc")"; then
         host_name="litterbox.catbox.moe"
         retention="72 hours"
+    elif (( enc_bytes <= lim_bashupload )) && upload_url="$(_try_upload_bashupload "$work_dir/setup.enc" "$user_agent")"; then
+        host_name="bashupload.com"
+        retention="3 days (1 download)"
+    elif (( enc_bytes <= lim_x0 )) && upload_url="$(_try_upload_setup "x0.at" "https://x0.at/" \
+        -H "User-Agent: ${user_agent}" -F "file=@$work_dir/setup.enc")"; then
+        host_name="x0.at"
+        retention="3 to 100 days (size-dependent)"
+    elif (( enc_bytes <= lim_uguu )) && upload_url="$(_try_upload_setup "uguu.se" "https://uguu.se/upload?output=text" \
+        -H "User-Agent: ${user_agent}" -F "files[]=@$work_dir/setup.enc")"; then
+        host_name="uguu.se"
+        retention="3 hours (uguu.se)"
+    elif (( enc_bytes <= lim_tmpfiles )) && upload_url="$(_try_upload_tmpfiles "$work_dir/setup.enc" "$user_agent")"; then
+        host_name="tmpfiles.org"
+        retention="1 hour (tmpfiles.org)"
+    elif (( enc_bytes <= lim_beacon )) && upload_url="$(_try_upload_setup "beacon.host" "https://beacon.host/v1/upload" \
+        -H "User-Agent: ${user_agent}" -F "file=@$work_dir/setup.enc")"; then
+        host_name="beacon.host"
+        retention="a few days (host-dependent)"
     else
         upload_url=""
     fi
@@ -2845,40 +3285,36 @@ create_setup_link() {
         systemctl start "$SERVICE_NAME" >/dev/null 2>&1 || true
     fi
 
-    # ─── FIX (SL#1): preserve the encrypted file before cleanup ───
-    local keep_file="/root/velorabot-setup-$(date +%Y%m%d_%H%M%S).enc"
-    if cp -- "$work_dir/setup.enc" "$keep_file" 2>/dev/null; then
-        chmod 600 "$keep_file"
-        prune_old_setup_archives
-    else
-        keep_file=""
-    fi
-
     local keep_name restore_cmd
     keep_name="$(basename "${keep_file:-setup.enc}")"
     restore_cmd="$(_format_restore_command)"
 
     if [[ -z "$upload_url" ]]; then
+        if (( NON_INTERACTIVE == 0 )); then
+            log_warning "All external upload hosts failed or rejected this archive size (${enc_size})."
+            if ask_yes_no "Start a temporary direct download link from this server? (No size limit, auto-stops after 1 download) [Y/n]: " "y"; then
+                if serve_setup_link_direct "${keep_file:-$work_dir/setup.enc}" "$password"; then
+                    return 0
+                fi
+            fi
+        fi
+
         draw_header "Upload Failed — Manual Transfer Required"
 
-        log_error "Could not upload to any host (beacon.host / x0.at / uguu.se / litterbox)."
+        log_error "Could not upload to any host (litterbox / bashupload / x0.at / uguu / tmpfiles / beacon.host)."
         printf '\n'
 
         printf '%b📦 Manual Transfer Instructions:%b\n\n' "${BOLD}" "${NC}"
 
         printf '%b1. Archive (encrypted):%b\n' "${BOLD}" "${NC}"
-        printf '   %s\n' "${keep_file:-$work_dir/setup.enc}"
+        printf '   %s (%s)\n' "${keep_file:-$work_dir/setup.enc}" "$enc_size"
         printf '   (a copy is preserved under /root/ if available)\n\n'
 
         printf '%b2. Decryption password:%b\n' "${BOLD}" "${NC}"
         printf '   %b%s%b\n\n' "${GREEN}" "$password" "${NC}"
 
-        printf '%b3. Transfer methods:%b\n' "${BOLD}" "${NC}"
-        printf '   a) Download via scp:\n'
-        printf '      scp root@<this-server>:%s /tmp/\n\n' "${keep_file:-$work_dir/setup.enc}"
-
-        printf '   b) Base64 paste (small archives only):\n'
-        printf '      base64 -w0 %s\n\n' "${keep_file:-$work_dir/setup.enc}"
+        printf '%b3. Transfer via scp:%b\n' "${BOLD}" "${NC}"
+        printf '   scp root@<this-server>:%s /tmp/\n\n' "${keep_file:-$work_dir/setup.enc}"
 
         printf '%b4. On the target server, run (interactive — keeps password out of shell history):%b\n' "${BOLD}" "${NC}"
         printf '   %s\n' "${restore_cmd}"
@@ -2897,8 +3333,8 @@ create_setup_link() {
     printf '%bKeep it secret. Anyone with this link can restore your bot.%b\n\n' \
         "${YELLOW}" "${NC}"
 
-    printf '%b🔗 Setup Link:%b\n' "${BOLD}" "${NC}"
-    printf '%b%s%b\n\n' "${GREEN}" "$setup_link" "${NC}"
+    printf '%b🔗 Setup Link:%b\n' "${BOLD}${LAVENDER}" "${NC}"
+    printf '%b%s%b\n\n' "${GREEN}${BOLD}" "$setup_link" "${NC}"
 
     printf '%bDetails:%b\n' "${BOLD}" "${NC}"
     printf '  Host         : %s\n' "$host_name"
@@ -2943,8 +3379,8 @@ download_and_decrypt_setup() {
         log_success "Local archive loaded."
     else
         log_info "Downloading encrypted archive..."
-        if ! curl -fsSL --max-time 300 \
-            -H "User-Agent: VeloraBot-Installer/1.0" \
+        if ! curl -fsSL --max-time 600 --retry 3 --retry-delay 2 \
+            -H "User-Agent: VeloraBot-Installer/2.0" \
             -o "$work_dir/setup.enc" \
             "$url" 2>>"$LOG_FILE"; then
             die "Failed to download the setup archive from: $url"
@@ -3101,6 +3537,7 @@ restore_from_setup_link() {
     extract_config_values || true
 
     create_systemd_service
+    install_cli_shortcut
 
     if ! start_service_and_check; then
         log_error "Restore completed, but the service failed to start."
@@ -3326,47 +3763,58 @@ stop_service_manual() {
 show_management_panel() {
     while true; do
         clear > /dev/tty 2>/dev/null || true
-        draw_header "VeloraBot Management Panel"
+        draw_banner
 
         local has_install=0
         if [[ -d "${INSTALL_DIR}" && -f "${INSTALL_DIR}/main.py" ]]; then
             has_install=1
         fi
 
+        printf '%b  ╭────────────────────────────────────────────────────────╮%b\n' "${PURPLE_MAIN}" "${NC}"
         if (( has_install == 1 )); then
             read_current_version
-            printf 'Status             : %bInstalled%b\n' "${GREEN}" "${NC}"
-            printf 'Installed version  : %s\n' "${CURRENT_VERSION}"
+            printf '%b  │%b  %-20s : %b● Installed%b\n' "${PURPLE_MAIN}" "${NC}" "Status" "${GREEN}${BOLD}" "${NC}"
             if service_is_active; then
-                printf 'Service            : %bactive%b\n' "${GREEN}" "${NC}"
+                printf '%b  │%b  %-20s : %b● Active%b\n' "${PURPLE_MAIN}" "${NC}" "Service" "${GREEN}${BOLD}" "${NC}"
             else
-                printf 'Service            : %binactive%b\n' "${YELLOW}" "${NC}"
+                printf '%b  │%b  %-20s : %b○ Inactive%b\n' "${PURPLE_MAIN}" "${NC}" "Service" "${YELLOW}${BOLD}" "${NC}"
             fi
+            printf '%b  │%b  %-20s : %b%s%b\n' "${PURPLE_MAIN}" "${NC}" "Commit / Version" "${LAVENDER}" "${CURRENT_VERSION}" "${NC}"
             if watchdog_status; then
-                printf 'Migration Watchdog : %benabled%b\n' "${GREEN}" "${NC}"
+                printf '%b  │%b  %-20s : %b● Enabled%b\n' "${PURPLE_MAIN}" "${NC}" "Migration Watchdog" "${GREEN}" "${NC}"
             else
-                printf 'Migration Watchdog : %bdisabled%b\n' "${DIM}" "${NC}"
+                printf '%b  │%b  %-20s : %b○ Disabled%b\n' "${PURPLE_MAIN}" "${NC}" "Migration Watchdog" "${DIM}" "${NC}"
             fi
-            printf 'Install directory  : %s\n\n' "${INSTALL_DIR}"
-            printf '  %b── General ──%b\n' "${BOLD}" "${NC}"
-            printf '   1) Update to latest version\n'
-            printf '   2) Force re-sync (re-download current version)\n'
-            printf '   3) Edit configuration keys\n'
-            printf '   4) Repair installation\n'
-            printf '   5) Restart service\n'
-            printf '   6) Show recent service logs\n\n'
-            printf '  %b── Backup / Migration ──%b\n' "${BOLD}" "${NC}"
-            printf '   7) %bCreate Setup Link (Backup)%b\n' "${CYAN}" "${NC}"
-            printf '   8) Enable Migration Watchdog\n'
-            printf '   9) Disable Migration Watchdog\n'
-            printf '  10) %bStop Service (Migration)%b\n\n' "${YELLOW}" "${NC}"
-            printf '  q) Quit\n'
+            printf '%b  │%b  %-20s : %b%s%b\n' "${PURPLE_MAIN}" "${NC}" "Install Path" "${DIM}" "${INSTALL_DIR}" "${NC}"
+            printf '%b  │%b  %-20s : %bvelorabot%b\n' "${PURPLE_MAIN}" "${NC}" "CLI Shortcut" "${ORCHID}${BOLD}" "${NC}"
+            printf '%b  ╰────────────────────────────────────────────────────────╯%b\n\n' "${PURPLE_MAIN}" "${NC}"
+
+            printf '  %b── Bot & Configuration ──%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
+            printf '  %b 1)%b Update to latest version\n' "${ORCHID}" "${NC}"
+            printf '  %b 2)%b Force re-sync (re-download current version)\n' "${ORCHID}" "${NC}"
+            printf '  %b 3)%b Edit configuration keys\n' "${ORCHID}" "${NC}"
+            printf '  %b 4)%b Repair & fix permissions\n\n' "${ORCHID}" "${NC}"
+
+            printf '  %b── Service Control ──%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
+            printf '  %b 5)%b Start / Restart service\n' "${ORCHID}" "${NC}"
+            printf '  %b 6)%b Stop service (Migration)\n' "${ORCHID}" "${NC}"
+            printf '  %b 7)%b View service logs\n\n' "${ORCHID}" "${NC}"
+
+            printf '  %b── Backup & Migration ──%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
+            printf '  %b 8)%b %bCreate Setup Link (Backup)%b\n' "${ORCHID}" "${NC}" "${LAVENDER}" "${NC}"
+            printf '  %b 9)%b %bRestore from Setup Link%b\n' "${ORCHID}" "${NC}" "${LAVENDER}" "${NC}"
+            printf '  %b10)%b Enable Migration Watchdog\n' "${ORCHID}" "${NC}"
+            printf '  %b11)%b Disable Migration Watchdog\n\n' "${ORCHID}" "${NC}"
+
+            printf '  %b 0)%b Exit\n' "${DIM}" "${NC}"
         else
-            printf 'Status             : %bNot installed%b\n' "${YELLOW}" "${NC}"
-            printf 'Install directory  : %s\n\n' "${INSTALL_DIR}"
-            printf '   1) Install VeloraBot\n'
-            printf '   2) %bRestore from Setup Link%b\n' "${CYAN}" "${NC}"
-            printf '   q) Quit\n'
+            printf '%b  │%b  %-20s : %b○ Not Installed%b\n' "${PURPLE_MAIN}" "${NC}" "Status" "${YELLOW}${BOLD}" "${NC}"
+            printf '%b  │%b  %-20s : %b%s%b\n' "${PURPLE_MAIN}" "${NC}" "Install Path" "${DIM}" "${INSTALL_DIR}" "${NC}"
+            printf '%b  ╰────────────────────────────────────────────────────────╯%b\n\n' "${PURPLE_MAIN}" "${NC}"
+
+            printf '  %b 1)%b %bFresh Install VeloraBot%b\n' "${ORCHID}" "${NC}" "${WHITE}${BOLD}" "${NC}"
+            printf '  %b 2)%b %bRestore from Setup Link (Migrate)%b\n\n' "${ORCHID}" "${NC}" "${LAVENDER}" "${NC}"
+            printf '  %b 0)%b Exit\n' "${DIM}" "${NC}"
         fi
         printf '\n'
 
@@ -3402,36 +3850,46 @@ show_management_panel() {
                 if (( has_install == 1 )); then REPAIR_ONLY=1; return 0; fi ;;
             5)
                 if (( has_install == 1 )); then
-                    log_info "Restarting ${SERVICE_NAME}..."
+                    log_info "Starting / restarting ${SERVICE_NAME}..."
                     systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || true
                     sleep 3
-                    if service_is_active; then log_success "Service restarted."
-                    else log_error "Service failed to restart."; fi
+                    if service_is_active; then log_success "Service is active."
+                    else log_error "Service failed to start."; fi
                     local _d=""; read_tty "Press Enter to continue..." _d || true
                 fi ;;
             6)
                 if (( has_install == 1 )); then
-                    journalctl -u "${SERVICE_NAME}" -n 50 --no-pager || true
+                    stop_service_manual || true
                     local _d=""; read_tty "Press Enter to continue..." _d || true
                 fi ;;
             7)
-                if (( has_install == 1 )); then SCRIPT_MODE="backup-link"; return 0; fi ;;
+                if (( has_install == 1 )); then
+                    journalctl -u "${SERVICE_NAME}" -n 50 --no-pager || true
+                    local _d=""; read_tty "Press Enter to continue..." _d || true
+                fi ;;
             8)
+                if (( has_install == 1 )); then SCRIPT_MODE="backup-link"; return 0; fi ;;
+            9)
+                if (( has_install == 1 )); then
+                    local link=""
+                    if read_setup_link_from_tty link; then
+                        RESTORE_LINK="$link"; SCRIPT_MODE="restore"
+                        return 0
+                    else
+                        log_warning "No link provided."
+                    fi
+                fi ;;
+            10)
                 if (( has_install == 1 )); then
                     enable_migration_watchdog || true
                     local _d=""; read_tty "Press Enter to continue..." _d || true
                 fi ;;
-            9)
+            11)
                 if (( has_install == 1 )); then
                     disable_migration_watchdog || true
                     local _d=""; read_tty "Press Enter to continue..." _d || true
                 fi ;;
-            10)
-                if (( has_install == 1 )); then
-                    stop_service_manual || true
-                    local _d=""; read_tty "Press Enter to continue..." _d || true
-                fi ;;
-            q|Q|quit|exit) log_info "Exiting."; exit 0 ;;
+            0|q|Q|quit|exit) log_info "Exiting."; exit 0 ;;
             *) log_warning "Invalid option." ;;
         esac
     done
@@ -4026,6 +4484,7 @@ fresh_install() {
 
     fix_permissions
     create_systemd_service
+    install_cli_shortcut
 
     if ! start_service_and_check; then
         die "Fresh installation completed, but the service failed to start."
@@ -4132,6 +4591,7 @@ update_existing() {
 
     fix_permissions
     create_systemd_service
+    install_cli_shortcut
     unmask_service_after_update
 
     if ! start_service_and_check; then
@@ -4271,6 +4731,7 @@ repair_only() {
     validate_python_source
     fix_permissions
     create_systemd_service
+    install_cli_shortcut
     unmask_service_after_update
 
     if ! start_service_and_check; then
@@ -4311,11 +4772,15 @@ show_final_summary() {
         log_warning "Service status: inactive"
     fi
 
-    printf '\n%s\n' "Useful commands:"
-    printf '  systemctl status %s\n'  "${SERVICE_NAME}"
-    printf '  systemctl restart %s\n' "${SERVICE_NAME}"
-    printf '  systemctl stop %s\n'    "${SERVICE_NAME}"
-    printf '  journalctl -u %s -f\n\n' "${SERVICE_NAME}"
+    printf '\n%bCLI Shortcut & Useful Commands:%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
+    printf '  %bvelorabot%b              # Open interactive management panel\n' "${ORCHID}" "${NC}"
+    printf '  %bvelorabot update%b       # Update to latest version\n' "${ORCHID}" "${NC}"
+    printf '  %bvelorabot config%b       # Edit config.py keys\n' "${ORCHID}" "${NC}"
+    printf '  %bvelorabot backup%b       # Create Setup Link (backup/migration)\n' "${ORCHID}" "${NC}"
+    printf '  %bvelorabot restore%b      # Restore from Setup Link\n' "${ORCHID}" "${NC}"
+    printf '  %bvelorabot repair%b       # Repair & fix permissions\n' "${ORCHID}" "${NC}"
+    printf '  %bvelorabot logs%b         # Follow live service logs\n' "${ORCHID}" "${NC}"
+    printf '  systemctl status|restart|stop %s\n\n' "${SERVICE_NAME}"
 
     if [[ -n "${BACKUP_DIR}" && -d "${BACKUP_DIR}" ]]; then
         printf 'Latest backup    : %s\n\n' "${BACKUP_DIR}"
@@ -4331,19 +4796,51 @@ show_final_summary() {
 main() {
     initialize_logging
     parse_arguments "$@"
+
+    # Quick local service commands (Sanaei-style, no lock/apt/GitHub needed)
+    case "${SCRIPT_MODE}" in
+        svc-start)
+            check_root
+            systemctl start "${SERVICE_NAME}" && log_success "${SERVICE_NAME} started." || die "Failed to start ${SERVICE_NAME}."
+            return 0 ;;
+        svc-stop)
+            check_root
+            systemctl stop "${SERVICE_NAME}" && log_success "${SERVICE_NAME} stopped." || die "Failed to stop ${SERVICE_NAME}."
+            return 0 ;;
+        svc-restart)
+            check_root
+            systemctl restart "${SERVICE_NAME}" && log_success "${SERVICE_NAME} restarted." || die "Failed to restart ${SERVICE_NAME}."
+            return 0 ;;
+        svc-status)
+            systemctl status "${SERVICE_NAME}" --no-pager || true
+            return 0 ;;
+        svc-log|svc-logs)
+            journalctl -u "${SERVICE_NAME}" -n 100 -f
+            return 0 ;;
+    esac
+
     open_tty
 
     if (( NON_INTERACTIVE == 0 )); then
         clear > /dev/tty 2>/dev/null || true
+        draw_banner
+    else
+        draw_header "VeloraBot Installer / Updater"
     fi
-
-    draw_header "VeloraBot Installer / Updater"
-    printf 'Repository: %s\n\n' "${REPO_URL}"
+    printf '  %bRepository:%b %s\n\n' "${LAVENDER}" "${NC}" "${REPO_URL}"
 
     log_info "Installer started."
     log_info "Requested mode: ${SCRIPT_MODE}"
 
     check_root
+
+    # Direct local config editor without GitHub download
+    if [[ "${SCRIPT_MODE}" == "config" ]]; then
+        [[ -f "${CONFIG_FILE}" ]] || die "config.py not found at ${CONFIG_FILE}."
+        edit_all_config_keys
+        return 0
+    fi
+
     acquire_lock
     check_operating_system
 

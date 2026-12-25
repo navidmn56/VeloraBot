@@ -12,15 +12,22 @@ logger = logging.getLogger(__name__)
 
 TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 
-DATA_DIR = "data"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
 LOGS_DIR = os.path.join(DATA_DIR, "logs")
 DEBUG_LOG_FILE = os.path.join(LOGS_DIR, "debug.log")
-if not os.path.exists(DATA_DIR):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    logger.info(f"Created data folder {DATA_DIR}")
-if not os.path.exists(LOGS_DIR):
-    os.makedirs(LOGS_DIR, exist_ok=True)
-    logger.info(f"Created logs folder {LOGS_DIR}")
+try:
+    if not os.path.exists(DATA_DIR):
+        os.makedirs(DATA_DIR, exist_ok=True)
+        logger.info(f"Created data folder {DATA_DIR}")
+except OSError as exc:
+    logger.warning(f"Could not create data folder {DATA_DIR}: {exc}")
+try:
+    if not os.path.exists(LOGS_DIR):
+        os.makedirs(LOGS_DIR, exist_ok=True)
+        logger.info(f"Created logs folder {LOGS_DIR}")
+except OSError as exc:
+    logger.warning(f"Could not create logs folder {LOGS_DIR}: {exc}")
 
 DB_FILES = {
     'users': os.path.join(DATA_DIR, "users.json"),

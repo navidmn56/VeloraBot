@@ -500,6 +500,11 @@ from routers.admin_growth import (
     set_bot as set_admin_growth_bot,
     admin_growth_hub,
 )
+from routers.admin_emojis import (
+    router as admin_emojis_router,
+    set_bot as set_admin_emojis_bot,
+    admin_emoji_sticker_menu,
+)
 
 
 def set_bot_for_all_routers(bot: Bot):
@@ -523,6 +528,7 @@ def set_bot_for_all_routers(bot: Bot):
     set_admin_tasks_bot(bot)
     set_admin_updater_bot(bot)
     set_admin_growth_bot(bot)
+    set_admin_emojis_bot(bot)
 
 
 __all__ = [
@@ -543,6 +549,9 @@ __all__ = [
     "admin_growth_router",
     "set_admin_growth_bot",
     "admin_growth_hub",
+    "admin_emojis_router",
+    "set_admin_emojis_bot",
+    "admin_emoji_sticker_menu",
     "bot_update_menu",
     "bot_update_now",
     "bot_update_force",

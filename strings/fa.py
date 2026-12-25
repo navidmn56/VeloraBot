@@ -1670,7 +1670,7 @@ STRINGS = {
     'i18n_sms_expiry_window': '⏱ پنجرهٔ انقضا: {0} دقیقه',
     'i18n_sms_webhook_token': '🔑 توکن وب‌هوک',
     'i18n_sms_message_history': '📋 تاریخچهٔ پیامک‌ها',
-    'i18n_sms_setup_guide': '📱 راهنمای راه‌اندازی برنامه',
+    'i18n_sms_setup_guide': '☁️ راهنمای تانل و SMS',
     'i18n_sms_back_to_admin': '🔙 بازگشت به پنل ادمین',
     'i18n_broadcast_test_sending': '⏳ در حال ارسال تست...',
     'i18n_broadcast_test_message': '📢 <b>تست پیام همگانی</b>\n\n✅ اگر این پیام را می‌بینید، سیستم پیام همگانی کار می‌کند!\n\n<i>این یک پیام تست است.</i>',

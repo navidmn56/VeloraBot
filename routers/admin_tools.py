@@ -2410,6 +2410,11 @@ async def restore_from_backup(backup_file: str, restore_panel: bool = False) -> 
         
         configs_pool.clear()
         configs_pool.update(backup_configs)
+        try:
+            from emoji_sticker_system import apply_emoji_sticker_overrides_from_configs
+            apply_emoji_sticker_overrides_from_configs(configs_pool)
+        except Exception as _emj_err:
+            logger.warning(f"⚠️ Error applying emoji/sticker overrides after restore: {_emj_err}")
         logger.info(f"✅ {result['restored_configs']} config restored")
         logger.info('📦 Restoring ready-made packages...')
         backup_ready = data.get('ready_packages', {})

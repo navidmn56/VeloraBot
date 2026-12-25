@@ -55,6 +55,8 @@ from ping_utils import smart_ping
 from emoji_sticker_system import (
     PREMIUM_EMOJI_IDS,
     STICKER_IDS,
+    apply_emoji_sticker_overrides_from_configs,
+    get_start_reaction_emoji,
     install_premium_emoji_middleware,
     premium_emoji as _premium_emoji,
     send_sticker as _send_sticker,
@@ -414,6 +416,7 @@ from routers import (
     admin_broadcast_start,
     broadcast_type_selected,
     admin_growth_router,
+    admin_emojis_router,
     admin_growth_hub,
     advanced_search_users,
     format_search_results_text,
@@ -566,6 +569,7 @@ dp.include_router(search_router)
 dp.include_router(admin_test_router)
 dp.include_router(admin_shop_router)
 dp.include_router(admin_growth_router)
+dp.include_router(admin_emojis_router)
 dp.include_router(admin_packages_router)
 dp.include_router(admin_tools_router)
 dp.include_router(ai_purchase_advisor_router)
@@ -1317,6 +1321,11 @@ def load_ready_packages():
         
 def _sync_app_state_after_load():
     load_ai_usage_from_configs()
+    try:
+        apply_emoji_sticker_overrides_from_configs(configs_pool)
+        logger.info("🎨 Emoji & sticker overrides applied from database")
+    except Exception as _emj_err:
+        logger.warning(f"⚠️ Error applying emoji/sticker overrides: {_emj_err}")
     ai_settings = configs_pool.get('ai_settings', {})
     enabled = ai_settings.get('button_enabled', True)
     set_ai_button_enabled(enabled)
@@ -1721,9 +1730,10 @@ async def cmd_start(message: Message):
     if not message.from_user:
         return
     user_id = message.from_user.id
-    if START_REACTION_EMOJI:
+    _start_react = get_start_reaction_emoji()
+    if _start_react:
         try:
-            await message.react([ReactionTypeEmoji(emoji=START_REACTION_EMOJI)])
+            await message.react([ReactionTypeEmoji(emoji=_start_react)])
         except Exception as e:
             logger.debug(f"Error recording start reaction: {e}")
     await auto_pause_user_ticket_if_active(user_id)
@@ -4586,6 +4596,11 @@ def get_admin_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
         ),
         _row(
             InlineKeyboardButton(text=t('task_manager_btn', lang), callback_data="admin_task_manager", style="primary"),
+            InlineKeyboardButton(
+                text="🎨 ایموجی و استیکر" if lang == "fa" else "🎨 Emojis & Stickers",
+                callback_data="admin_emoji_sticker_menu",
+                style="primary",
+            ),
         ),
 
         # ─── بکاپ، دیتابیس و نگهداری ───
@@ -6988,6 +7003,30 @@ async def handle_admin_special_states(message: Message, user_state: dict):
             ]])
             await message.reply(t('cancelled_68c51319f6', lang), reply_markup=kb)
             return
+        elif any(
+            user_state.get(k)
+            for k in (
+                'awaiting_emoji_edit',
+                'awaiting_sticker_edit',
+                'awaiting_emoji_search',
+                'awaiting_start_reaction_edit',
+            )
+        ):
+            for k in (
+                'awaiting_emoji_edit',
+                'awaiting_sticker_edit',
+                'awaiting_emoji_search',
+                'awaiting_start_reaction_edit',
+            ):
+                user_state.pop(k, None)
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="🔙 بازگشت" if lang == "fa" else "🔙 Back",
+                    callback_data="admin_emoji_sticker_menu",
+                )
+            ]])
+            await message.reply(t('cancelled_68c51319f6', lang), reply_markup=kb)
+            return
         else:
             await message.reply(
                 t('i18n_admin_cancel_help', lang)
@@ -7033,7 +7072,7 @@ async def handle_admin_special_states(message: Message, user_state: dict):
 @dp.callback_query(F.data == "admin_panel")
 @admin_only(message='⛔ دسترسی محدود!', return_answer=False, on_denied=lambda callback: logger.warning(f"Unauthorized access to the admin panel by user {callback.from_user.id}"))
 async def admin_panel(callback: CallbackQuery):
-    version = "v1.9.10"
+    version = "v1.10.0"
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     logger.info('admin entered panel management')

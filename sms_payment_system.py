@@ -1397,6 +1397,32 @@ class SMSPaymentManager:
     def get_public_url(self) -> str:
         return str(self._get_settings().get("public_url", ""))
 
+    def set_public_url(self, raw_url: str) -> Tuple[bool, str]:
+        """Validate, normalize, and persist the public Cloudflare Tunnel webhook URL."""
+        cleaned = str(raw_url or "").strip()
+        if not cleaned:
+            cfg = self._get_settings()
+            cfg["public_url"] = ""
+            self._save_settings()
+            return True, ""
+
+        if not cleaned.startswith(("http://", "https://")):
+            return False, "آدرس باید با https:// یا http:// شروع شود."
+
+        from urllib.parse import urlparse, urlunparse
+        parsed = urlparse(cleaned)
+        if not parsed.netloc or any(ch.isspace() for ch in cleaned):
+            return False, "فرمت آدرس وب‌هوک نامعتبر است."
+
+        path = (parsed.path or "").rstrip("/")
+        if not path:
+            path = "/api/sms-webhook"
+        normalized = urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
+        cfg = self._get_settings()
+        cfg["public_url"] = normalized
+        self._save_settings()
+        return True, normalized
+
     def get_allowed_senders(self) -> List[str]:
         saved = self._get_settings().get("allowed_senders", [])
         if not isinstance(saved, list):
@@ -1957,15 +1983,19 @@ def get_admin_sms_settings_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
     )
     mode_btn = t('i18n_sms_mode_test' if test_mode else 'i18n_sms_mode_live', lang)
     senders_btn = (
-        f"📱 فرستنده‌های مجاز ({senders_cnt})"
+        f"📱 فرستنده‌ها ({senders_cnt})"
         if lang == "fa"
-        else f"📱 Allowed Senders ({senders_cnt})"
+        else f"📱 Senders ({senders_cnt})"
     )
+    url_btn = "🌐 آدرس دامنه" if lang == "fa" else "🌐 Webhook URL"
 
     buttons = [
         [InlineKeyboardButton(text=status_btn, callback_data="sms_toggle_enabled")],
         [InlineKeyboardButton(text=mode_btn, callback_data="sms_toggle_test_mode")],
-        [InlineKeyboardButton(text=senders_btn, callback_data="sms_senders_menu")],
+        [
+            InlineKeyboardButton(text=senders_btn, callback_data="sms_senders_menu"),
+            InlineKeyboardButton(text=url_btn, callback_data="sms_set_public_url"),
+        ],
         [
             InlineKeyboardButton(text=t('i18n_sms_expiry_window', lang, fa_parts=lambda: (f'{window}',), en_parts=lambda: (f'{window}',)), callback_data="sms_cycle_window"),
             InlineKeyboardButton(text=t('i18n_sms_webhook_token', lang), callback_data="sms_view_token")
@@ -1989,6 +2019,7 @@ def register_sms_payment_handlers(dp, main_module):
         st = main_module.user_states.get(admin_id)
         if isinstance(st, dict):
             st.pop("awaiting_sms_sender_add", None)
+            st.pop("awaiting_sms_public_url", None)
             if not st:
                 main_module.user_states.pop(admin_id, None)
 
@@ -2295,52 +2326,367 @@ def register_sms_payment_handlers(dp, main_module):
         text, markup = _build_token_security_view(reveal_token=False, reveal_hmac=False)
         await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
 
+    def _build_sms_guide_view(tab: str, lang: str) -> Tuple[str, InlineKeyboardMarkup]:
+        is_en = lang == "en"
+        if tab not in ("overview", "tunnel", "app", "test"):
+            tab = "overview"
+
+        host = html.escape(str(sms_payment_manager.get_webhook_host() or "127.0.0.1"))
+        port = sms_payment_manager.get_webhook_port()
+        public_url = sms_payment_manager.get_public_url().strip()
+        example_url = html.escape(public_url or "https://sms.yourdomain.com/api/sms-webhook")
+        health_url = (
+            html.escape(public_url.rstrip("/") + "/health")
+            if public_url.rstrip("/").endswith("/api/sms-webhook")
+            else html.escape((public_url.rstrip("/") if public_url else "https://sms.yourdomain.com") + "/api/sms-webhook/health")
+        )
+        enabled = sms_payment_manager.is_enabled()
+        test_mode = sms_payment_manager.is_test_mode()
+        hmac_on = sms_payment_manager.is_hmac_enabled()
+        senders_cnt = len(sms_payment_manager.get_allowed_senders())
+        token_masked = html.escape(_mask_secret(sms_payment_manager.get_secret_token()))
+
+        if tab == "overview":
+            if is_en:
+                text = (
+                    "☁️ <b>SMS Auto-Pay &amp; Cloudflare Tunnel Guide</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    "<blockquote>📱 <b>Android Phone</b> ➔ ☁️ <b>Cloudflare Tunnel (HTTPS)</b>\n"
+                    f"➔ 🖥️ <code>{host}:{port}</code> ➔ 🤖 <b>VeloraBot</b></blockquote>\n\n"
+                    "<b>📋 Live Readiness Checklist:</b>\n"
+                    f"• {'🟢' if enabled else '🔴'} <b>Webhook Server:</b> {'Active' if enabled else 'Disabled'}\n"
+                    f"• {'🧪' if test_mode else '⚡'} <b>Mode:</b> {'Test (safe simulation)' if test_mode else 'Live auto-approve'}\n"
+                    f"• {'🟢' if public_url else '🟡'} <b>Public URL:</b> {f'<code>{html.escape(public_url)}</code>' if public_url else '<i>Not set yet</i>'}\n"
+                    f"• {'🟢' if senders_cnt > 0 else '⚠️'} <b>Allowed Senders:</b> {senders_cnt}"
+                    + (" <i>(required!)</i>" if senders_cnt == 0 else "")
+                    + f"\n• {'🟢' if hmac_on else '🟡'} <b>HMAC-SHA256:</b> {'Enabled' if hmac_on else 'Optional (recommended)'}\n\n"
+                    "<b>🚀 Recommended Setup Order:</b>\n"
+                    "<b>1.</b> Open <b>☁️ 1. Cloudflare Tunnel</b> and connect your domain to "
+                    f"<code>http://{host}:{port}</code>.\n"
+                    "<b>2.</b> Save your public URL using <b>🌐 Webhook URL</b>.\n"
+                    "<b>3.</b> Add your bank sender ID and configure <b>📱 2. Phone App</b>.\n"
+                    "<b>4.</b> Run <b>🧪 3. Test &amp; Fix</b> while in Test mode before going Live."
+                )
+            else:
+                text = (
+                    "☁️ <b>راهنمای پرداخت پیامکی و تانل کلادفلر</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    "<blockquote>📱 <b>گوشی اندروید</b> ➔ ☁️ <b>تانل کلادفلر (HTTPS)</b>\n"
+                    f"➔ 🖥️ <code>{host}:{port}</code> ➔ 🤖 <b>VeloraBot</b></blockquote>\n\n"
+                    "<b>📋 چک‌لیست وضعیت فعلی ربات:</b>\n"
+                    f"• {'🟢' if enabled else '🔴'} <b>سرور وب‌هوک:</b> {'فعال' if enabled else 'غیرفعال'}\n"
+                    f"• {'🧪' if test_mode else '⚡'} <b>حالت کاری:</b> {'آزمایشی (امن)' if test_mode else 'تأیید خودکار زنده'}\n"
+                    f"• {'🟢' if public_url else '🟡'} <b>آدرس عمومی:</b> {f'<code>{html.escape(public_url)}</code>' if public_url else '<i>هنوز ثبت نشده</i>'}\n"
+                    f"• {'🟢' if senders_cnt > 0 else '⚠️'} <b>فرستنده‌های مجاز:</b> {senders_cnt} مورد"
+                    + (" <i>(الزامی!)</i>" if senders_cnt == 0 else "")
+                    + f"\n• {'🟢' if hmac_on else '🟡'} <b>امضای HMAC-SHA256:</b> {'فعال' if hmac_on else 'پیشنهادی (غیرفعال)'}\n\n"
+                    "<b>🚀 ترتیب راه‌اندازی در ۴ قدم:</b>\n"
+                    "<b>۱.</b> از تب <b>☁️ ۱. تانل کلادفلر</b>، دامنه را به "
+                    f"<code>http://{host}:{port}</code> وصل کنید.\n"
+                    "<b>۲.</b> آدرس نهایی را در <b>🌐 ثبت/تغییر آدرس وب‌هوک</b> ذخیره کنید.\n"
+                    "<b>۳.</b> فرستنده پیامک بانک را ثبت و طبق تب <b>📱 ۲. اپ گوشی</b> تنظیم کنید.\n"
+                    "<b>۴.</b> در حالت آزمایشی از تب <b>🧪 ۳. تست و عیب‌یابی</b> تست بگیرید."
+                )
+        elif tab == "tunnel":
+            if is_en:
+                text = (
+                    "☁️ <b>Step 1 — Cloudflare Tunnel Setup</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    "<b>1) Create the Tunnel</b>\n"
+                    "Open <code>one.dash.cloudflare.com</code> → <b>Networks → Tunnels → Create a tunnel → Cloudflared</b>, name it <code>velorabot-sms</code>, and copy the install token command.\n\n"
+                    "<b>2) Install &amp; Run cloudflared on Your Server</b>\n"
+                    "<pre><code class=\"language-bash\">curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb\n"
+                    "sudo dpkg -i cloudflared.deb\n"
+                    "sudo cloudflared service install YOUR_CF_TUNNEL_TOKEN</code></pre>\n\n"
+                    "<b>3) Map Public Hostname</b>\n"
+                    "In the tunnel's <b>Public Hostname</b> tab:\n"
+                    "• <b>Subdomain / Domain:</b> <code>sms.yourdomain.com</code>\n"
+                    "• <b>Service Type:</b> <code>HTTP</code>\n"
+                    f"• <b>URL:</b> <code>{host}:{port}</code>\n"
+                    "• <b>Path (optional):</b> <code>/api/sms-webhook</code>\n\n"
+                    "<blockquote expandable>🔒 <b>ARM64 &amp; Security Note</b>\n"
+                    "• On ARM64 servers replace <code>amd64</code> with <code>arm64</code>.\n"
+                    "• Check service status: <code>sudo systemctl status cloudflared</code>\n"
+                    f"• Keep port <code>{port}</code> closed in your firewall! It listens only on <code>{host}</code>; Cloudflare Tunnel handles HTTPS securely with no open inbound ports.</blockquote>"
+                )
+            else:
+                text = (
+                    "☁️ <b>گام ۱ — راه‌اندازی تانل کلادفلر (Cloudflare Tunnel)</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    "<b>۱) ساخت تانل در پنل کلادفلر</b>\n"
+                    "وارد <code>one.dash.cloudflare.com</code> شوید ← مسیر <b>Networks ← Tunnels ← Create a tunnel ← Cloudflared</b>، نام <code>velorabot-sms</code> را بگذارید و توکن نصب را کپی کنید.\n\n"
+                    "<b>۲) نصب و اجرای سرویس روی سرور ربات</b>\n"
+                    "<pre><code class=\"language-bash\">curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb\n"
+                    "sudo dpkg -i cloudflared.deb\n"
+                    "sudo cloudflared service install YOUR_CF_TUNNEL_TOKEN</code></pre>\n\n"
+                    "<b>۳) اتصال دامنه (Public Hostname)</b>\n"
+                    "• <b>Subdomain / Domain:</b> مثلاً <code>sms.yourdomain.com</code>\n"
+                    "• <b>Service Type:</b> <code>HTTP</code>\n"
+                    f"• <b>URL:</b> <code>{host}:{port}</code>\n"
+                    "• <b>Path (اختیاری):</b> <code>/api/sms-webhook</code>\n\n"
+                    "<blockquote expandable>🔒 <b>نکته سرور ARM64 و امنیت</b>\n"
+                    "• در سرورهای ARM64 به‌جای <code>amd64</code> از <code>arm64</code> استفاده کنید.\n"
+                    "• بررسی وضعیت سرویس: <code>sudo systemctl status cloudflared</code>\n"
+                    f"• پورت <code>{port}</code> را در فایروال باز نکنید! وب‌هوک فقط روی <code>{host}</code> گوش می‌دهد و تانل کلادفلر ارتباط HTTPS امن را برقرار می‌کند.</blockquote>"
+                )
+        elif tab == "app":
+            if is_en:
+                text = (
+                    "📱 <b>Step 2 — Android SMS Forwarder Setup</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    "<b>Before you start:</b>\n"
+                    "• Add your bank's exact sender ID under <b>Allowed Senders</b>.\n"
+                    "• Enable <b>HMAC-SHA256</b> under <b>Webhook Token</b> (recommended).\n\n"
+                    "<b>Webhook Settings in SMS Forwarder:</b>\n"
+                    f"• <b>URL:</b> <code>{example_url}</code>\n"
+                    "• <b>Method:</b> <code>POST</code>\n"
+                    "• <b>Store failed messages for retry:</b> <code>ON</code>\n"
+                    "• <b>Sign with HMAC-SHA-256:</b> <code>ON</code> <i>(header: <code>X-Signature</code>)</i>\n\n"
+                    "<b>Headers:</b>\n"
+                    f"<pre>X-Secret-Token: YOUR_FULL_TOKEN ({token_masked})\n"
+                    "Content-Type: application/json</pre>\n"
+                    "<b>JSON Body Template:</b>\n"
+                    "<pre><code class=\"language-json\">{\"sender\":\"%from%\",\"message\":\"%text%\",\"received_at\":\"%receivedStamp%\"}</code></pre>\n\n"
+                    "<blockquote expandable>🔋 <b>Android Background Tip</b>\n"
+                    "Set Battery Usage to <b>Unrestricted</b> for SMS Forwarder, allow SMS permission, and lock the app in Recents so Android doesn't kill it while the screen is off.</blockquote>"
+                )
+            else:
+                text = (
+                    "📱 <b>گام ۲ — تنظیم اپلیکیشن گوشی (SMS Forwarder)</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    "<b>پیش‌نیازها در پنل ادمین:</b>\n"
+                    "• شماره یا نام دقیق فرستنده بانک را در <b>فرستنده‌های مجاز</b> ثبت کنید.\n"
+                    "• از بخش <b>توکن و HMAC</b>، توکن کامل و کلید HMAC-SHA256 را کپی کنید.\n\n"
+                    "<b>تنظیمات وب‌هوک در اپلیکیشن گوشی:</b>\n"
+                    f"• <b>آدرس (URL):</b> <code>{example_url}</code>\n"
+                    "• <b>متد (Method):</b> <code>POST</code>\n"
+                    "• <b>Store failed messages for retry:</b> <code>روشن (ON)</code>\n"
+                    "• <b>Sign with HMAC-SHA-256:</b> <code>روشن (ON)</code> <i>(در هدر <code>X-Signature</code>)</i>\n\n"
+                    "<b>هدرها (Headers):</b>\n"
+                    f"<pre>X-Secret-Token: YOUR_FULL_TOKEN ({token_masked})\n"
+                    "Content-Type: application/json</pre>\n"
+                    "<b>بدنه پیام (JSON Payload):</b>\n"
+                    "<pre><code class=\"language-json\">{\"sender\":\"%from%\",\"message\":\"%text%\",\"received_at\":\"%receivedStamp%\"}</code></pre>\n\n"
+                    "<blockquote expandable>🔋 <b>نکته مهم برای جلوگیری از خوابیدن برنامه</b>\n"
+                    "در تنظیمات اندروید، مصرف باتری برنامه SMS Forwarder را روی <b>بدون محدودیت (Unrestricted)</b> بگذارید و دسترسی پیامک را دائمی کنید تا در خاموشی صفحه پیامک‌ها فوری ارسال شوند.</blockquote>"
+                )
+        else:  # test
+            if is_en:
+                text = (
+                    "🧪 <b>Step 3 — Health Check &amp; Troubleshooting</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    "<b>1) Local Server Check (on VPS):</b>\n"
+                    f"<pre><code class=\"language-bash\">curl -s http://{host}:{port}/api/sms-webhook/health</code></pre>\n"
+                    "<b>2) Public Cloudflare Tunnel Check:</b>\n"
+                    f"<pre><code class=\"language-bash\">curl -s {health_url}</code></pre>\n"
+                    "<i>Expected response:</i> <code>{\"status\": \"ok\", ...}</code>\n\n"
+                    "<b>3) Safe Go-Live Checklist:</b>\n"
+                    "• Keep <b>Test Mode ON</b> and send a sample bank SMS.\n"
+                    "• Check <b>SMS History</b>; if sender was blocked, tap <b>Add Sender</b>.\n"
+                    "• Once matched cleanly in Test Mode, switch to <b>Live Mode</b>.\n\n"
+                    "<blockquote expandable>🛠️ <b>Common Error Codes</b>\n"
+                    "• <b>HTTP 401:</b> Wrong <code>X-Secret-Token</code> or invalid <code>X-Signature</code> (HMAC).\n"
+                    "• <b>HTTP 503:</b> SMS Auto-Pay is disabled in this admin menu.\n"
+                    "• <b>HTTP 502 / Error 1033:</b> <code>cloudflared</code> is down or wrong local port.\n"
+                    "• <b>unparsed:</b> Sender ID not added to Allowed Senders or non-bank SMS.</blockquote>"
+                )
+            else:
+                text = (
+                    "🧪 <b>گام ۳ — تست اتصال و عیب‌یابی سریع</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    "<b>۱) تست سرور لوکال (داخل SSH سرور):</b>\n"
+                    f"<pre><code class=\"language-bash\">curl -s http://{host}:{port}/api/sms-webhook/health</code></pre>\n"
+                    "<b>۲) تست عمومی از طریق تانل کلادفلر:</b>\n"
+                    f"<pre><code class=\"language-bash\">curl -s {health_url}</code></pre>\n"
+                    "<i>پاسخ صحیح:</i> <code>{\"status\": \"ok\", ...}</code>\n\n"
+                    "<b>۳) روش ایمن برای فعال‌سازی واقعی:</b>\n"
+                    "• روی <b>حالت آزمایشی (Test Mode)</b> یک پیامک بانکی تست بفرستید.\n"
+                    "• وارد <b>تاریخچه پیامک‌ها</b> شوید؛ اگر فرستنده رد شده بود با یک کلیک اضافه‌اش کنید.\n"
+                    "• بعد از تطبیق موفق، حالت را روی <b>تأیید خودکار زنده</b> بگذارید.\n\n"
+                    "<blockquote expandable>🛠️ <b>جدول سریع خطاهای رایج</b>\n"
+                    "• <b>HTTP 401:</b> توکن <code>X-Secret-Token</code> یا امضای <code>X-Signature</code> اشتباه است.\n"
+                    "• <b>HTTP 503:</b> سیستم پیامکی از همین منوی ادمین خاموش است.\n"
+                    "• <b>HTTP 502 / Error 1033:</b> سرویس <code>cloudflared</code> قطع است یا پورت اشتباه وارد شده.\n"
+                    "• <b>unparsed:</b> فرستنده در لیست مجاز نیست یا فرمت پیامک بانکی شناخته نشد.</blockquote>"
+                )
+
+        def _tab_btn(key: str, fa_lbl: str, en_lbl: str, cb: str) -> InlineKeyboardButton:
+            lbl = en_lbl if is_en else fa_lbl
+            is_active = tab == key
+            return InlineKeyboardButton(
+                text=f"● {lbl}" if is_active else lbl,
+                callback_data=cb,
+                style="primary" if is_active else None,
+            )
+
+        rows = [
+            [
+                _tab_btn("overview", "📋 نمای کلی", "📋 Overview", "sms_guide_overview"),
+                _tab_btn("tunnel", "☁️ ۱. تانل کلادفلر", "☁️ 1. Tunnel", "sms_guide_tunnel"),
+            ],
+            [
+                _tab_btn("app", "📱 ۲. اپ گوشی", "📱 2. Phone App", "sms_guide_app"),
+                _tab_btn("test", "🧪 ۳. تست و عیب‌یابی", "🧪 3. Test & Fix", "sms_guide_test"),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🌐 Webhook URL" if is_en else "🌐 ثبت آدرس وب‌هوک",
+                    callback_data="sms_set_public_url",
+                ),
+                InlineKeyboardButton(
+                    text="🔑 Token & HMAC" if is_en else "🔑 توکن و HMAC",
+                    callback_data="sms_view_token",
+                ),
+            ],
+            [
+                InlineKeyboardButton(text=main_module.t('back_14968ad63f', lang), callback_data="admin_sms_payment"),
+            ],
+        ]
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+    async def _render_sms_guide(callback: CallbackQuery, tab: str) -> None:
+        _clear_sms_sender_state(callback.from_user.id)
+        lang = main_module.get_user(callback.from_user.id).get("lang", "fa")
+        text, markup = _build_sms_guide_view(tab, lang)
+        try:
+            await callback.message.edit_text(
+                text,
+                reply_markup=markup,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            if "message is not modified" not in str(exc).lower():
+                logger.warning(f"Failed to edit SMS guide tab '{tab}': {exc}")
+        await callback.answer()
+
     @dp.callback_query(F.data == "sms_view_guide")
     @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
     async def view_sms_guide(callback: CallbackQuery):
+        await _render_sms_guide(callback, "overview")
+
+    @dp.callback_query(F.data == "sms_guide_overview")
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def sms_guide_overview(callback: CallbackQuery):
+        await _render_sms_guide(callback, "overview")
+
+    @dp.callback_query(F.data == "sms_guide_tunnel")
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def sms_guide_tunnel(callback: CallbackQuery):
+        await _render_sms_guide(callback, "tunnel")
+
+    @dp.callback_query(F.data == "sms_guide_app")
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def sms_guide_app(callback: CallbackQuery):
+        await _render_sms_guide(callback, "app")
+
+    @dp.callback_query(F.data == "sms_guide_test")
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def sms_guide_test(callback: CallbackQuery):
+        await _render_sms_guide(callback, "test")
+
+    @dp.callback_query(F.data == "sms_set_public_url")
+    @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
+    async def sms_set_public_url_prompt(callback: CallbackQuery):
         lang = main_module.get_user(callback.from_user.id).get("lang", "fa")
-        if lang == "en":
-            text = """📱 <b>SMS Forwarder Setup Guide</b>
-━━━━━━━━━━━━━━━━━━━━━━
-<b>1. Admin panel setup:</b>
-- Add your bank's exact sender ID under <b>Allowed Senders</b> (empty list blocks all auto-approvals).
-- Generate an <b>HMAC-SHA256 Secret</b> in Webhook Token settings.
-
-<b>2. SMS Forwarder app:</b>
-- <b>Request URL:</b> Copy your private webhook URL from this menu.
-- <b>Method:</b> POST
-- <b>Store failed messages for retry:</b> Enable (ON) so messages are retried if tunnel/server is temporarily offline.
-- <b>Sign with HMAC-SHA-256:</b> Enable (ON) and paste your HMAC Secret (sent in <code>X-Signature</code>).
-- <b>Headers:</b>
-<code>X-Secret-Token: YOUR_PRIVATE_TOKEN</code>
-<code>Content-Type: application/json</code>
-- <b>Payload / Body Template:</b>
-<code>{"sender":"%from%","message":"%text%","received_at":"%receivedStamp%"}</code>
-━━━━━━━━━━━━━━━━━━━━━━"""
+        is_en = lang == "en"
+        _clear_sms_sender_state(callback.from_user.id)
+        st = main_module.user_states.setdefault(callback.from_user.id, {})
+        st["awaiting_sms_public_url"] = True
+        cur_url = sms_payment_manager.get_public_url()
+        cur_disp = f"<code>{html.escape(cur_url)}</code>" if cur_url else ("<i>Not set</i>" if is_en else "<i>تنظیم نشده</i>")
+        if is_en:
+            text = (
+                "🌐 <b>Set Public Webhook URL (Cloudflare Tunnel)</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"Current URL: {cur_disp}\n\n"
+                "Send your Cloudflare Tunnel domain or full webhook URL:\n"
+                "• Example: <code>https://sms.yourdomain.com</code>\n"
+                "• Or full: <code>https://sms.yourdomain.com/api/sms-webhook</code>\n\n"
+                "<i>If you enter only the domain, <code>/api/sms-webhook</code> is appended automatically.\n"
+                "Send <code>clear</code> to remove it, or <code>/cancel</code> to abort.</i>"
+            )
+            back_lbl = "🔙 Back"
         else:
-            text = """📱 <b>راهنمای تنظیم SMS Forwarder</b>
-━━━━━━━━━━━━━━━━━━━━━━
-<b>۱. تنظیمات پنل ادمین:</b>
-- ابتدا در بخش <b>فرستنده‌های مجاز</b>، شناسه یا سرشماره دقیق پیامک بانک را ثبت کنید (بدون ثبت فرستنده، تایید خودکار انجام نمی‌شود).
-- در بخش <b>توکن وب‌هوک</b>، کلید <b>HMAC-SHA256</b> بسازید.
-
-<b>۲. تنظیم اپلیکیشن گوشی (SMS Forwarder):</b>
-- <b>آدرس درخواست (Webhook URL):</b> آدرس خصوصی این منو را وارد کنید.
-- <b>روش:</b> POST
-- <b>Store failed messages for retry:</b> روشن کنید تا در قطعی موقت سرور، پیامک از دست نرود.
-- <b>Sign with HMAC-SHA-256:</b> روشن کنید و کلید HMAC را وارد کنید (در هدر <code>X-Signature</code> ارسال می‌شود).
-- <b>Headers:</b>
-<code>X-Secret-Token: YOUR_PRIVATE_TOKEN</code>
-<code>Content-Type: application/json</code>
-- <b>Payload / Body Template:</b>
-<code>{"sender":"%from%","message":"%text%","received_at":"%receivedStamp%"}</code>
-━━━━━━━━━━━━━━━━━━━━━━"""
-
+            text = (
+                "🌐 <b>ثبت آدرس عمومی وب‌هوک (دامنه تانل کلادفلر)</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"آدرس فعلی: {cur_disp}\n\n"
+                "دامنه تانل کلادفلر یا آدرس کامل وب‌هوک را بفرستید:\n"
+                "• مثال ساده: <code>https://sms.yourdomain.com</code>\n"
+                "• مثال کامل: <code>https://sms.yourdomain.com/api/sms-webhook</code>\n\n"
+                "<i>اگر فقط دامنه را بفرستید، مسیر <code>/api/sms-webhook</code> خودکار اضافه می‌شود.\n"
+                "برای حذف آدرس <code>حذف</code> یا <code>clear</code> و برای انصراف <code>/cancel</code> بفرستید.</i>"
+            )
+            back_lbl = "🔙 بازگشت"
         markup = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=main_module.t('back_14968ad63f', lang), callback_data="admin_sms_payment")]
+            [InlineKeyboardButton(text=back_lbl, callback_data="sms_guide_tunnel")]
         ])
-        await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+        await callback.message.edit_text(
+            text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
         await callback.answer()
+
+    @dp.message(
+        F.text,
+        lambda m: (
+            getattr(m, "from_user", None) is not None
+            and m.from_user.id == get_admin_id()
+            and bool(main_module.user_states.get(m.from_user.id, {}).get("awaiting_sms_public_url"))
+        ),
+    )
+    async def handle_sms_public_url_input(message):
+        admin_id = message.from_user.id
+        lang = main_module.get_user(admin_id).get("lang", "fa")
+        is_en = lang == "en"
+        raw = (message.text or "").strip()
+
+        if raw == "/cancel":
+            _clear_sms_sender_state(admin_id)
+            text, markup = _build_sms_guide_view("tunnel", lang)
+            await message.reply(
+                ("❌ Cancelled.\n\n" if is_en else "❌ عملیات لغو شد.\n\n") + text,
+                reply_markup=markup,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            return
+
+        if raw.lower() in ("clear", "none", "حذف"):
+            sms_payment_manager.set_public_url("")
+            _clear_sms_sender_state(admin_id)
+            text, markup = _build_sms_guide_view("overview", lang)
+            await message.reply(
+                ("🗑 Public webhook URL cleared.\n\n" if is_en else "🗑 آدرس عمومی وب‌هوک پاک شد.\n\n") + text,
+                reply_markup=markup,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            return
+
+        ok, info = sms_payment_manager.set_public_url(raw)
+        if not ok:
+            await message.reply(
+                (f"⚠️ {html.escape(info)}\nTry again or send /cancel." if is_en else f"⚠️ {html.escape(info)}\nلطفاً دوباره ارسال کنید یا /cancel بزنید."),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        _clear_sms_sender_state(admin_id)
+        text, markup = _build_sms_guide_view("app", lang)
+        await message.reply(
+            (
+                f"✅ Webhook URL saved:\n<code>{html.escape(info)}</code>\n\n"
+                if is_en
+                else f"✅ آدرس وب‌هوک ذخیره شد:\n<code>{html.escape(info)}</code>\n\n"
+            ) + text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
 
     @dp.callback_query(F.data == "sms_view_logs")
     @admin_only(answer_on_denied=False, admin_id_getter=get_admin_id)
