@@ -745,7 +745,7 @@ Installed shortcut commands:
   velorabot install                 # Fresh install
   velorabot update                  # Update to latest version
   velorabot config                  # Edit config.py keys (local)
-  velorabot repair                  # Repair environment & fix permissions
+  velorabot repair                  # Repair environment
   velorabot backup                  # Create encrypted Setup Link (source)
   velorabot restore [URL#PASS]      # Restore from Setup Link (target)
   velorabot start|stop|restart      # Manage systemd service
@@ -1315,6 +1315,10 @@ fix_permissions() {
     find "${INSTALL_DIR}" -maxdepth 1 -type f -name '*.log' \
         -exec chmod 640 {} + 2>/dev/null || true
 
+    mkdir -p "$(dirname "${UPDATER_LOG_FILE}")" 2>/dev/null || true
+    if [[ ! -f "${UPDATER_LOG_FILE}" ]]; then
+        touch "${UPDATER_LOG_FILE}" 2>/dev/null || true
+    fi
     if [[ -f "${UPDATER_LOG_FILE}" ]]; then
         chown "root:${SERVICE_GROUP}" "${UPDATER_LOG_FILE}" 2>/dev/null || true
         chmod 640 "${UPDATER_LOG_FILE}" 2>/dev/null || true
@@ -1431,45 +1435,64 @@ install_cli_shortcut() {
         return 0
     fi
 
-    if cp -f "${src}" "${CLI_BIN}" 2>/dev/null; then
-        chown root:root "${CLI_BIN}" 2>/dev/null || true
-        chmod 755 "${CLI_BIN}" 2>/dev/null || true
-        ln -sf "${CLI_BIN}" "${CLI_ALIAS}" 2>/dev/null || true
-        log_success "CLI shortcut installed: velorabot (alias: velora)"
+    local cli_dir cli_tmp
+    cli_dir="$(dirname "${CLI_BIN}")"
+    mkdir -p "${cli_dir}" 2>/dev/null || true
+    cli_tmp="$(mktemp "${CLI_BIN}.XXXXXX.tmp" 2>/dev/null || true)"
+
+    if [[ -n "${cli_tmp}" ]] && cp -f "${src}" "${cli_tmp}" 2>/dev/null; then
+        chown root:root "${cli_tmp}" 2>/dev/null || true
+        chmod 755 "${cli_tmp}" 2>/dev/null || true
+        if mv -f "${cli_tmp}" "${CLI_BIN}" 2>/dev/null; then
+            ln -sf "${CLI_BIN}" "${CLI_ALIAS}" 2>/dev/null || true
+            log_success "CLI shortcut installed: velorabot (alias: velora)"
+        else
+            rm -f "${cli_tmp}" 2>/dev/null || true
+            log_warning "Could not install CLI shortcut at ${CLI_BIN}."
+        fi
     else
+        [[ -n "${cli_tmp}" ]] && rm -f "${cli_tmp}" 2>/dev/null || true
         log_warning "Could not install CLI shortcut at ${CLI_BIN}."
     fi
 }
 
 configure_self_update_permissions() {
-    local install_sh_url="https://raw.githubusercontent.com/${REPO_FULL}/${BRANCH}/install.sh"
+    mkdir -p \
+        "$(dirname "${UPDATER_BIN}")" \
+        "$(dirname "${UPDATER_TRIGGER_BIN}")" \
+        "$(dirname "${UPDATER_SERVICE_FILE}")" \
+        "$(dirname "${UPDATER_SUDOERS_FILE}")" 2>/dev/null || true
 
-    cat > "${UPDATER_BIN}" <<'UPDATER_EOF'
+    local updater_tmp
+    updater_tmp="$(mktemp "${UPDATER_BIN}.XXXXXX.tmp")" || die "Failed to create temp file for ${UPDATER_BIN}."
+
+    cat > "${updater_tmp}" <<'UPDATER_EOF'
 #!/usr/bin/env bash
 set -uo pipefail
 
-readonly INSTALL_DIR="/opt/VeloraBot"
-readonly DATA_DIR="${INSTALL_DIR}/data"
-readonly CONFIG_FILE="${INSTALL_DIR}/config.py"
-readonly VERSION_FILE="${INSTALL_DIR}/.version"
-readonly PENDING_FILE="${DATA_DIR}/.update_pending.json"
-readonly RESULT_FILE="${DATA_DIR}/.update_result.json"
-readonly LOCK_FILE="/var/lock/velorabot-self-updater.lock"
-readonly UPDATER_LOG="/var/log/velorabot-telegram-update.log"
-readonly SERVICE_NAME="velorabot"
-readonly SERVICE_USER="velorabot"
-readonly SERVICE_GROUP="velorabot"
-readonly INSTALL_SH_URL="https://raw.githubusercontent.com/navidmn56/VeloraBot/main/install.sh"
+main() {
+    readonly INSTALL_DIR="/opt/VeloraBot"
+    readonly DATA_DIR="${INSTALL_DIR}/data"
+    readonly CONFIG_FILE="${INSTALL_DIR}/config.py"
+    readonly VERSION_FILE="${INSTALL_DIR}/.version"
+    readonly PENDING_FILE="${DATA_DIR}/.update_pending.json"
+    readonly RESULT_FILE="${DATA_DIR}/.update_result.json"
+    readonly LOCK_FILE="/var/lock/velorabot-self-updater.lock"
+    readonly UPDATER_LOG="/var/log/velorabot-telegram-update.log"
+    readonly SERVICE_NAME="velorabot"
+    readonly SERVICE_USER="velorabot"
+    readonly SERVICE_GROUP="velorabot"
+    readonly INSTALL_SH_URL="https://raw.githubusercontent.com/navidmn56/VeloraBot/main/install.sh"
 
-mkdir -p "$(dirname "${UPDATER_LOG}")" "${DATA_DIR}" /var/lock 2>/dev/null || true
-exec 9>"${LOCK_FILE}"
-if ! flock -n 9; then
-    printf '%s\n' "Another VeloraBot updater instance is already running." >&2
-    exit 0
-fi
+    mkdir -p "$(dirname "${UPDATER_LOG}")" "${DATA_DIR}" /var/lock 2>/dev/null || true
+    exec 9>"${LOCK_FILE}"
+    if ! flock -n 9; then
+        printf '%s\n' "Another VeloraBot updater instance is already running." >&2
+        exit 0
+    fi
 
-read_pending_meta() {
-    python3 - "${PENDING_FILE}" "${VERSION_FILE}" <<'PY'
+    read_pending_meta() {
+        python3 - "${PENDING_FILE}" "${VERSION_FILE}" <<'PY'
 import json, os, sys
 pend_path, ver_path = sys.argv[1], sys.argv[2]
 meta = {}
@@ -1493,20 +1516,20 @@ print(str(meta.get("chat_id") or ""))
 print(str(meta.get("message_id") or ""))
 print(str(meta.get("lang") or "fa"))
 PY
-}
+    }
 
-write_result_json() {
-    local status="$1"
-    local before_ver="$2"
-    local after_ver="$3"
-    local target_ver="$4"
-    local err_reason="$5"
-    local log_path="$6"
-    local chat_id="$7"
-    local msg_id="$8"
-    local lang="$9"
+    write_result_json() {
+        local status="$1"
+        local before_ver="$2"
+        local after_ver="$3"
+        local target_ver="$4"
+        local err_reason="$5"
+        local log_path="$6"
+        local chat_id="$7"
+        local msg_id="$8"
+        local lang="$9"
 
-    python3 - "${RESULT_FILE}" "${CONFIG_FILE}" "${status}" "${before_ver}" "${after_ver}" "${target_ver}" "${err_reason}" "${log_path}" "${chat_id}" "${msg_id}" "${lang}" <<'PY'
+        python3 - "${RESULT_FILE}" "${CONFIG_FILE}" "${status}" "${before_ver}" "${after_ver}" "${target_ver}" "${err_reason}" "${log_path}" "${chat_id}" "${msg_id}" "${lang}" <<'PY'
 import ast, json, os, re, sys
 
 (
@@ -1575,18 +1598,18 @@ with open(tmp, "w", encoding="utf-8") as f:
     json.dump(payload, f, ensure_ascii=False, indent=2)
 os.replace(tmp, out_path)
 PY
-    chown "${SERVICE_USER}:${SERVICE_GROUP}" "${RESULT_FILE}" 2>/dev/null || true
-    chmod 600 "${RESULT_FILE}" 2>/dev/null || true
-}
+        chown "${SERVICE_USER}:${SERVICE_GROUP}" "${RESULT_FILE}" 2>/dev/null || true
+        chmod 600 "${RESULT_FILE}" 2>/dev/null || true
+    }
 
-send_emergency_telegram_notice() {
-    local status="$1"
-    local before_ver="$2"
-    local after_ver="$3"
-    local err_reason="$4"
-    local chat_id="$5"
+    send_emergency_telegram_notice() {
+        local status="$1"
+        local before_ver="$2"
+        local after_ver="$3"
+        local err_reason="$4"
+        local chat_id="$5"
 
-    python3 - "${CONFIG_FILE}" "${UPDATER_LOG}" "${status}" "${before_ver}" "${after_ver}" "${err_reason}" "${chat_id}" <<'PY'
+        python3 - "${CONFIG_FILE}" "${UPDATER_LOG}" "${status}" "${before_ver}" "${after_ver}" "${err_reason}" "${chat_id}" <<'PY'
 import ast, html, json, os, re, sys, urllib.request
 
 cfg_path, log_path, status, before_ver, after_ver, err_reason, chat_arg = sys.argv[1:8]
@@ -1636,104 +1659,126 @@ try:
 except Exception:
     pass
 PY
-}
+    }
 
-mapfile -t META < <(read_pending_meta)
-FORCE_FLAG="${META[0]:-0}"
-BEFORE_VER="${META[1]:-unknown}"
-TARGET_VER="${META[2]:-}"
-CHAT_ID="${META[3]:-}"
-MSG_ID="${META[4]:-}"
-USER_LANG="${META[5]:-fa}"
+    mapfile -t META < <(read_pending_meta)
+    FORCE_FLAG="${META[0]:-0}"
+    BEFORE_VER="${META[1]:-unknown}"
+    TARGET_VER="${META[2]:-}"
+    CHAT_ID="${META[3]:-}"
+    MSG_ID="${META[4]:-}"
+    USER_LANG="${META[5]:-fa}"
 
-TMP_SCRIPT="$(mktemp /tmp/velorabot-install.XXXXXX.sh)"
-RUN_LOG="$(mktemp /tmp/velorabot-update-run.XXXXXX.log)"
-trap 'rm -f -- "${TMP_SCRIPT}" "${RUN_LOG}" 2>/dev/null || true' EXIT
+    TMP_SCRIPT="$(mktemp /tmp/velorabot-install.XXXXXX.sh)"
+    RUN_LOG="$(mktemp /tmp/velorabot-update-run.XXXXXX.log)"
+    trap 'rm -f -- "${TMP_SCRIPT}" "${RUN_LOG}" 2>/dev/null || true' EXIT
 
-: > "${UPDATER_LOG}"
-chown "root:${SERVICE_GROUP}" "${UPDATER_LOG}" 2>/dev/null || true
-chmod 640 "${UPDATER_LOG}" 2>/dev/null || true
+    : > "${UPDATER_LOG}"
+    chown "root:${SERVICE_GROUP}" "${UPDATER_LOG}" 2>/dev/null || true
+    chmod 640 "${UPDATER_LOG}" 2>/dev/null || true
 
-if ! curl --fail --silent --show-error --location \
-    --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 \
-    "${INSTALL_SH_URL}" -o "${TMP_SCRIPT}" 2>"${RUN_LOG}"; then
-    DL_ERR="$(tail -n 5 "${RUN_LOG}" 2>/dev/null | tr '\n' ' ')"
-    cat "${RUN_LOG}" >> "${UPDATER_LOG}" 2>/dev/null || true
-    write_result_json "failed_not_started" "${BEFORE_VER}" "${BEFORE_VER}" "${TARGET_VER}" \
-        "دانلود install.sh از گیت‌هاب ناموفق بود: ${DL_ERR}" "${RUN_LOG}" "${CHAT_ID}" "${MSG_ID}" "${USER_LANG}"
-    rm -f -- "${PENDING_FILE}" 2>/dev/null || true
-    exit 0
-fi
-
-chmod 700 "${TMP_SCRIPT}"
-UPDATE_ARGS=(--update --yes --non-interactive)
-if [[ "${FORCE_FLAG}" == "1" ]]; then
-    UPDATE_ARGS=(--force-update --yes --non-interactive)
-fi
-
-bash "${TMP_SCRIPT}" "${UPDATE_ARGS[@]}" > "${RUN_LOG}" 2>&1
-RC=$?
-cat "${RUN_LOG}" > "${UPDATER_LOG}" 2>/dev/null || true
-
-AFTER_VER="${BEFORE_VER}"
-if [[ -f "${VERSION_FILE}" ]]; then
-    AFTER_VER="$(tr -d '\r\n' < "${VERSION_FILE}" 2>/dev/null || echo "${BEFORE_VER}")"
-    [[ -n "${AFTER_VER}" ]] || AFTER_VER="${BEFORE_VER}"
-fi
-
-if (( RC == 0 )); then
-    if grep -q "VeloraBot is already up to date\." "${RUN_LOG}" 2>/dev/null; then
-        FINAL_STATUS="already_up_to_date"
-    else
-        FINAL_STATUS="success"
+    if ! curl --fail --silent --show-error --location \
+        --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 \
+        "${INSTALL_SH_URL}" -o "${TMP_SCRIPT}" 2>"${RUN_LOG}"; then
+        DL_ERR="$(tail -n 5 "${RUN_LOG}" 2>/dev/null | tr '\n' ' ')"
+        cat "${RUN_LOG}" >> "${UPDATER_LOG}" 2>/dev/null || true
+        write_result_json "failed_not_started" "${BEFORE_VER}" "${BEFORE_VER}" "${TARGET_VER}" \
+            "دانلود install.sh از گیت‌هاب ناموفق بود: ${DL_ERR}" "${RUN_LOG}" "${CHAT_ID}" "${MSG_ID}" "${USER_LANG}"
+        rm -f -- "${PENDING_FILE}" 2>/dev/null || true
+        exit 0
     fi
+
+    chmod 700 "${TMP_SCRIPT}"
+    UPDATE_ARGS=(--update --yes --non-interactive)
+    if [[ "${FORCE_FLAG}" == "1" ]]; then
+        UPDATE_ARGS=(--force-update --yes --non-interactive)
+    fi
+
+    bash "${TMP_SCRIPT}" "${UPDATE_ARGS[@]}" > "${RUN_LOG}" 2>&1
+    RC=$?
+    cat "${RUN_LOG}" > "${UPDATER_LOG}" 2>/dev/null || true
+
+    AFTER_VER="${BEFORE_VER}"
+    if [[ -f "${VERSION_FILE}" ]]; then
+        AFTER_VER="$(tr -d '\r\n' < "${VERSION_FILE}" 2>/dev/null || echo "${BEFORE_VER}")"
+        [[ -n "${AFTER_VER}" ]] || AFTER_VER="${BEFORE_VER}"
+    fi
+
+    if (( RC == 0 )); then
+        if grep -q "VeloraBot is already up to date\." "${RUN_LOG}" 2>/dev/null; then
+            FINAL_STATUS="already_up_to_date"
+        else
+            FINAL_STATUS="success"
+        fi
+        write_result_json "${FINAL_STATUS}" "${BEFORE_VER}" "${AFTER_VER}" "${TARGET_VER}" "" "${RUN_LOG}" "${CHAT_ID}" "${MSG_ID}" "${USER_LANG}"
+        rm -f -- "${PENDING_FILE}" 2>/dev/null || true
+        exit 0
+    fi
+
+    if grep -qE "The previous application version has been restored\.|Application rollback completed\." "${RUN_LOG}" 2>/dev/null && \
+       systemctl is-active --quiet "${SERVICE_NAME}"; then
+        FINAL_STATUS="failed_rolled_back"
+    else
+        FINAL_STATUS="failed_not_rolled_back"
+    fi
+
     write_result_json "${FINAL_STATUS}" "${BEFORE_VER}" "${AFTER_VER}" "${TARGET_VER}" "" "${RUN_LOG}" "${CHAT_ID}" "${MSG_ID}" "${USER_LANG}"
     rm -f -- "${PENDING_FILE}" 2>/dev/null || true
-    exit 0
-fi
 
-if grep -qE "The previous application version has been restored\.|Application rollback completed\." "${RUN_LOG}" 2>/dev/null && \
-   systemctl is-active --quiet "${SERVICE_NAME}"; then
-    FINAL_STATUS="failed_rolled_back"
-else
-    FINAL_STATUS="failed_not_rolled_back"
-fi
-
-write_result_json "${FINAL_STATUS}" "${BEFORE_VER}" "${AFTER_VER}" "${TARGET_VER}" "" "${RUN_LOG}" "${CHAT_ID}" "${MSG_ID}" "${USER_LANG}"
-rm -f -- "${PENDING_FILE}" 2>/dev/null || true
-
-if [[ "${FINAL_STATUS}" != "failed_rolled_back" ]]; then
-    sleep 4
-    if ! systemctl is-active --quiet "${SERVICE_NAME}"; then
-        ERR_SUMMARY="$(grep '\[FAIL\]' "${RUN_LOG}" 2>/dev/null | tail -n 3 | tr '\n' ' ' || true)"
-        send_emergency_telegram_notice "${FINAL_STATUS}" "${BEFORE_VER}" "${AFTER_VER}" "${ERR_SUMMARY}" "${CHAT_ID}" || true
+    if [[ "${FINAL_STATUS}" != "failed_rolled_back" ]]; then
+        sleep 4
+        if ! systemctl is-active --quiet "${SERVICE_NAME}"; then
+            ERR_SUMMARY="$(grep '\[FAIL\]' "${RUN_LOG}" 2>/dev/null | tail -n 3 | tr '\n' ' ' || true)"
+            send_emergency_telegram_notice "${FINAL_STATUS}" "${BEFORE_VER}" "${AFTER_VER}" "${ERR_SUMMARY}" "${CHAT_ID}" || true
+        fi
     fi
-fi
 
-exit 0
+    exit 0
+}
+
+main "$@"
 UPDATER_EOF
 
-    chown root:root "${UPDATER_BIN}"
-    chmod 755 "${UPDATER_BIN}"
+    if ! bash -n "${updater_tmp}"; then
+        rm -f "${updater_tmp}"
+        die "Generated ${UPDATER_BIN} failed syntax validation."
+    fi
+    chown root:root "${updater_tmp}"
+    chmod 755 "${updater_tmp}"
+    mv -f "${updater_tmp}" "${UPDATER_BIN}"
 
-    cat > "${UPDATER_TRIGGER_BIN}" <<TRIGGER_EOF
+    local trigger_tmp
+    trigger_tmp="$(mktemp "${UPDATER_TRIGGER_BIN}.XXXXXX.tmp")" || die "Failed to create temp file for ${UPDATER_TRIGGER_BIN}."
+
+    cat > "${trigger_tmp}" <<TRIGGER_EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "\${1:-}" == "--check" ]]; then
-    printf 'OK\n'
-    exit 0
-fi
-if systemctl is-active --quiet ${UPDATER_SERVICE_NAME}.service; then
-    printf '%s\n' "Updater service is already running." >&2
-    exit 2
-fi
-exec systemctl start --no-block ${UPDATER_SERVICE_NAME}.service
+main() {
+    if [[ "\${1:-}" == "--check" ]]; then
+        printf 'OK\n'
+        exit 0
+    fi
+    if systemctl is-active --quiet ${UPDATER_SERVICE_NAME}.service; then
+        printf '%s\n' "Updater service is already running." >&2
+        exit 2
+    fi
+    exec systemctl start --no-block ${UPDATER_SERVICE_NAME}.service
+}
+main "\$@"
 TRIGGER_EOF
 
-    chown root:root "${UPDATER_TRIGGER_BIN}"
-    chmod 755 "${UPDATER_TRIGGER_BIN}"
+    if ! bash -n "${trigger_tmp}"; then
+        rm -f "${trigger_tmp}"
+        die "Generated ${UPDATER_TRIGGER_BIN} failed syntax validation."
+    fi
+    chown root:root "${trigger_tmp}"
+    chmod 755 "${trigger_tmp}"
+    mv -f "${trigger_tmp}" "${UPDATER_TRIGGER_BIN}"
 
-    cat > "${UPDATER_SERVICE_FILE}" <<SERVICE_UPDATER_EOF
+    local service_tmp
+    service_tmp="$(mktemp "${UPDATER_SERVICE_FILE}.XXXXXX.tmp")" || die "Failed to create temp file for ${UPDATER_SERVICE_FILE}."
+
+    cat > "${service_tmp}" <<SERVICE_UPDATER_EOF
 [Unit]
 Description=VeloraBot Telegram Self-Updater
 After=network-online.target
@@ -1752,9 +1797,11 @@ KillMode=process
 WantedBy=multi-user.target
 SERVICE_UPDATER_EOF
 
-    chown root:root "${UPDATER_SERVICE_FILE}"
-    chmod 644 "${UPDATER_SERVICE_FILE}"
+    chown root:root "${service_tmp}"
+    chmod 644 "${service_tmp}"
+    mv -f "${service_tmp}" "${UPDATER_SERVICE_FILE}"
     systemctl daemon-reload
+    systemctl reset-failed "${UPDATER_SERVICE_NAME}.service" >/dev/null 2>&1 || true
 
     cat > "${UPDATER_SUDOERS_FILE}.tmp" <<SUDO_EOF
 Defaults:${SERVICE_USER} !requiretty
@@ -3974,19 +4021,18 @@ show_management_panel() {
             printf '  %b-- Bot & Configuration --%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
             printf '  %b 1)%b Update to latest version\n' "${ORCHID}" "${NC}"
             printf '  %b 2)%b Force re-sync current version\n' "${ORCHID}" "${NC}"
-            printf '  %b 3)%b Edit configuration keys\n' "${ORCHID}" "${NC}"
-            printf '  %b 4)%b Repair & fix permissions\n\n' "${ORCHID}" "${NC}"
+            printf '  %b 3)%b Edit configuration keys\n\n' "${ORCHID}" "${NC}"
 
             printf '  %b-- Service Control --%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
-            printf '  %b 5)%b Start / Restart service\n' "${ORCHID}" "${NC}"
-            printf '  %b 6)%b Stop service (Migration)\n' "${ORCHID}" "${NC}"
-            printf '  %b 7)%b View service logs\n\n' "${ORCHID}" "${NC}"
+            printf '  %b 4)%b Start / Restart service\n' "${ORCHID}" "${NC}"
+            printf '  %b 5)%b Stop service (Migration)\n' "${ORCHID}" "${NC}"
+            printf '  %b 6)%b View service logs\n\n' "${ORCHID}" "${NC}"
 
             printf '  %b-- Backup & Migration --%b\n' "${PURPLE_LIGHT}${BOLD}" "${NC}"
-            printf '  %b 8)%b %bCreate Setup Link (Backup)%b\n' "${ORCHID}" "${NC}" "${LAVENDER}" "${NC}"
-            printf '  %b 9)%b %bRestore from Setup Link%b\n' "${ORCHID}" "${NC}" "${LAVENDER}" "${NC}"
-            printf '  %b10)%b Enable Migration Watchdog\n' "${ORCHID}" "${NC}"
-            printf '  %b11)%b Disable Migration Watchdog\n\n' "${ORCHID}" "${NC}"
+            printf '  %b 7)%b %bCreate Setup Link (Backup)%b\n' "${ORCHID}" "${NC}" "${LAVENDER}" "${NC}"
+            printf '  %b 8)%b %bRestore from Setup Link%b\n' "${ORCHID}" "${NC}" "${LAVENDER}" "${NC}"
+            printf '  %b 9)%b Enable Migration Watchdog\n' "${ORCHID}" "${NC}"
+            printf '  %b10)%b Disable Migration Watchdog\n\n' "${ORCHID}" "${NC}"
 
             printf '  %b 0)%b Exit\n' "${DIM}" "${NC}"
         else
@@ -4030,8 +4076,6 @@ show_management_panel() {
                     edit_all_config_keys
                 fi ;;
             4)
-                if (( has_install == 1 )); then REPAIR_ONLY=1; return 0; fi ;;
-            5)
                 if (( has_install == 1 )); then
                     log_info "Starting / restarting ${SERVICE_NAME}..."
                     systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || true
@@ -4040,19 +4084,19 @@ show_management_panel() {
                     else log_error "Service failed to start."; fi
                     local _d=""; read_tty "Press Enter to continue..." _d || true
                 fi ;;
-            6)
+            5)
                 if (( has_install == 1 )); then
                     stop_service_manual || true
                     local _d=""; read_tty "Press Enter to continue..." _d || true
                 fi ;;
-            7)
+            6)
                 if (( has_install == 1 )); then
                     journalctl -u "${SERVICE_NAME}" -n 50 --no-pager || true
                     local _d=""; read_tty "Press Enter to continue..." _d || true
                 fi ;;
-            8)
+            7)
                 if (( has_install == 1 )); then SCRIPT_MODE="backup-link"; return 0; fi ;;
-            9)
+            8)
                 if (( has_install == 1 )); then
                     local link=""
                     if read_setup_link_from_tty link; then
@@ -4062,12 +4106,12 @@ show_management_panel() {
                         log_warning "No link provided."
                     fi
                 fi ;;
-            10)
+            9)
                 if (( has_install == 1 )); then
                     enable_migration_watchdog || true
                     local _d=""; read_tty "Press Enter to continue..." _d || true
                 fi ;;
-            11)
+            10)
                 if (( has_install == 1 )); then
                     disable_migration_watchdog || true
                     local _d=""; read_tty "Press Enter to continue..." _d || true
@@ -4961,7 +5005,7 @@ show_final_summary() {
     printf '  %bvelorabot config%b       # Edit config.py keys\n' "${ORCHID}" "${NC}"
     printf '  %bvelorabot backup%b       # Create Setup Link (backup/migration)\n' "${ORCHID}" "${NC}"
     printf '  %bvelorabot restore%b      # Restore from Setup Link\n' "${ORCHID}" "${NC}"
-    printf '  %bvelorabot repair%b       # Repair & fix permissions\n' "${ORCHID}" "${NC}"
+    printf '  %bvelorabot repair%b       # Repair environment\n' "${ORCHID}" "${NC}"
     printf '  %bvelorabot logs%b         # Follow live service logs\n' "${ORCHID}" "${NC}"
     printf '  systemctl status|restart|stop %s\n\n' "${SERVICE_NAME}"
 

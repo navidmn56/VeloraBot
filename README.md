@@ -104,7 +104,7 @@ velorabot update       # Update to the latest version
 velorabot config       # Edit config.py keys
 velorabot backup       # Create an encrypted Setup Link (large-DB ready)
 velorabot restore      # Restore & migrate from a Setup Link
-velorabot repair       # Repair environment & fix permissions
+velorabot repair       # Repair environment
 velorabot logs         # Follow live service logs
 ```
 
